@@ -12198,8 +12198,8 @@ async function triggerCheckUpdate() {
 let isApplyingSystemUpdate = false;
 
 async function waitForServerReadyAndReload(previousBootId = "", expectedVersion = "") {
-  if (updateApplyingTitle) updateApplyingTitle.textContent = "升级成功！正在等待新版本服务重启就绪...";
-  if (updateApplyingDesc) updateApplyingDesc.textContent = "守护进程正在平滑拉起新版服务（约 4～6 秒），就绪后将自动刷新...";
+  if (updateApplyingTitle) updateApplyingTitle.textContent = "更新已安装，正在重启应用...";
+  if (updateApplyingDesc) updateApplyingDesc.textContent = "正在应用新版本并重新连接（约 4～6 秒），完成后将自动刷新...";
 
   // 先等待 1.8 秒，确保旧进程已执行 1.2s 延迟退出，避免探针误连旧进程
   await new Promise((r) => setTimeout(r, 1800));
@@ -12221,7 +12221,7 @@ async function waitForServerReadyAndReload(previousBootId = "", expectedVersion 
         const bootChanged = Boolean(previousBootId && info?.bootId && info.bootId !== previousBootId);
         const verMatched = Boolean(expectedVersion && info?.version === expectedVersion);
         if (bootChanged || verMatched || sawOffline || !previousBootId) {
-          if (updateApplyingTitle) updateApplyingTitle.textContent = "新版服务已就绪，正在刷新页面...";
+          if (updateApplyingTitle) updateApplyingTitle.textContent = "更新已完成，正在重新加载...";
           window.location.reload();
           return;
         }
@@ -12242,8 +12242,8 @@ async function handleApplyUpdate() {
   setUpdateModalError("");
 
   showUpdateView("applying");
-  if (updateApplyingTitle) updateApplyingTitle.textContent = "正在极速下载更新补丁包...";
-  if (updateApplyingDesc) updateApplyingDesc.textContent = "通过高速镜像下载最新代码并校验替换，请勿关闭窗口...";
+  if (updateApplyingTitle) updateApplyingTitle.textContent = "正在下载并安装更新...";
+  if (updateApplyingDesc) updateApplyingDesc.textContent = "正在下载最新版本并校验完整性，请勿关闭窗口...";
 
   let previousBootId = "";
   try {
@@ -12261,8 +12261,8 @@ async function handleApplyUpdate() {
     if (!res.ok || !data.ok) {
       isApplyingSystemUpdate = false;
       if (confirmApplyUpdateBtn) confirmApplyUpdateBtn.disabled = false;
-      const errMsg = data.error || `在线升级失败 (HTTP ${res.status})`;
-      setUpdateModalError(`升级未能完成：${errMsg}`);
+      const errMsg = data.error || `更新失败 (HTTP ${res.status})`;
+      setUpdateModalError(`未能完成更新：${errMsg}`);
       showToast(errMsg, "error");
       showUpdateView("available");
       return;
@@ -12322,8 +12322,8 @@ async function silentCheckUpdate() {
       // 顶部浮动弹窗提醒 (未点击过稍后提醒时展示)
       const dismissed = sessionStorage.getItem("dpsir_dismiss_update_" + data.latestVersion);
       if (!dismissed && autoUpdateNotificationBar) {
-        if (autoUpdateTitle) autoUpdateTitle.textContent = `🚀 发现全新版本 v${data.latestVersion} 可用！`;
-        if (autoUpdateDesc) autoUpdateDesc.textContent = "点击立即在线极速升级，享受最新功能与系统优化";
+        if (autoUpdateTitle) autoUpdateTitle.textContent = `发现新版本 v${data.latestVersion}`;
+        if (autoUpdateDesc) autoUpdateDesc.textContent = "包含功能优化与稳定性提升，点击立即更新";
         autoUpdateNotificationBar.classList.remove("hidden");
       }
     } else {

@@ -242,7 +242,7 @@ async function checkUpdate() {
     return {
       ok: false,
       currentVersion,
-      error: "未能连接到 GitHub 检查服务器，请检查网络连接后重试",
+      error: "无法连接到更新服务器，请检查网络连接后重试",
     };
   }
 
@@ -267,7 +267,7 @@ async function checkUpdate() {
         `DPSir 智云盘 v${latestVersion} 升级补丁`,
         "优化桌面客户端全屏最大化自适应适配",
         "升级 OTA 在线更新引擎多节点并发测速与断点下载",
-        "全面同步 GitHub 主干最新功能与核心代码",
+        "包含多项功能优化、性能提升与已知问题修复",
       ];
 
   const archiveRef = commitSha || "refs/heads/main";
@@ -589,7 +589,7 @@ async function applyUpdate(onProgress = null) {
         const mirrorName = prefix ? prefix.replace("https://", "").replace("/", "") : "官方通道";
         const url = `${prefix}https://github.com/${REPO_OWNER}/${REPO_NAME}/${archivePath}`;
         try {
-          if (onProgress) onProgress(`正在通过高速加速镜像下载核心补丁包 (${mirrorName})...`);
+          if (onProgress) onProgress("正在下载更新包...");
           // 单节点硬性总耗时上限 20 秒，避免慢速滴水线路长期卡死
           const candidateBuf = await fetchUrlBuffer(url, 20000);
           if (!candidateBuf || candidateBuf.length <= 20000) continue;
@@ -601,7 +601,7 @@ async function applyUpdate(onProgress = null) {
           if (pkgEntry) {
             const zipPkg = JSON.parse(await pkgEntry.async("string"));
             if (zipPkg?.version && compareSemver(zipPkg.version, check.latestVersion) < 0) {
-              lastErr = new Error(`镜像 ${mirrorName} 缓存尚未刷新（仍为 v${zipPkg.version}），切换下一节点`);
+              lastErr = new Error("当前更新通道版本尚未同步，正在自动切换其他通道");
               continue;
             }
           }
@@ -618,13 +618,13 @@ async function applyUpdate(onProgress = null) {
     }
 
     if (!zipBuffer || !zip || zipBuffer.length < 20000) {
-      throw new Error("更新包下载失败或超时：" + (lastErr ? lastErr.message : "未能获取到有效数据包"));
+      throw new Error("更新包下载失败，请检查网络连接后重试");
     }
 
-    if (onProgress) onProgress("更新包下载完毕，正在事务化校验并替换核心代码...");
+    if (onProgress) onProgress("正在验证并安装更新...");
     await extractZipAtomically(zip, subFolder, ROOT);
 
-    if (onProgress) onProgress("核心代码热替换完成，正在平滑重启服务...");
+    if (onProgress) onProgress("更新已安装，正在重启应用...");
 
     // 检查是否存在存活的 server-watchdog 守护进程；若无守护进程（直接 node server.js 启动），安排独立延迟拉起，确保任意部署方式均能重启生效
     const watchdogLock = path.join(ROOT, "logs", "server-watchdog.pid");

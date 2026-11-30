@@ -52,12 +52,12 @@
       <div class="auto-update-content">
         <div class="auto-update-icon">🚀</div>
         <div class="auto-update-text">
-          <div class="auto-update-title" id="autoUpdateTitle">发现全新版本可用</div>
-          <div class="auto-update-desc" id="autoUpdateDesc">点击立即在线热升级，体验最新功能与优化</div>
+          <div class="auto-update-title" id="autoUpdateTitle">发现新版本</div>
+          <div class="auto-update-desc" id="autoUpdateDesc">包含功能优化与稳定性提升，点击立即更新</div>
         </div>
       </div>
       <div class="auto-update-actions">
-        <button id="autoUpdateConfirmBtn" class="auto-update-btn-primary" type="button">立即在线更新</button>
+        <button id="autoUpdateConfirmBtn" class="auto-update-btn-primary" type="button">立即更新</button>
         <button id="autoUpdateDismissBtn" class="auto-update-btn-dismiss" type="button" title="稍后提醒">✕</button>
       </div>
     </div>
@@ -533,7 +533,7 @@
         <div class="modal-card small dialog-modal-card update-modal-card">
           <header class="modal-header">
             <div>
-              <p class="eyebrow" style="color: #3b82f6; font-weight: 700;">🔄 在线热更新服务</p>
+              <p class="eyebrow" style="color: #3b82f6; font-weight: 700;">软件更新</p>
               <h2>DPSir 智云盘版本更新</h2>
             </div>
             <button id="closeSystemUpdateModalBtn" class="icon-button small-icon modal-close-btn" aria-label="关闭">
@@ -546,7 +546,7 @@
           <!-- 检查中状态 -->
           <div id="updateCheckingView" class="update-status-view">
             <div class="update-spinner"></div>
-            <p class="update-status-text">正在通过高速镜像智能检索 GitHub 官方最新版本...</p>
+            <p class="update-status-text">正在检查更新...</p>
           </div>
 
           <!-- 已是最新版本状态 -->
@@ -557,12 +557,12 @@
               </svg>
             </div>
             <h3 style="margin: 8px 0 4px; font-size: 16px;">当前已是最新版本</h3>
-            <p class="update-version-tag">版本号：<span id="updateCurrentVersionText">v1.0.0</span></p>
+            <p class="update-version-tag">当前版本：<span id="updateCurrentVersionText">v1.0.0</span></p>
             <p class="modal-description" style="margin-top: 10px;">
-              您的智云盘核心引擎与所有组件均处于最新最稳状态，无需任何操作。
+              您正在使用 DPSir 智云盘最新版本，所有功能与体验均已保持最新状态。
             </p>
             <div class="modal-actions" style="margin-top: 18px;">
-              <button id="closeUpdateLatestBtn" class="primary" type="button">我知道了</button>
+              <button id="closeUpdateLatestBtn" class="primary" type="button">知道了</button>
             </div>
           </div>
 
@@ -573,34 +573,34 @@
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/>
               </svg>
             </div>
-            <h3 style="margin: 8px 0 4px; font-size: 16px;">发现可用新版本！</h3>
+            <h3 style="margin: 8px 0 4px; font-size: 16px;">发现新版本</h3>
             <p class="update-version-tag">
               <span id="updateAvailCurrentVer">v1.0.0</span> ➔ <strong id="updateAvailLatestVer" style="color: #2563eb;">v1.0.1</strong>
             </p>
             
             <div class="update-changelog-box">
-              <div class="changelog-title">📋 本次更新内容：</div>
+              <div class="changelog-title">更新内容</div>
               <ul id="updateChangelogList" class="changelog-list"></ul>
             </div>
 
             <p class="modal-hint" style="margin-top: 10px;">
-              💡 <strong>无感升级说明：</strong>在线升级仅热替换核心脚本，<strong>您的所有个人文件、照片及账号密码 100% 独立保留不受任何影响</strong>。升级完成后服务将自动平滑热重启（约 2 秒）。
+              💡 <strong>更新说明：</strong>本次更新仅升级应用程序组件，<strong>您的个人文件、照片及账号数据将完整保留</strong>。安装完成后将自动重启应用生效。
             </p>
 
             <div id="updateErrorBox" class="hidden" role="alert" style="margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: #fef2f2; border: 1px solid #fecaca; color: #b91c1c; font-size: 12.5px; text-align: left; line-height: 1.55; word-break: break-word;"></div>
 
             <div class="modal-actions" style="margin-top: 16px;">
               <button id="cancelUpdateBtn" class="ghost" type="button">暂不更新</button>
-              <button id="confirmApplyUpdateBtn" class="primary" type="button">🚀 立即一键在线升级</button>
+              <button id="confirmApplyUpdateBtn" class="primary" type="button">立即更新</button>
             </div>
           </div>
 
           <!-- 正在升级状态 -->
           <div id="updateApplyingView" class="update-status-view hidden">
             <div class="update-spinner"></div>
-            <h3 id="updateApplyingTitle" style="margin: 10px 0 6px; font-size: 15px;">正在极速下载并覆盖更新...</h3>
+            <h3 id="updateApplyingTitle" style="margin: 10px 0 6px; font-size: 15px;">正在下载更新...</h3>
             <p id="updateApplyingDesc" class="modal-description" style="font-size: 13px; color: #64748b;">
-              请勿关闭窗口，完成后客户端将自动热重启生效。
+              正在准备并安装最新版本，请勿关闭窗口，完成后将自动重启生效。
             </p>
             <div class="update-progress-bar">
               <div id="updateProgressFill" class="update-progress-fill"></div>
@@ -1661,7 +1661,7 @@
     <script src="/vendor/dompurify/purify.min.js"></script>
     <script src="/vendor/katex/katex.min.js"></script>
     <script src="/vendor/katex/contrib/auto-render.min.js"></script>
-    <script src="/app.js?v=20261128_v1319"></script>
+    <script src="/app.js?v=20261130_v1321"></script>
     <script src="/login-fx.js"></script>
   </body>
 </html>
