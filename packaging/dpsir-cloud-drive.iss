@@ -13,6 +13,7 @@
 AppId={{C81B8563-718D-4D3F-B5E3-A7851A31024D}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
+AppVerName={#MyAppName} v{#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 ArchitecturesInstallIn64BitMode=x64compatible
 ArchitecturesAllowed=x64compatible
@@ -33,11 +34,11 @@ CloseApplications=yes
 RestartApplications=no
 
 [Languages]
-Name: "chinesesimp"; MessagesFile: "compiler:Default.isl"
+Name: "chinesesimp"; MessagesFile: "ChineseSimplified.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "autostart"; Description: "开机自动在后台静默运行网盘服务 (端口8081常驻待命，手机可随时连，无弹窗打扰)"; GroupDescription: "自动化选项:"; Flags: unchecked
+Name: "autostart"; Description: "开机自动在后台静默运行网盘服务 (端口8081常驻待命，手机可随时连，无弹窗打扰)"; GroupDescription: "自动化选项："; Flags: unchecked
 
 [InstallDelete]
 ; 清理可能残留的旧版本启动项，确保干净安装
