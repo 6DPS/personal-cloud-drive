@@ -6728,10 +6728,18 @@ function applyFolderData(data, options = {}) {
   }
 
   const itemsIdentical = !pathChanged && areFolderItemsEqual(state.folderRawItems, data.items);
-  if (itemsIdentical && options.silent) {
+  if (itemsIdentical && (options.silent || options.skipIfIdentical)) {
     if (storageRoot) {
       storageRoot.textContent = compactStoragePath(data.storageRoot);
       storageRoot.title = data.storageRoot;
+    }
+    if (!options.silent) {
+      if (state.categoryMode) {
+        const catLabel = QUICK_CATEGORY_LABELS[state.categoryMode] || state.categoryMode;
+        setStatus(`当前目录「${displayFolder(state.path)}」下${catLabel}共有 ${state.items.length} 个文件。`);
+      } else {
+        setStatus(`已加载 ${state.items.length} 个项目，上传将保存到当前目录。`);
+      }
     }
     scheduleStorageUsageRefresh();
     return;
@@ -6820,6 +6828,10 @@ async function loadFolder(path = state.path, options = {}) {
   if (state.categoryMode && path !== state.path && !options.preserveCategory) {
     state.categoryMode = "";
   }
+  if (backBtn && !path && !state.categoryMode && !options.preserveCategory) {
+    backBtn.disabled = true;
+    if (document.activeElement === backBtn) backBtn.blur();
+  }
   syncSidebarCategoryUi();
   const cached = !options.forceRefresh ? getCachedFolder(path) : null;
   let cachedRendered = false;
@@ -6844,6 +6856,7 @@ async function loadFolder(path = state.path, options = {}) {
       if (requestSeq !== state.folderLoadRequestSeq || controller.signal.aborted) return;
       data = await api(`/api/list?path=${encodeURIComponent(path)}`, { signal: controller.signal });
     } else {
+      if (backBtn) backBtn.disabled = !state.path && !state.categoryMode;
       if (!options.silent) {
         setStatus(friendlyErrorMessage(error, "目录加载失败，请检查网络或刷新重试"));
       }
@@ -6853,7 +6866,7 @@ async function loadFolder(path = state.path, options = {}) {
   if (requestSeq !== state.folderLoadRequestSeq || controller.signal.aborted) return;
   setCachedFolder(data);
   if (cachedRendered) {
-    applyFolderData(data, { ...options, noAnimation: true, animateAi: false });
+    applyFolderData(data, { ...options, noAnimation: true, animateAi: false, skipIfIdentical: true });
   } else {
     applyFolderData(data, options);
   }

@@ -2802,12 +2802,7 @@ tr:hover .name-cell .star-toggle-btn {
   cursor: not-allowed !important;
   pointer-events: none !important;
   transform: translate3d(0, 0, 0) scale(1) !important;
-  transition:
-    background-color 140ms ease,
-    border-color 140ms ease,
-    color 140ms ease,
-    opacity 140ms ease,
-    box-shadow 140ms ease !important;
+  transition: none !important;
 }
 
 #backBtn:disabled svg,
