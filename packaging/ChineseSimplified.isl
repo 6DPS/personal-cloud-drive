@@ -131,9 +131,9 @@ UserInfoSerial=序列号(&S)：
 UserInfoNameRequired=您必须输入用户名。
 
 ; *** 选择目标位置页
-WizardSelectDir=选择目标位置
-SelectDirDesc=您想将 [name] 安装在哪里？
-SelectDirLabel3=安装程序将把 [name] 安装到以下文件夹中。
+WizardSelectDir=选择程序安装位置
+SelectDirDesc=您想将 [name] 程序本体安装在哪里？
+SelectDirLabel3=安装程序将把 [name] 软件本体安装到以下文件夹（可直接修改路径或自定义文件夹名称）。
 SelectDirBrowseLabel=点击“下一步”继续。如需选择其他文件夹，请点击“浏览”。
 DiskSpaceGBLabel=至少需要 [gb] GB 的可用磁盘空间。
 DiskSpaceMBLabel=至少需要 [mb] MB 的可用磁盘空间。
@@ -187,7 +187,7 @@ ReadyLabel1=安装程序现已准备就绪，可以开始在您的计算机上�
 ReadyLabel2a=点击“安装”继续安装；如需查看或更改任何设置，请点击“上一步”。
 ReadyLabel2b=点击“安装”继续安装。
 ReadyMemoUserInfo=用户信息：
-ReadyMemoDir=目标位置：
+ReadyMemoDir=程序安装位置：
 ReadyMemoType=安装类型：
 ReadyMemoComponents=选定组件：
 ReadyMemoGroup=开始菜单文件夹：
