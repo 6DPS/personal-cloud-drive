@@ -9400,20 +9400,41 @@ $("#logoutBtn").addEventListener("click", async () => {
 
 backBtn.addEventListener("click", () => {
   if (state.trashMode) {
+    const target = state.path || "";
+    if (!target) {
+      backBtn.disabled = true;
+      backBtn.blur();
+    }
     exitTrashMode();
-    loadFolder(state.path || "");
+    loadFolder(target);
     return;
   }
   if (state.starredMode) {
+    const target = state.path || "";
+    if (!target) {
+      backBtn.disabled = true;
+      backBtn.blur();
+    }
     exitStarredMode();
-    loadFolder(state.path || "");
+    loadFolder(target);
     return;
   }
   if (state.categoryMode) {
+    if (!state.path) {
+      backBtn.disabled = true;
+      backBtn.blur();
+    }
     applyCurrentFolderCategory("");
     return;
   }
-  loadFolder(parentPath(state.path));
+  const target = parentPath(state.path);
+  if (!target) {
+    backBtn.disabled = true;
+    backBtn.blur();
+  }
+  loadFolder(target).catch(() => {
+    backBtn.disabled = !state.path && !state.categoryMode;
+  });
 });
 $("#uploadBtn").addEventListener("click", openUploadModal);
 aiModeToggleBtn?.addEventListener("click", () => setAiModeEnabled(!state.aiModeEnabled));

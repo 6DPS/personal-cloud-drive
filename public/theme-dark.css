@@ -297,8 +297,8 @@ html[data-theme="dark"] #registrationKeysBtn {
 html[data-theme="dark"] .sidebar-cat-btn:hover,
 html[data-theme="dark"] .sidebar-nav-btn:hover,
 html[data-theme="dark"] .admin-sub-btn:hover,
-html[data-theme="dark"] button.ghost:hover,
-html[data-theme="dark"] .icon-button:hover {
+html[data-theme="dark"] button.ghost:hover:not(:disabled),
+html[data-theme="dark"] .icon-button:hover:not(:disabled) {
   background: #3a3a3e !important;
   border-color: rgba(255, 255, 255, 0.16) !important;
 }
@@ -1982,9 +1982,14 @@ html[data-theme="dark"] .sidebar-starred-btn:hover {
   border-color: rgba(255, 214, 10, 0.4) !important;
 }
 
+html[data-theme="dark"] #backBtn:disabled,
 html[data-theme="dark"] .back-nav-btn:disabled {
-  background: #222224 !important;
-  color: rgba(235, 235, 245, 0.28) !important;
+  background-image: none !important;
+  background-color: #222224 !important;
+  border-color: rgba(255, 255, 255, 0.06) !important;
+  color: rgba(235, 235, 245, 0.3) !important;
+  box-shadow: none !important;
+  opacity: 0.5 !important;
 }
 
 html[data-theme="dark"] .sidebar-user-dock.popover-open {
