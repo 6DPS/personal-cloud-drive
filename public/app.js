@@ -6711,6 +6711,8 @@ function handleRowContextMenu(event, tr) {
 }
 
 function applyFolderData(data, options = {}) {
+  const wasSearchActive = Boolean(state.searchActive);
+  const forceRender = Boolean(state.folderDomDirty || wasSearchActive || options.forceRender);
   state.searchActive = false;
   state.searchQuery = "";
   state.searchRawItems = [];
@@ -6727,7 +6729,7 @@ function applyFolderData(data, options = {}) {
     saveAiConversation();
   }
 
-  const itemsIdentical = !pathChanged && areFolderItemsEqual(state.folderRawItems, data.items);
+  const itemsIdentical = !pathChanged && !forceRender && areFolderItemsEqual(state.folderRawItems, data.items);
   if (itemsIdentical && (options.silent || options.skipIfIdentical)) {
     if (storageRoot) {
       storageRoot.textContent = compactStoragePath(data.storageRoot);
@@ -6748,6 +6750,7 @@ function applyFolderData(data, options = {}) {
   if (pathChanged && !options.preserveCategory) {
     state.categoryMode = "";
   }
+  state.folderDomDirty = false;
   state.path = data.path;
   state.folderRawItems = Array.isArray(data.items) ? data.items : [];
   applyCategoryCounts(computeFolderCategoryCounts(state.folderRawItems));
@@ -6875,6 +6878,7 @@ async function loadFolder(path = state.path, options = {}) {
 
 function applySearchData(data) {
   state.searchActive = true;
+  state.folderDomDirty = true;
   state.searchQuery = data.query || "";
   state.searchRawItems = data.results || [];
   state.searchCategory = "all";
@@ -10191,6 +10195,7 @@ function refreshUserSessionState() {
 function exitStarredMode() {
   if (!state.starredMode) return;
   state.starredMode = false;
+  state.folderDomDirty = true;
   state.selectedPaths.clear();
   state.selectionMode = false;
   updateSelectionUi();
@@ -10210,6 +10215,7 @@ async function loadStarred(options = {}) {
   exitTrashMode();
   exitCategoryMode();
   state.starredMode = true;
+  state.folderDomDirty = true;
   syncSidebarCategoryUi();
   state.searchActive = false;
   if (!options?.preserveSelection) {
@@ -10906,6 +10912,7 @@ async function loadTrash(options = {}) {
   exitStarredMode();
   exitCategoryMode();
   state.trashMode = true;
+  state.folderDomDirty = true;
   syncSidebarCategoryUi();
   state.searchActive = false;
   if (!options?.preserveSelection) {
