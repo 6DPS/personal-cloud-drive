@@ -699,7 +699,21 @@ function loadAiConversation(mode, item, key) {
   return saved?.length ? cloneAiMessages(saved) : aiInitialMessages(mode, item);
 }
 
+function isAiConfigured() {
+  return Boolean(state.aiConfig?.configured);
+}
+
 function getActiveAiModelEntry() {
+  if (!isAiConfigured()) {
+    return {
+      id: "",
+      label: "未配置模型",
+      vendor: "",
+      accent: "#94a3b8",
+      tag: "",
+      desc: "",
+    };
+  }
   const list = Array.isArray(state.aiConfig?.models) ? state.aiConfig.models : [];
   if (state.aiSelectedModelId) {
     const found = list.find((m) => m.id === state.aiSelectedModelId);
@@ -711,8 +725,8 @@ function getActiveAiModelEntry() {
     return list[0];
   }
   return {
-    id: state.aiConfig?.model || "deepseek-v4-pro",
-    label: state.aiConfig?.modelLabel || state.aiConfig?.model || "deepseek-v4-pro",
+    id: state.aiConfig?.model || "",
+    label: state.aiConfig?.modelLabel || state.aiConfig?.model || "AI 模型",
     vendor: state.aiConfig?.providerLabel || "AI",
     accent: "#14b8a6",
     tag: "",
@@ -721,6 +735,7 @@ function getActiveAiModelEntry() {
 }
 
 function aiModelDisplayName() {
+  if (state.aiConfigLoaded && !isAiConfigured()) return "未配置模型";
   const active = getActiveAiModelEntry();
   return active.label || active.id || "AI 模型";
 }
@@ -730,22 +745,29 @@ function aiProviderDisplayName() {
 }
 
 function aiSummaryModelDisplayName() {
+  if (state.aiConfigLoaded && !isAiConfigured()) return "未配置模型";
   return state.aiConfig?.summaryModelLabel || state.aiConfig?.summaryModel || aiModelDisplayName();
 }
 
 function syncAiModelSwitcherUi() {
+  const configured = isAiConfigured();
   const active = getActiveAiModelEntry();
-  const list = Array.isArray(state.aiConfig?.models) ? state.aiConfig.models : [];
-  const multi = list.length > 1;
+  const list = configured && Array.isArray(state.aiConfig?.models) ? state.aiConfig.models : [];
+  const multi = configured && list.length > 1;
   if (aiModelSwitchLabel) {
-    aiModelSwitchLabel.textContent = active.label || active.id;
+    aiModelSwitchLabel.textContent = configured ? (active.label || active.id || "AI 模型") : "未配置模型";
   }
   if (aiModelSwitchBtn) {
     aiModelSwitchBtn.classList.toggle("is-single", !multi);
-    aiModelSwitchBtn.style.setProperty("--model-accent", active.accent || "#14b8a6");
-    aiModelSwitchBtn.title = multi
-      ? `当前模型：${active.label || active.id}（${aiProviderDisplayName()}）· 点击切换其他模型`
-      : `当前模型：${active.label || active.id}（${aiProviderDisplayName()}）`;
+    aiModelSwitchBtn.classList.toggle("is-unconfigured", !configured);
+    aiModelSwitchBtn.style.setProperty("--model-accent", configured ? (active.accent || "#14b8a6") : "#94a3b8");
+    if (!configured) {
+      aiModelSwitchBtn.title = "尚未配置 AI 大模型：请在安装目录 .env 文件或系统环境变量中填写任意厂商 API Key 后重启网盘";
+    } else {
+      aiModelSwitchBtn.title = multi
+        ? `当前模型：${active.label || active.id}（${aiProviderDisplayName()}）· 点击切换其他模型`
+        : `当前模型：${active.label || active.id}（${aiProviderDisplayName()}）`;
+    }
   }
   syncAiGlobalBtnUi();
   syncAiWebSearchUi();
@@ -806,6 +828,11 @@ function openAiModelPopover() {
 }
 
 function toggleAiModelPopover() {
+  if (!isAiConfigured()) {
+    closeAiModelPopover();
+    setStatus("尚未配置 AI 大模型：请在安装目录 .env 文件或系统环境变量中填写任意厂商 API Key 后重启网盘");
+    return;
+  }
   if (!aiModelPopover) return;
   if (aiModelPopover.classList.contains("hidden")) {
     openAiModelPopover();

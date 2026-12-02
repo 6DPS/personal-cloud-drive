@@ -1,8 +1,8 @@
 {
   "name": "personal-cloud-drive",
-  "version": "1.3.30",
+  "version": "1.4.0",
   "changelog": [
-    "全量打通国内及海外 10 大主流模型厂商的官方深度思考/极速直答切换协议（火山方舟、DeepSeek、阿里通义千问 enable_thinking、智谱 GLM thinking、月之暗面 Kimi thinking、硅基流动 enable_thinking、本地 Ollama think 以及 Claude/Gemini/OpenAI 推理系列），并具备独立于联网搜索的 HTTP 400 自动安全降级"
+    "全协议多厂商 AI 引擎 1.4 里程碑发布：支持火山方舟 9 款旗舰模型与国内外 10 大主流厂商官网 API（含官方深度思考/极速直答真切换与 8 大厂商原生联网），并优化未配置模型时的 UI 状态为清晰「未配置模型」提示与点击引导"
   ],
   "private": true,
   "description": "DPSir 个人私有智云盘 (Personal Cloud Drive) - 核心服务与依赖配置",

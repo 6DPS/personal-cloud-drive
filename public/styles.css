@@ -13445,6 +13445,23 @@ aside.ai-drawer {
   cursor: default;
 }
 
+.ai-composer-toggles .ai-model-switch-btn.is-unconfigured {
+  cursor: pointer;
+  background: rgba(241, 245, 249, 0.94);
+  border-color: rgba(203, 213, 225, 0.85);
+  color: #64748b;
+}
+
+.ai-composer-toggles .ai-model-switch-btn.is-unconfigured:hover {
+  background: rgba(226, 232, 240, 0.92);
+  border-color: rgba(148, 163, 184, 0.72);
+  color: #334155;
+}
+
+.ai-composer-toggles .ai-model-switch-btn.is-unconfigured .ai-model-dot {
+  box-shadow: none;
+}
+
 .ai-composer-toggles .ai-model-switch-btn.is-single .ai-model-chevron {
   display: none;
 }
@@ -13669,6 +13686,18 @@ aside.ai-drawer {
   background: rgba(20, 184, 166, 0.13);
   border-color: rgba(45, 212, 191, 0.28);
   color: #5eead4;
+}
+
+:root[data-theme="dark"] .ai-composer-toggles .ai-model-switch-btn.is-unconfigured {
+  background: rgba(148, 163, 184, 0.12);
+  border-color: rgba(148, 163, 184, 0.26);
+  color: #94a3b8;
+}
+
+:root[data-theme="dark"] .ai-composer-toggles .ai-model-switch-btn.is-unconfigured:hover {
+  background: rgba(148, 163, 184, 0.2);
+  border-color: rgba(148, 163, 184, 0.42);
+  color: #cbd5e1;
 }
 
 :root[data-theme="dark"] .ai-composer-toggles .ai-model-switch-btn:hover:not(.is-single),
