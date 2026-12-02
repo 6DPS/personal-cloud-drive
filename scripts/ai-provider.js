@@ -485,8 +485,12 @@ function resolveAiConfig(env = process.env) {
     custom: genericModelsRaw,
   };
 
+  const explicitArkModel = Boolean(String(env.ARK_MODEL || env.DOUBAO_MODEL || genericModel || "").trim());
+  const explicitArkModels = Boolean(String(env.ARK_MODELS || env.DOUBAO_MODELS || genericModelsRaw || "").trim());
+  const defaultArkSummary =
+    explicitArkModel || explicitArkModels ? "" : preset.defaultSummaryModel;
   const summaryEnvByProvider = {
-    ark: env.ARK_SUMMARY_MODEL || env.DOUBAO_SUMMARY_MODEL || genericSummaryModel || preset.defaultSummaryModel,
+    ark: env.ARK_SUMMARY_MODEL || env.DOUBAO_SUMMARY_MODEL || genericSummaryModel || defaultArkSummary,
     deepseek: env.DEEPSEEK_SUMMARY_MODEL || genericSummaryModel || preset.defaultSummaryModel,
     openai: env.OPENAI_SUMMARY_MODEL || genericSummaryModel || preset.defaultSummaryModel,
     anthropic: env.ANTHROPIC_SUMMARY_MODEL || genericSummaryModel || preset.defaultSummaryModel,
@@ -799,6 +803,27 @@ function collectAnthropicSources(value, sources = []) {
   return sources;
 }
 
+function normalizeAlternatingMessages(messages = []) {
+  const cleaned = [];
+  for (const m of Array.isArray(messages) ? messages : []) {
+    if (!m) continue;
+    const role = m.role === "assistant" ? "assistant" : "user";
+    const text = String(m.content || "").trim();
+    if (!text) continue;
+    if (cleaned.length === 0 && role === "assistant") continue;
+    const prev = cleaned[cleaned.length - 1];
+    if (prev && prev.role === role) {
+      prev.content = `${prev.content}\n\n${text}`;
+    } else {
+      cleaned.push({ role, content: text });
+    }
+  }
+  if (cleaned.length === 0) {
+    cleaned.push({ role: "user", content: "你好" });
+  }
+  return cleaned;
+}
+
 function parseAnthropicResponse(data = {}) {
   const blocks = Array.isArray(data?.content) ? data.content : [];
   const textParts = [];
@@ -896,7 +921,9 @@ function buildOpenAiChatBody({ config, modelId, apiMessages, stream = false, web
   if (webSearchEnabled) {
     if (config.provider === "qwen") {
       body.enable_search = true;
-      body.search_options = { enable_source: true, enable_citation: true };
+      if (!thinkingOption?.skipSearchOptions) {
+        body.search_options = { enable_source: true, enable_citation: true };
+      }
     } else if (config.provider === "zhipu") {
       body.tools = [{ type: "web_search", web_search: { enable: true, search_result: true } }];
     }
@@ -918,7 +945,7 @@ async function fetchOpenAiChat({ config, modelId, apiMessages, webSearchEnabled,
   const endpoint = `${config.baseUrl}/chat/completions`;
   const headers = openAiHeaders(config);
 
-  const attemptFetch = async (minimal = false, forceMaxCompletionTokens = false) => {
+  const attemptFetch = async (minimal = false, forceMaxCompletionTokens = false, skipSearchOptions = false) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -930,6 +957,7 @@ async function fetchOpenAiChat({ config, modelId, apiMessages, webSearchEnabled,
         webSearchEnabled: minimal ? false : webSearchEnabled,
         thinkingEnabled,
         isSummary: false,
+        thinkingOption: skipSearchOptions ? { skipSearchOptions: true } : null,
         reasoningEffort,
         minimal,
       });
@@ -953,9 +981,15 @@ async function fetchOpenAiChat({ config, modelId, apiMessages, webSearchEnabled,
   };
 
   try {
-    let { response, raw, data } = await attemptFetch(false, false);
+    let webSearchDropped = false;
+    let { response, raw, data } = await attemptFetch(false, false, false);
 
-    // Auto-fallback to clean minimal OpenAI payload if optional params cause HTTP 400
+    // Stage 1 fallback for Qwen: retry enable_search without search_options if 400
+    if (!response.ok && response.status === 400 && webSearchEnabled && config.provider === "qwen") {
+      ({ response, raw, data } = await attemptFetch(false, false, true));
+    }
+
+    // Stage 2 fallback: clean minimal OpenAI payload if optional params still cause HTTP 400
     if (!response.ok && response.status === 400) {
       const detailText = String(data?.error?.message || data?.message || raw || "");
       const needsMaxCompletion = /max_completion_tokens/i.test(detailText);
@@ -965,7 +999,8 @@ async function fetchOpenAiChat({ config, modelId, apiMessages, webSearchEnabled,
         (webSearchEnabled && (config.provider === "qwen" || config.provider === "zhipu")) ||
         needsMaxCompletion;
       if (hadExtras) {
-        ({ response, raw, data } = await attemptFetch(true, needsMaxCompletion));
+        if (webSearchEnabled) webSearchDropped = true;
+        ({ response, raw, data } = await attemptFetch(true, needsMaxCompletion, true));
       }
     }
 
@@ -1015,7 +1050,7 @@ async function fetchOpenAiChat({ config, modelId, apiMessages, webSearchEnabled,
       }
     }
 
-    const webSupported = Boolean(config.supportsWebSearch && (config.provider === "qwen" || config.provider === "zhipu"));
+    const webSupported = Boolean(!webSearchDropped && config.supportsWebSearch && (config.provider === "qwen" || config.provider === "zhipu"));
     return {
       text: parsed.text,
       reasoning: parsed.reasoning,
@@ -1087,6 +1122,9 @@ function parseArkResponsesOutput(data = {}) {
     }
   }
 
+  if (!textParts.length && typeof data?.output_text === "string" && data.output_text.trim()) {
+    textParts.push(data.output_text.trim());
+  }
   const combined = extractTextAndReasoning(textParts.join("\n").trim(), reasoningParts.join("\n\n").trim());
   return {
     text: combined.text,
@@ -1322,7 +1360,11 @@ async function fetchMoonshotWebSearch({ config, modelId, apiMessages, timeoutMs,
       const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
 
       if (choice.finish_reason === "tool_calls" && toolCalls.length > 0) {
-        loopMessages.push(msg);
+        loopMessages.push({
+          role: "assistant",
+          content: typeof msg.content === "string" ? msg.content : "",
+          tool_calls: toolCalls,
+        });
         for (const tc of toolCalls) {
           searchRequests += 1;
           loopMessages.push({
@@ -1367,7 +1409,7 @@ async function fetchMoonshotWebSearch({ config, modelId, apiMessages, timeoutMs,
   }
 }
 
-async function fetchAnthropicChat({ config, modelId, systemPrompt, messages, webSearchEnabled, timeoutMs, reasoningEffort, anthropicMaxTokens, onIssue }) {
+async function fetchAnthropicChat({ config, modelId, systemPrompt, messages, webSearchEnabled, thinkingEnabled = true, timeoutMs, reasoningEffort, anthropicMaxTokens, onIssue }) {
   const base = config.provider === "deepseek" ? config.anthropicBaseUrl : config.baseUrl;
   const endpoint = base.endsWith("/v1/messages")
     ? base
@@ -1375,6 +1417,7 @@ async function fetchAnthropicChat({ config, modelId, systemPrompt, messages, web
       ? `${base}/messages`
       : `${base}/v1/messages`;
 
+  const normalizedMessages = normalizeAlternatingMessages(messages);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -1382,17 +1425,14 @@ async function fetchAnthropicChat({ config, modelId, systemPrompt, messages, web
       model: modelId,
       max_tokens: anthropicMaxTokens || 8192,
       system: systemPrompt,
-      messages: messages.map((m) => ({
-        role: m.role === "assistant" ? "assistant" : "user",
-        content: m.content,
-      })),
+      messages: normalizedMessages,
       stream: false,
     };
 
     if (webSearchEnabled) {
       body.tools = [{ type: "web_search_20250305", name: "web_search" }];
     }
-    if (config.provider === "deepseek") {
+    if (config.provider === "deepseek" && thinkingEnabled !== false) {
       body.thinking = { type: "enabled" };
       body.output_config = { effort: reasoningEffort || "high" };
     }
@@ -1461,12 +1501,13 @@ async function fetchAnthropicChat({ config, modelId, systemPrompt, messages, web
 
 async function fetchGeminiChat({ config, modelId, systemPrompt, messages, webSearchEnabled, timeoutMs, onIssue }) {
   const endpoint = `${config.baseUrl}/models/${encodeURIComponent(modelId)}:generateContent`;
+  const normalizedMessages = normalizeAlternatingMessages(messages);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const body = {
       systemInstruction: { parts: [{ text: systemPrompt }] },
-      contents: messages.map((m) => ({
+      contents: normalizedMessages.map((m) => ({
         role: m.role === "assistant" ? "model" : "user",
         parts: [{ text: String(m.content || "") }],
       })),
@@ -1515,7 +1556,12 @@ async function fetchGeminiChat({ config, modelId, systemPrompt, messages, webSea
     }
     const parsed = extractTextAndReasoning(textParts.join(""), thoughtParts.join("\n\n"));
     if (!parsed.text.trim()) {
-      throw Object.assign(new Error("Gemini 没有返回有效内容，请稍后再试。"), {
+      const finishReason = String(candidate?.finishReason || "");
+      const msg =
+        finishReason === "SAFETY" || finishReason === "RECITATION"
+          ? `Gemini 因内容安全策略 (${finishReason}) 未输出回答，请换一种表达方式重试。`
+          : "Gemini 没有返回有效内容，请稍后再试。";
+      throw Object.assign(new Error(msg), {
         status: 502,
         code: "AI_EMPTY_RESPONSE",
       });
@@ -1750,6 +1796,7 @@ async function callAiChat({
           systemPrompt,
           messages,
           webSearchEnabled,
+          thinkingEnabled,
           timeoutMs,
           reasoningEffort,
           anthropicMaxTokens,
