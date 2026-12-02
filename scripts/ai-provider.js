@@ -113,7 +113,7 @@ const PROVIDER_PRESETS = {
     defaultSummaryModel: "",
     requiresKey: true,
     supportsWebSearch: true,
-    supportsDisableThinking: false,
+    supportsDisableThinking: true,
     supportsDeepSeekThinking: false,
     keyHint: "OPENAI_API_KEY",
   },
@@ -126,7 +126,7 @@ const PROVIDER_PRESETS = {
     defaultSummaryModel: "",
     requiresKey: true,
     supportsWebSearch: true,
-    supportsDisableThinking: false,
+    supportsDisableThinking: true,
     supportsDeepSeekThinking: false,
     keyHint: "ANTHROPIC_API_KEY",
   },
@@ -139,7 +139,7 @@ const PROVIDER_PRESETS = {
     defaultSummaryModel: "",
     requiresKey: true,
     supportsWebSearch: true,
-    supportsDisableThinking: false,
+    supportsDisableThinking: true,
     supportsDeepSeekThinking: false,
     keyHint: "GEMINI_API_KEY",
   },
@@ -152,7 +152,7 @@ const PROVIDER_PRESETS = {
     defaultSummaryModel: "",
     requiresKey: true,
     supportsWebSearch: true,
-    supportsDisableThinking: false,
+    supportsDisableThinking: true,
     supportsDeepSeekThinking: false,
     keyHint: "DASHSCOPE_API_KEY 或 QWEN_API_KEY",
   },
@@ -165,7 +165,7 @@ const PROVIDER_PRESETS = {
     defaultSummaryModel: "",
     requiresKey: true,
     supportsWebSearch: true,
-    supportsDisableThinking: false,
+    supportsDisableThinking: true,
     supportsDeepSeekThinking: false,
     keyHint: "ZHIPU_API_KEY",
   },
@@ -178,7 +178,7 @@ const PROVIDER_PRESETS = {
     defaultSummaryModel: "",
     requiresKey: true,
     supportsWebSearch: true,
-    supportsDisableThinking: false,
+    supportsDisableThinking: true,
     supportsDeepSeekThinking: false,
     keyHint: "MOONSHOT_API_KEY",
   },
@@ -191,7 +191,7 @@ const PROVIDER_PRESETS = {
     defaultSummaryModel: "",
     requiresKey: true,
     supportsWebSearch: false,
-    supportsDisableThinking: false,
+    supportsDisableThinking: true,
     supportsDeepSeekThinking: false,
     keyHint: "SILICONFLOW_API_KEY",
   },
@@ -217,7 +217,7 @@ const PROVIDER_PRESETS = {
     defaultSummaryModel: "",
     requiresKey: false,
     supportsWebSearch: false,
-    supportsDisableThinking: false,
+    supportsDisableThinking: true,
     supportsDeepSeekThinking: false,
     keyHint: "OLLAMA_MODEL",
   },
@@ -888,7 +888,65 @@ function isOpenAiReasoningModel(modelId = "") {
   return /^o[134](-|$)/.test(m) || /^gpt-5/.test(m);
 }
 
-function buildOpenAiChatBody({ config, modelId, apiMessages, stream = false, webSearchEnabled = false, thinkingEnabled = true, isSummary = false, thinkingOption = null, reasoningEffort = "high", minimal = false }) {
+function isAnthropicThinkingCapableModel(modelId = "") {
+  const id = String(modelId || "").toLowerCase();
+  return /claude-(?:3-7|sonnet-4|opus-4|haiku-4-5|4)/.test(id);
+}
+
+function applyOpenAiThinkingParams(body, { config, modelId, thinkingEnabled = true, isSummary = false, thinkingOption = null, reasoningEffort = "high" }) {
+  const provider = config?.provider || "";
+  if (isSummary) {
+    const disabled = !thinkingOption || thinkingOption.type !== "enabled";
+    if (provider === "ark" || provider === "deepseek" || provider === "zhipu" || provider === "moonshot") {
+      body.thinking = thinkingOption || { type: "disabled" };
+      return true;
+    }
+    if (provider === "qwen" || provider === "siliconflow") {
+      body.enable_thinking = !disabled;
+      return true;
+    }
+    if (provider === "ollama") {
+      body.think = !disabled;
+      return true;
+    }
+    if (provider === "openai" && isOpenAiReasoningModel(modelId)) {
+      body.reasoning_effort = disabled ? "low" : (reasoningEffort || "high");
+      return true;
+    }
+    return false;
+  }
+
+  if (provider === "ark" || provider === "zhipu" || provider === "moonshot") {
+    body.thinking = { type: thinkingEnabled ? "enabled" : "disabled" };
+    return true;
+  }
+  if (provider === "deepseek") {
+    if (!thinkingEnabled) {
+      body.thinking = { type: "disabled" };
+    } else if (config.supportsDeepSeekThinking) {
+      body.thinking = { type: "enabled" };
+      body.reasoning_effort = reasoningEffort;
+    } else {
+      body.thinking = { type: "enabled" };
+    }
+    return true;
+  }
+  if (provider === "qwen" || provider === "siliconflow") {
+    body.enable_thinking = Boolean(thinkingEnabled);
+    return true;
+  }
+  if (provider === "ollama") {
+    body.think = Boolean(thinkingEnabled);
+    return true;
+  }
+  if (provider === "openai" && isOpenAiReasoningModel(modelId)) {
+    body.reasoning_effort = thinkingEnabled ? (reasoningEffort || "high") : "low";
+    return true;
+  }
+  return false;
+}
+
+function buildOpenAiChatBody({ config, modelId, apiMessages, stream = false, webSearchEnabled = false, thinkingEnabled = true, includeThinking = true, isSummary = false, thinkingOption = null, reasoningEffort = "high", minimal = false }) {
   const body = {
     model: modelId,
     messages: apiMessages,
@@ -903,18 +961,19 @@ function buildOpenAiChatBody({ config, modelId, apiMessages, stream = false, web
 
   if (minimal) return body;
 
-  if (isSummary) {
-    if (config.supportsDisableThinking && thinkingOption) {
-      body.thinking = thinkingOption;
-    }
-    return body;
+  if (includeThinking) {
+    applyOpenAiThinkingParams(body, {
+      config,
+      modelId,
+      thinkingEnabled,
+      isSummary,
+      thinkingOption,
+      reasoningEffort,
+    });
   }
 
-  if (!thinkingEnabled && config.supportsDisableThinking) {
-    body.thinking = { type: "disabled" };
-  } else if (config.provider === "deepseek" && config.supportsDeepSeekThinking) {
-    body.thinking = { type: "enabled" };
-    body.reasoning_effort = reasoningEffort;
+  if (isSummary) {
+    return body;
   }
 
   // Native OpenAI-compatible web search parameters for Qwen & Zhipu
@@ -945,7 +1004,7 @@ async function fetchOpenAiChat({ config, modelId, apiMessages, webSearchEnabled,
   const endpoint = `${config.baseUrl}/chat/completions`;
   const headers = openAiHeaders(config);
 
-  const attemptFetch = async (minimal = false, forceMaxCompletionTokens = false, skipSearchOptions = false) => {
+  const attemptFetch = async ({ minimal = false, includeThinking = true, forceMaxCompletionTokens = false, skipSearchOptions = false } = {}) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -956,6 +1015,7 @@ async function fetchOpenAiChat({ config, modelId, apiMessages, webSearchEnabled,
         stream: false,
         webSearchEnabled: minimal ? false : webSearchEnabled,
         thinkingEnabled,
+        includeThinking: minimal ? false : includeThinking,
         isSummary: false,
         thinkingOption: skipSearchOptions ? { skipSearchOptions: true } : null,
         reasoningEffort,
@@ -965,6 +1025,11 @@ async function fetchOpenAiChat({ config, modelId, apiMessages, webSearchEnabled,
         body.max_completion_tokens = body.max_tokens;
         delete body.max_tokens;
       }
+      const hadThinkingParam =
+        Object.prototype.hasOwnProperty.call(body, "thinking") ||
+        Object.prototype.hasOwnProperty.call(body, "enable_thinking") ||
+        Object.prototype.hasOwnProperty.call(body, "think") ||
+        Object.prototype.hasOwnProperty.call(body, "reasoning_effort");
       const response = await fetch(endpoint, {
         method: "POST",
         headers,
@@ -974,7 +1039,7 @@ async function fetchOpenAiChat({ config, modelId, apiMessages, webSearchEnabled,
       const raw = await response.text();
       let data = null;
       try { data = raw ? JSON.parse(raw) : null; } catch {}
-      return { response, raw, data };
+      return { response, raw, data, hadThinkingParam };
     } finally {
       clearTimeout(timer);
     }
@@ -982,25 +1047,31 @@ async function fetchOpenAiChat({ config, modelId, apiMessages, webSearchEnabled,
 
   try {
     let webSearchDropped = false;
-    let { response, raw, data } = await attemptFetch(false, false, false);
+    let skipThinking = false;
+    let { response, raw, data, hadThinkingParam } = await attemptFetch({ minimal: false, includeThinking: true });
 
-    // Stage 1 fallback for Qwen: retry enable_search without search_options if 400
-    if (!response.ok && response.status === 400 && webSearchEnabled && config.provider === "qwen") {
-      ({ response, raw, data } = await attemptFetch(false, false, true));
+    // Stage 1 fallback: drop thinking parameter first (preserves web_search on older/non-thinking models)
+    if (!response.ok && response.status === 400 && hadThinkingParam) {
+      skipThinking = true;
+      ({ response, raw, data } = await attemptFetch({ minimal: false, includeThinking: false }));
     }
 
-    // Stage 2 fallback: clean minimal OpenAI payload if optional params still cause HTTP 400
+    // Stage 2 fallback for Qwen: retry enable_search without search_options if 400
+    if (!response.ok && response.status === 400 && webSearchEnabled && config.provider === "qwen") {
+      ({ response, raw, data } = await attemptFetch({ minimal: false, includeThinking: !skipThinking, skipSearchOptions: true }));
+    }
+
+    // Stage 3 fallback: clean minimal OpenAI payload if optional params still cause HTTP 400
     if (!response.ok && response.status === 400) {
       const detailText = String(data?.error?.message || data?.message || raw || "");
       const needsMaxCompletion = /max_completion_tokens/i.test(detailText);
       const hadExtras =
-        config.provider === "deepseek" ||
-        (!thinkingEnabled && config.supportsDisableThinking) ||
+        hadThinkingParam ||
         (webSearchEnabled && (config.provider === "qwen" || config.provider === "zhipu")) ||
         needsMaxCompletion;
       if (hadExtras) {
         if (webSearchEnabled) webSearchDropped = true;
-        ({ response, raw, data } = await attemptFetch(true, needsMaxCompletion, true));
+        ({ response, raw, data } = await attemptFetch({ minimal: true, includeThinking: false, forceMaxCompletionTokens: needsMaxCompletion, skipSearchOptions: true }));
       }
     }
 
@@ -1157,8 +1228,8 @@ async function fetchArkResponsesWebSearch({ config, modelId, systemPrompt, messa
         tools: [{ type: "web_search" }],
         input: inputMessages,
       };
-      if (includeThinking && !thinkingEnabled) {
-        body.thinking = { type: "disabled" };
+      if (includeThinking) {
+        body.thinking = { type: thinkingEnabled ? "enabled" : "disabled" };
       }
       const response = await fetch(endpoint, {
         method: "POST",
@@ -1177,7 +1248,7 @@ async function fetchArkResponsesWebSearch({ config, modelId, systemPrompt, messa
 
   try {
     let { response, raw, data } = await attemptResponses(true);
-    if (!response.ok && response.status === 400 && !thinkingEnabled) {
+    if (!response.ok && response.status === 400) {
       ({ response, raw, data } = await attemptResponses(false));
     }
 
@@ -1223,7 +1294,7 @@ async function fetchArkResponsesWebSearch({ config, modelId, systemPrompt, messa
   }
 }
 
-async function fetchOpenAiResponsesWebSearch({ config, modelId, systemPrompt, messages, timeoutMs, onIssue }) {
+async function fetchOpenAiResponsesWebSearch({ config, modelId, systemPrompt, messages, thinkingEnabled = true, reasoningEffort = "high", timeoutMs, onIssue }) {
   const endpoint = `${config.baseUrl}/responses`;
   const headers = openAiHeaders(config);
   const inputMessages = messages.map((m) => ({
@@ -1236,19 +1307,23 @@ async function fetchOpenAiResponsesWebSearch({ config, modelId, systemPrompt, me
     ],
   }));
 
-  const callResponsesTool = async (toolType) => {
+  const callResponsesTool = async (toolType, includeReasoning = true) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
+      const payload = {
+        model: modelId,
+        instructions: systemPrompt,
+        tools: [{ type: toolType }],
+        input: inputMessages,
+      };
+      if (includeReasoning && isOpenAiReasoningModel(modelId)) {
+        payload.reasoning = { effort: thinkingEnabled ? (reasoningEffort || "high") : "low" };
+      }
       const response = await fetch(endpoint, {
         method: "POST",
         headers,
-        body: JSON.stringify({
-          model: modelId,
-          instructions: systemPrompt,
-          tools: [{ type: toolType }],
-          input: inputMessages,
-        }),
+        body: JSON.stringify(payload),
         signal: controller.signal,
       });
       const raw = await response.text();
@@ -1261,9 +1336,14 @@ async function fetchOpenAiResponsesWebSearch({ config, modelId, systemPrompt, me
   };
 
   try {
-    let { response, raw, data } = await callResponsesTool("web_search_preview");
+    let includeReasoning = isOpenAiReasoningModel(modelId);
+    let { response, raw, data } = await callResponsesTool("web_search_preview", includeReasoning);
+    if (!response.ok && response.status === 400 && includeReasoning) {
+      includeReasoning = false;
+      ({ response, raw, data } = await callResponsesTool("web_search_preview", false));
+    }
     if (!response.ok && response.status === 400) {
-      ({ response, raw, data } = await callResponsesTool("web_search"));
+      ({ response, raw, data } = await callResponsesTool("web_search", includeReasoning));
     }
     if (!response.ok) {
       const detail = data?.error?.message || data?.message || raw || "OpenAI 官方联网调用失败";
@@ -1306,37 +1386,49 @@ async function fetchOpenAiResponsesWebSearch({ config, modelId, systemPrompt, me
   }
 }
 
-async function fetchMoonshotWebSearch({ config, modelId, apiMessages, timeoutMs, onIssue }) {
+async function fetchMoonshotWebSearch({ config, modelId, apiMessages, thinkingEnabled = true, timeoutMs, onIssue }) {
   const endpoint = `${config.baseUrl}/chat/completions`;
   const headers = openAiHeaders(config);
   const tools = [{ type: "builtin_function", function: { name: "$web_search" } }];
   const loopMessages = apiMessages.map((m) => ({ ...m }));
   let searchRequests = 0;
+  let includeThinking = true;
+
+  const callMoonshotRound = async (withThinking) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const body = {
+        model: modelId,
+        messages: loopMessages,
+        tools,
+        max_tokens: 8192,
+        stream: false,
+      };
+      if (withThinking) {
+        body.thinking = { type: thinkingEnabled ? "enabled" : "disabled" };
+      }
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      const raw = await response.text();
+      let data = null;
+      try { data = raw ? JSON.parse(raw) : null; } catch {}
+      return { response, raw, data };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 
   try {
     for (let round = 0; round < 4; round += 1) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      let response;
-      let raw = "";
-      let data = null;
-      try {
-        response = await fetch(endpoint, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            model: modelId,
-            messages: loopMessages,
-            tools,
-            max_tokens: 8192,
-            stream: false,
-          }),
-          signal: controller.signal,
-        });
-        raw = await response.text();
-        try { data = raw ? JSON.parse(raw) : null; } catch {}
-      } finally {
-        clearTimeout(timer);
+      let { response, raw, data } = await callMoonshotRound(includeThinking);
+      if (!response.ok && response.status === 400 && includeThinking) {
+        includeThinking = false;
+        ({ response, raw, data } = await callMoonshotRound(false));
       }
 
       if (!response.ok) {
@@ -1418,38 +1510,58 @@ async function fetchAnthropicChat({ config, modelId, systemPrompt, messages, web
       : `${base}/v1/messages`;
 
   const normalizedMessages = normalizeAlternatingMessages(messages);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const maxTokens = Math.max(2048, Number(anthropicMaxTokens || 8192));
+  const shouldAttemptAnthropicThinking =
+    thinkingEnabled !== false &&
+    (config.provider === "deepseek" || isAnthropicThinkingCapableModel(modelId));
+
+  const callAnthropic = async (includeThinking) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const body = {
+        model: modelId,
+        max_tokens: maxTokens,
+        system: systemPrompt,
+        messages: normalizedMessages,
+        stream: false,
+      };
+      if (webSearchEnabled) {
+        body.tools = [{ type: "web_search_20250305", name: "web_search" }];
+      }
+      if (includeThinking) {
+        if (config.provider === "deepseek") {
+          body.thinking = { type: "enabled" };
+          body.output_config = { effort: reasoningEffort || "high" };
+        } else {
+          const budget = Math.min(4096, Math.max(1024, Math.floor(maxTokens / 2)));
+          body.thinking = { type: "enabled", budget_tokens: budget };
+        }
+      }
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-api-key": config.apiKey,
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      const raw = await response.text();
+      let data = null;
+      try { data = raw ? JSON.parse(raw) : null; } catch {}
+      return { response, raw, data };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
   try {
-    const body = {
-      model: modelId,
-      max_tokens: anthropicMaxTokens || 8192,
-      system: systemPrompt,
-      messages: normalizedMessages,
-      stream: false,
-    };
-
-    if (webSearchEnabled) {
-      body.tools = [{ type: "web_search_20250305", name: "web_search" }];
+    let { response, raw, data } = await callAnthropic(shouldAttemptAnthropicThinking);
+    if (!response.ok && response.status === 400 && shouldAttemptAnthropicThinking) {
+      ({ response, raw, data } = await callAnthropic(false));
     }
-    if (config.provider === "deepseek" && thinkingEnabled !== false) {
-      body.thinking = { type: "enabled" };
-      body.output_config = { effort: reasoningEffort || "high" };
-    }
-
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": config.apiKey,
-        "anthropic-version": "2023-06-01",
-      },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
-    const raw = await response.text();
-    let data = null;
-    try { data = raw ? JSON.parse(raw) : null; } catch {}
 
     if (!response.ok) {
       const detail = data?.error?.message || data?.message || raw || `${config.providerLabel} API 调用失败`;
@@ -1494,43 +1606,58 @@ async function fetchAnthropicChat({ config, modelId, systemPrompt, messages, web
     };
   } catch (error) {
     throw normalizeProviderError(error, config.providerLabel);
-  } finally {
-    clearTimeout(timer);
   }
 }
 
-async function fetchGeminiChat({ config, modelId, systemPrompt, messages, webSearchEnabled, timeoutMs, onIssue }) {
+async function fetchGeminiChat({ config, modelId, systemPrompt, messages, webSearchEnabled, thinkingEnabled = true, timeoutMs, onIssue }) {
   const endpoint = `${config.baseUrl}/models/${encodeURIComponent(modelId)}:generateContent`;
   const normalizedMessages = normalizeAlternatingMessages(messages);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const body = {
-      systemInstruction: { parts: [{ text: systemPrompt }] },
-      contents: normalizedMessages.map((m) => ({
-        role: m.role === "assistant" ? "model" : "user",
-        parts: [{ text: String(m.content || "") }],
-      })),
-      generationConfig: {
-        maxOutputTokens: 8192,
-      },
-    };
-    if (webSearchEnabled) {
-      body.tools = [{ google_search: {} }];
-    }
 
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": config.apiKey,
-      },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
-    const raw = await response.text();
-    let data = null;
-    try { data = raw ? JSON.parse(raw) : null; } catch {}
+  const callGemini = async (includeThinkingConfig) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const generationConfig = { maxOutputTokens: 8192 };
+      if (includeThinkingConfig) {
+        generationConfig.thinkingConfig =
+          thinkingEnabled === false
+            ? { thinkingBudget: 0 }
+            : { includeThoughts: true };
+      }
+      const body = {
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: normalizedMessages.map((m) => ({
+          role: m.role === "assistant" ? "model" : "user",
+          parts: [{ text: String(m.content || "") }],
+        })),
+        generationConfig,
+      };
+      if (webSearchEnabled) {
+        body.tools = [{ google_search: {} }];
+      }
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": config.apiKey,
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      const raw = await response.text();
+      let data = null;
+      try { data = raw ? JSON.parse(raw) : null; } catch {}
+      return { response, raw, data };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  try {
+    let { response, raw, data } = await callGemini(true);
+    if (!response.ok && response.status === 400) {
+      ({ response, raw, data } = await callGemini(false));
+    }
 
     if (!response.ok) {
       const detail = data?.error?.message || data?.message || raw || "Gemini API 调用失败";
@@ -1596,8 +1723,6 @@ async function fetchGeminiChat({ config, modelId, systemPrompt, messages, webSea
     };
   } catch (error) {
     throw normalizeProviderError(error, config.providerLabel);
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -1706,6 +1831,8 @@ async function callAiChat({
           modelId: activeModelId,
           systemPrompt,
           messages,
+          thinkingEnabled,
+          reasoningEffort,
           timeoutMs,
           onIssue,
         });
@@ -1750,6 +1877,7 @@ async function callAiChat({
           config,
           modelId: activeModelId,
           apiMessages,
+          thinkingEnabled,
           timeoutMs,
           onIssue,
         });
@@ -1809,6 +1937,7 @@ async function callAiChat({
           systemPrompt,
           messages,
           webSearchEnabled,
+          thinkingEnabled,
           timeoutMs,
           onIssue,
         });
@@ -2091,6 +2220,7 @@ async function callAiSummaryOnce({
       systemPrompt,
       messages: [{ role: "user", content: userPrompt }],
       webSearchEnabled: false,
+      thinkingEnabled: false,
       timeoutMs,
       anthropicMaxTokens: 8192,
     });
@@ -2104,6 +2234,7 @@ async function callAiSummaryOnce({
       systemPrompt,
       messages: [{ role: "user", content: userPrompt }],
       webSearchEnabled: false,
+      thinkingEnabled: false,
       timeoutMs,
     });
     return { summary: out.text, reasoning: out.reasoning, model: targetModel };
