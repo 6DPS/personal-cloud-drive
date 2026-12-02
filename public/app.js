@@ -44,6 +44,7 @@ const state = {
   searchSort: "relevance",
   searchTokens: [],
   aiModeEnabled: false,
+  aiThinkingEnabled: true,
   aiWebSearchEnabled: false,
   aiConfigLoaded: false,
   aiConfig: {
@@ -576,6 +577,24 @@ function setAiModeEnabled(enabled, { render = true } = {}) {
       });
     }, delayMs);
   }
+}
+
+function syncAiThinkingUi() {
+  if (!aiModelReasonerBtn) return;
+  const enabled = state.aiThinkingEnabled !== false;
+  aiModelReasonerBtn.classList.toggle("active", enabled);
+  aiModelReasonerBtn.setAttribute("aria-pressed", enabled ? "true" : "false");
+  const labelEl = aiModelReasonerBtn.querySelector(".pill-label");
+  if (labelEl) labelEl.textContent = enabled ? "思考" : "思考关闭";
+  aiModelReasonerBtn.title = enabled
+    ? "深度思考已开启（模型将先推理再作答）；点击可切换为极速直答"
+    : "深度思考已关闭（极速直答模式）；点击可重新开启深度思考";
+}
+
+function setAiThinkingEnabled(enabled) {
+  state.aiThinkingEnabled = Boolean(enabled);
+  syncAiThinkingUi();
+  setStatus(state.aiThinkingEnabled ? "已开启深度思考模式" : "已切换为极速直答模式（关闭思考）");
 }
 
 function syncAiWebSearchUi() {
@@ -2646,8 +2665,9 @@ function createAiMessageBubble(message, index, total, lastCompletedAssistantInde
   if (message.role === "assistant" && (message.model || typeof message.thinking === "boolean")) {
     const meta = document.createElement("div");
     meta.className = "ai-message-meta";
-    const modeLabel = "思考";
-    meta.innerHTML = `<span class="meta-icon">💡</span> ${escapeHtml(message.model || aiModelDisplayName())} · ${modeLabel}`;
+    const modeLabel = message.thinking === false ? "直答" : "思考";
+    const metaIcon = message.thinking === false ? "⚡" : "💡";
+    meta.innerHTML = `<span class="meta-icon">${metaIcon}</span> ${escapeHtml(message.modelLabel || message.model || aiModelDisplayName())} · ${modeLabel}`;
     bubble.append(meta);
   }
   bubble.append(renderAiMarkdown(message.text, message.reasoning));
@@ -3124,7 +3144,7 @@ function renderAiDrawer() {
     aiDrawerSubtitle.style.display = "none";
   }
   state.aiDrawer.model = "reasoner";
-  aiModelReasonerBtn?.classList.add("active");
+  syncAiThinkingUi();
   syncAiModelSwitcherUi();
   const drawerHeader = aiDrawer?.querySelector(".ai-drawer-header");
   if (aiDrawerBackBtn) {
@@ -3211,6 +3231,7 @@ async function requestAiAssistant({ mode, item, prompt, signal }) {
       path,
       prompt,
       webSearchEnabled: state.aiWebSearchEnabled,
+      thinkingEnabled: state.aiThinkingEnabled !== false,
       messages,
     }),
   });
@@ -3266,6 +3287,7 @@ async function executeAiChatTurn(prompt) {
       reasoning: response.reasoning || "",
       results: response.results || [],
       model: response.model || aiModelDisplayName(),
+      modelLabel: response.modelLabel || "",
       thinking: Boolean(response.thinking || response.reasoning),
       webSearch: response.webSearch || null,
     };
@@ -9891,6 +9913,7 @@ aiDrawerBackdrop?.addEventListener("click", () => {
   closeAiDrawer();
 });
 aiDrawerBackBtn?.addEventListener("click", handleAiDrawerBackOrSwitch);
+aiModelReasonerBtn?.addEventListener("click", () => setAiThinkingEnabled(!state.aiThinkingEnabled));
 aiWebSearchToggleBtn?.addEventListener("click", () => setAiWebSearchEnabled(!state.aiWebSearchEnabled));
 aiModelSwitchBtn?.addEventListener("click", (event) => {
   event.stopPropagation();

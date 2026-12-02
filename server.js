@@ -4281,7 +4281,7 @@ async function callDeepSeekOfficialWebSearch({ mode, context, messages }) {
   }
 }
 
-async function callDeepSeek({ mode, context, messages, webSearchEnabled = false, modelId = "" }) {
+async function callDeepSeek({ mode, context, messages, webSearchEnabled = false, thinkingEnabled = true, modelId = "" }) {
   return aiProvider.callAiChat({
     config: AI_CONFIG,
     modelId,
@@ -4289,6 +4289,7 @@ async function callDeepSeek({ mode, context, messages, webSearchEnabled = false,
     context,
     messages,
     webSearchEnabled,
+    thinkingEnabled,
     timeoutMs: AI_TIMEOUT_MS,
     reasoningEffort: AI_REASONING_EFFORT,
     anthropicMaxTokens: AI_ANTHROPIC_MAX_TOKENS,
@@ -5152,11 +5153,13 @@ app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
     const aiStartedAt = Date.now();
     let aiResponse;
     try {
+      const thinkingEnabled = req.body.thinkingEnabled !== false;
       aiResponse = await callDeepSeek({
         mode,
         context: contextData.context,
         messages,
         webSearchEnabled,
+        thinkingEnabled,
         modelId: req.body.model || "",
       });
     } finally {
@@ -5190,7 +5193,7 @@ app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
       modelLabel: aiResponse.modelLabel || AI_CONFIG.modelLabel,
       provider: aiResponse.provider || AI_CONFIG.provider,
       providerLabel: aiResponse.providerLabel || AI_CONFIG.providerLabel,
-      thinking: true,
+      thinking: aiResponse.thinking !== false,
       webSearch: aiResponse.webSearch || {
         enabled: webSearchEnabled,
         count: 0,

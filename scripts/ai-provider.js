@@ -86,7 +86,7 @@ const PROVIDER_PRESETS = {
     defaultModel: "deepseek-v4-pro-ga-260813",
     defaultSummaryModel: "deepseek-v4-1-flash-261017",
     requiresKey: true,
-    supportsWebSearch: false,
+    supportsWebSearch: true,
     supportsDisableThinking: true,
     supportsDeepSeekThinking: false,
     keyHint: "ARK_API_KEY",
@@ -863,7 +863,7 @@ function isOpenAiReasoningModel(modelId = "") {
   return /^o[134](-|$)/.test(m) || /^gpt-5/.test(m);
 }
 
-function buildOpenAiChatBody({ config, modelId, apiMessages, stream = false, webSearchEnabled = false, isSummary = false, thinkingOption = null, reasoningEffort = "high", minimal = false }) {
+function buildOpenAiChatBody({ config, modelId, apiMessages, stream = false, webSearchEnabled = false, thinkingEnabled = true, isSummary = false, thinkingOption = null, reasoningEffort = "high", minimal = false }) {
   const body = {
     model: modelId,
     messages: apiMessages,
@@ -885,8 +885,9 @@ function buildOpenAiChatBody({ config, modelId, apiMessages, stream = false, web
     return body;
   }
 
-  // DeepSeek official preserves its full deep-thinking parameters
-  if (config.provider === "deepseek" && config.supportsDeepSeekThinking) {
+  if (!thinkingEnabled && config.supportsDisableThinking) {
+    body.thinking = { type: "disabled" };
+  } else if (config.provider === "deepseek" && config.supportsDeepSeekThinking) {
     body.thinking = { type: "enabled" };
     body.reasoning_effort = reasoningEffort;
   }
@@ -912,7 +913,7 @@ function openAiHeaders(config) {
   return headers;
 }
 
-async function fetchOpenAiChat({ config, modelId, apiMessages, webSearchEnabled, timeoutMs, reasoningEffort, onIssue }) {
+async function fetchOpenAiChat({ config, modelId, apiMessages, webSearchEnabled, thinkingEnabled = true, timeoutMs, reasoningEffort, onIssue }) {
   const endpoint = `${config.baseUrl}/chat/completions`;
   const headers = openAiHeaders(config);
 
@@ -926,6 +927,7 @@ async function fetchOpenAiChat({ config, modelId, apiMessages, webSearchEnabled,
         apiMessages,
         stream: false,
         webSearchEnabled: minimal ? false : webSearchEnabled,
+        thinkingEnabled,
         isSummary: false,
         reasoningEffort,
         minimal,
@@ -958,6 +960,7 @@ async function fetchOpenAiChat({ config, modelId, apiMessages, webSearchEnabled,
       const needsMaxCompletion = /max_completion_tokens/i.test(detailText);
       const hadExtras =
         config.provider === "deepseek" ||
+        (!thinkingEnabled && config.supportsDisableThinking) ||
         (webSearchEnabled && (config.provider === "qwen" || config.provider === "zhipu")) ||
         needsMaxCompletion;
       if (hadExtras) {
@@ -1019,6 +1022,152 @@ async function fetchOpenAiChat({ config, modelId, apiMessages, webSearchEnabled,
               sources: [],
             }
         : { enabled: false, count: 0, pagesRead: 0, skipped: false, sources: [] },
+    };
+  } catch (error) {
+    throw normalizeProviderError(error, config.providerLabel);
+  }
+}
+
+function parseArkResponsesOutput(data = {}) {
+  const outputs = Array.isArray(data?.output) ? data.output : [];
+  const textParts = [];
+  const reasoningParts = [];
+  const sources = [];
+  let searchRequests = 0;
+
+  for (const item of outputs) {
+    if (!item || typeof item !== "object") continue;
+    if (item.type === "reasoning") {
+      const summaries = Array.isArray(item.summary) ? item.summary : [];
+      for (const s of summaries) {
+        if (s && typeof s.text === "string" && s.text.trim()) {
+          reasoningParts.push(s.text.trim());
+        }
+      }
+      const rContents = Array.isArray(item.content) ? item.content : [];
+      for (const rc of rContents) {
+        if (rc && typeof rc.text === "string" && rc.text.trim()) {
+          reasoningParts.push(rc.text.trim());
+        }
+      }
+    } else if (String(item.type || "").includes("web_search")) {
+      searchRequests += 1;
+    } else if (item.type === "message") {
+      const contents = Array.isArray(item.content) ? item.content : [];
+      for (const part of contents) {
+        if (!part || typeof part !== "object") continue;
+        if (typeof part.text === "string" && part.text) {
+          textParts.push(part.text);
+        }
+        const annotations = Array.isArray(part.annotations) ? part.annotations : [];
+        for (const ann of annotations) {
+          if (!ann || typeof ann !== "object") continue;
+          const url = normalizeUrl(ann.url || "");
+          if (!url) continue;
+          const snippetRaw = String(ann.summary || ann.snippet || "").replace(/\s+/g, " ").trim();
+          upsertWebSource(sources, {
+            title: ann.title || ann.site_name || url,
+            url,
+            snippet: snippetRaw.length > 220 ? `${snippetRaw.slice(0, 220)}…` : snippetRaw,
+            pageRead: Boolean(snippetRaw),
+          });
+        }
+      }
+    }
+  }
+
+  const combined = extractTextAndReasoning(textParts.join("\n").trim(), reasoningParts.join("\n\n").trim());
+  return {
+    text: combined.text,
+    reasoning: combined.reasoning,
+    sources: sources.slice(0, 8),
+    searchRequests,
+  };
+}
+
+async function fetchArkResponsesWebSearch({ config, modelId, systemPrompt, messages, thinkingEnabled = true, timeoutMs, onIssue }) {
+  const endpoint = `${config.baseUrl}/responses`;
+  const headers = openAiHeaders(config);
+  const inputMessages = messages.map((m) => ({
+    role: m.role === "assistant" ? "assistant" : "user",
+    content: [
+      {
+        type: m.role === "assistant" ? "output_text" : "input_text",
+        text: String(m.content || ""),
+      },
+    ],
+  }));
+
+  const attemptResponses = async (includeThinking = true) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const body = {
+        model: modelId,
+        instructions: systemPrompt,
+        tools: [{ type: "web_search" }],
+        input: inputMessages,
+      };
+      if (includeThinking && !thinkingEnabled) {
+        body.thinking = { type: "disabled" };
+      }
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      const raw = await response.text();
+      let data = null;
+      try { data = raw ? JSON.parse(raw) : null; } catch {}
+      return { response, raw, data };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  try {
+    let { response, raw, data } = await attemptResponses(true);
+    if (!response.ok && response.status === 400 && !thinkingEnabled) {
+      ({ response, raw, data } = await attemptResponses(false));
+    }
+
+    if (!response.ok) {
+      const detail = data?.error?.message || data?.message || raw || "火山方舟官方联网调用失败";
+      if ((response.status === 404 || response.status === 403) && /not activated web search|web[_ ]?search/i.test(String(detail))) {
+        return { notActivated: true, detail };
+      }
+      const providerError = classifyHttpError(response.status, detail, config.providerLabel);
+      onIssue?.("ark-responses-web-search", {
+        provider: config.provider,
+        status: response.status,
+        code: providerError.code,
+        model: modelId,
+        detail,
+      });
+      throw providerError;
+    }
+
+    const parsed = parseArkResponsesOutput(data || {});
+    if (!parsed.text.trim()) {
+      throw Object.assign(new Error("火山方舟联网搜索没有返回有效回答，请稍后再试。"), {
+        status: 502,
+        code: "AI_EMPTY_RESPONSE",
+      });
+    }
+
+    return {
+      text: parsed.text,
+      reasoning: parsed.reasoning,
+      model: modelId,
+      webSearch: {
+        enabled: true,
+        count: parsed.sources.length || parsed.searchRequests,
+        pagesRead: parsed.sources.filter((item) => item.pageRead).length,
+        skipped: parsed.searchRequests === 0 && parsed.sources.length === 0,
+        official: true,
+        sources: parsed.sources,
+      },
     };
   } catch (error) {
     throw normalizeProviderError(error, config.providerLabel);
@@ -1220,6 +1369,7 @@ async function callAiChat({
   context,
   messages,
   webSearchEnabled = false,
+  thinkingEnabled = true,
   timeoutMs = 75000,
   reasoningEffort = "high",
   anthropicMaxTokens = 8192,
@@ -1234,6 +1384,7 @@ async function callAiChat({
 
   const chosen = resolveModelEntry(config, modelId);
   const useDeepSeekAnthropicWeb = Boolean(webSearchEnabled && config.provider === "deepseek");
+  const useArkResponsesWeb = Boolean(webSearchEnabled && config.provider === "ark");
   const activeProtocol = useDeepSeekAnthropicWeb ? "anthropic" : config.protocol;
   const activeModelId = useDeepSeekAnthropicWeb ? config.webModel || chosen.id : chosen.id;
 
@@ -1244,7 +1395,7 @@ async function callAiChat({
     webSearchEnabled,
     webSearchSupported: config.supportsWebSearch,
     context,
-    isAnthropicOrGemini: activeProtocol === "anthropic" || activeProtocol === "gemini",
+    isAnthropicOrGemini: activeProtocol === "anthropic" || activeProtocol === "gemini" || useArkResponsesWeb,
   });
 
   const latestContext = `以下是服务端刚刚重新读取的最新网盘上下文；如果它和历史对话冲突，必须以这里为准：\n${context}`;
@@ -1258,7 +1409,53 @@ async function callAiChat({
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       let result;
-      if (activeProtocol === "anthropic") {
+      if (useArkResponsesWeb) {
+        const arkWebOut = await fetchArkResponsesWebSearch({
+          config,
+          modelId: activeModelId,
+          systemPrompt,
+          messages,
+          thinkingEnabled,
+          timeoutMs,
+          onIssue,
+        });
+        if (arkWebOut && arkWebOut.notActivated) {
+          const fallbackPrompt = buildSystemPrompt({
+            modelLabel: chosen.label || activeModelId,
+            providerLabel: config.providerLabel,
+            mode,
+            webSearchEnabled: false,
+            webSearchSupported: false,
+            context,
+            isAnthropicOrGemini: false,
+          });
+          result = await fetchOpenAiChat({
+            config,
+            modelId: activeModelId,
+            apiMessages: [
+              { role: "system", content: fallbackPrompt },
+              { role: "system", content: latestContext },
+              ...messages,
+            ],
+            webSearchEnabled: false,
+            thinkingEnabled,
+            timeoutMs,
+            reasoningEffort,
+            onIssue,
+          });
+          result.webSearch = {
+            enabled: false,
+            count: 0,
+            pagesRead: 0,
+            skipped: true,
+            unsupported: true,
+            error: "当前火山方舟账号尚未开通「联网内容插件」，已自动使用常规模式回答。",
+            sources: [],
+          };
+        } else {
+          result = arkWebOut;
+        }
+      } else if (activeProtocol === "anthropic") {
         result = await fetchAnthropicChat({
           config,
           modelId: activeModelId,
@@ -1286,6 +1483,7 @@ async function callAiChat({
           modelId: activeModelId,
           apiMessages,
           webSearchEnabled,
+          thinkingEnabled,
           timeoutMs,
           reasoningEffort,
           onIssue,
@@ -1293,6 +1491,7 @@ async function callAiChat({
       }
       return {
         ...result,
+        thinking: Boolean(thinkingEnabled),
         model: chosen.id,
         modelLabel: chosen.label || chosen.id,
         provider: config.provider,
