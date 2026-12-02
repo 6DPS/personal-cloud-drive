@@ -9972,6 +9972,40 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && aiModelPopover && !aiModelPopover.classList.contains("hidden")) {
     closeAiModelPopover();
   }
+  if (event.key === "Escape" && document.body.classList.contains("mobile-sidebar-open")) {
+    setMobileSidebarOpen(false);
+  }
+});
+
+/* 移动端侧边栏抽屉交互 */
+const mobileSidebarToggleBtn = document.getElementById("mobileSidebarToggleBtn");
+const mobileSidebarCloseBtn = document.getElementById("mobileSidebarCloseBtn");
+const mobileSidebarBackdrop = document.getElementById("mobileSidebarBackdrop");
+
+function setMobileSidebarOpen(open) {
+  const active = Boolean(open) && window.innerWidth <= 900;
+  document.body.classList.toggle("mobile-sidebar-open", active);
+  if (mobileSidebarToggleBtn) {
+    mobileSidebarToggleBtn.setAttribute("aria-expanded", active ? "true" : "false");
+  }
+}
+
+mobileSidebarToggleBtn?.addEventListener("click", (event) => {
+  event.stopPropagation();
+  setMobileSidebarOpen(!document.body.classList.contains("mobile-sidebar-open"));
+});
+mobileSidebarCloseBtn?.addEventListener("click", () => setMobileSidebarOpen(false));
+mobileSidebarBackdrop?.addEventListener("click", () => setMobileSidebarOpen(false));
+document.querySelector(".sidebar")?.addEventListener("click", (event) => {
+  if (window.innerWidth > 900) return;
+  if (event.target.closest(".sidebar-cat-btn, #starredViewBtn, #trashViewBtn, #mySharesBtn, #userQuotasBtn, #inviteCodesBtn")) {
+    setMobileSidebarOpen(false);
+  }
+});
+window.addEventListener("resize", () => {
+  if (window.innerWidth > 900 && document.body.classList.contains("mobile-sidebar-open")) {
+    setMobileSidebarOpen(false);
+  }
 });
 aiPromptForm?.addEventListener("submit", (event) => {
   event.preventDefault();

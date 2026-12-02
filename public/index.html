@@ -43,8 +43,8 @@
         } catch (e) {}
       })();
     </script>
-    <link rel="stylesheet" href="/styles.css?v=20261202_v140" />
-    <link rel="stylesheet" href="/theme-dark.css?v=20261202_v140" />
+    <link rel="stylesheet" href="/styles.css?v=20261202_v141" />
+    <link rel="stylesheet" href="/theme-dark.css?v=20261202_v141" />
   </head>
   <body>
     <!-- 全局自动更新提醒浮动卡片 (后台静默检测到新版本时自动浮现) -->
@@ -709,6 +709,7 @@
       </section>
 
       <section id="driveView" class="drive-shell hidden">
+        <div id="mobileSidebarBackdrop" class="mobile-sidebar-backdrop" aria-hidden="true"></div>
         <aside class="sidebar">
           <div class="brand-row">
             <div class="brand-mark">DP</div>
@@ -716,6 +717,7 @@
               <p class="eyebrow">DPSir AI Cloud Drive</p>
               <h1>DPSir 智云盘</h1>
             </div>
+            <button id="mobileSidebarCloseBtn" class="mobile-sidebar-close-btn" type="button" aria-label="收起导航菜单" title="收起导航菜单">×</button>
           </div>
 
           <div class="access-box collapsible collapsed" id="accessBox">
@@ -1002,6 +1004,11 @@
           <header class="topbar">
             <div class="path-panel">
               <div class="path-controls">
+                <button id="mobileSidebarToggleBtn" class="icon-button mobile-menu-btn" type="button" title="打开导航菜单" aria-label="打开导航菜单" aria-expanded="false">
+                  <svg width="20" height="20" style="width:20px;height:20px;display:block;" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                    <path d="M3.2 5.5H16.8M3.2 10H16.8M3.2 14.5H16.8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+                  </svg>
+                </button>
                 <button id="backBtn" class="icon-button back-nav-btn" title="返回上一级" aria-label="返回上一级">
                   <svg width="21" height="21" style="width:21px;height:21px;display:block;" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
                     <path d="M12.5 15L7.5 10L12.5 5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
@@ -1669,7 +1676,7 @@
     <script src="/vendor/dompurify/purify.min.js"></script>
     <script src="/vendor/katex/katex.min.js"></script>
     <script src="/vendor/katex/contrib/auto-render.min.js"></script>
-    <script src="/app.js?v=20261202_v140"></script>
+    <script src="/app.js?v=20261202_v141"></script>
     <script src="/login-fx.js"></script>
   </body>
 </html>
