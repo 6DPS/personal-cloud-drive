@@ -1,9 +1,9 @@
 {
   "name": "personal-cloud-drive",
-  "version": "1.3.26",
+  "version": "1.3.27",
   "changelog": [
-    "接入火山方舟官方原生联网搜索（/api/v3/responses + web_search）：全部 9 款模型均支持真实实时联网检索、深度思考链与参考网页来源卡片，未开通联网插件时自动平滑降级不报错",
-    "底部「💡 思考」按钮升级为真实可控开关（支持深度思考 / 极速直答一键切换），并统一文档总结弹窗顶部标签为通用「AI 文档智能分析」"
+    "全面补齐 8 大主流厂商单配原生联网能力：新增 Kimi 官方（$web_search 两轮工具协议）、OpenAI 官方（/responses web_search_preview）及通义千问来源引文解析，至此火山方舟 / DeepSeek / OpenAI / Claude / Gemini / 通义千问 / 智谱 / Kimi 单独部署均可开箱使用原生联网与完整对话总结",
+    "优化 .env.example 配置模板为逐项独立注释格式，消除新手取消注释填写 Key 时误带说明文字的风险"
   ],
   "private": true,
   "description": "DPSir 个人私有智云盘 (Personal Cloud Drive) - 核心服务与依赖配置",

@@ -112,7 +112,7 @@ const PROVIDER_PRESETS = {
     defaultModel: "gpt-4o",
     defaultSummaryModel: "",
     requiresKey: true,
-    supportsWebSearch: false,
+    supportsWebSearch: true,
     supportsDisableThinking: false,
     supportsDeepSeekThinking: false,
     keyHint: "OPENAI_API_KEY",
@@ -177,7 +177,7 @@ const PROVIDER_PRESETS = {
     defaultModel: "moonshot-v1-auto",
     defaultSummaryModel: "",
     requiresKey: true,
-    supportsWebSearch: false,
+    supportsWebSearch: true,
     supportsDisableThinking: false,
     supportsDeepSeekThinking: false,
     keyHint: "MOONSHOT_API_KEY",
@@ -896,6 +896,7 @@ function buildOpenAiChatBody({ config, modelId, apiMessages, stream = false, web
   if (webSearchEnabled) {
     if (config.provider === "qwen") {
       body.enable_search = true;
+      body.search_options = { enable_source: true, enable_citation: true };
     } else if (config.provider === "zhipu") {
       body.tools = [{ type: "web_search", web_search: { enable: true, search_result: true } }];
     }
@@ -1000,6 +1001,16 @@ async function fetchOpenAiChat({ config, modelId, apiMessages, webSearchEnabled,
           title: item.title || item.media || item.link,
           url: item.link || item.url,
           snippet: item.content || item.snippet || "",
+        });
+      }
+    }
+    const qwenResults = data?.search_info?.search_results || data?.choices?.[0]?.message?.search_results;
+    if (Array.isArray(qwenResults)) {
+      for (const item of qwenResults) {
+        upsertWebSource(sources, {
+          title: item.title || item.site_name || item.url,
+          url: item.url || item.link,
+          snippet: item.snippet || item.content || "",
         });
       }
     }
@@ -1169,6 +1180,188 @@ async function fetchArkResponsesWebSearch({ config, modelId, systemPrompt, messa
         sources: parsed.sources,
       },
     };
+  } catch (error) {
+    throw normalizeProviderError(error, config.providerLabel);
+  }
+}
+
+async function fetchOpenAiResponsesWebSearch({ config, modelId, systemPrompt, messages, timeoutMs, onIssue }) {
+  const endpoint = `${config.baseUrl}/responses`;
+  const headers = openAiHeaders(config);
+  const inputMessages = messages.map((m) => ({
+    role: m.role === "assistant" ? "assistant" : "user",
+    content: [
+      {
+        type: m.role === "assistant" ? "output_text" : "input_text",
+        text: String(m.content || ""),
+      },
+    ],
+  }));
+
+  const callResponsesTool = async (toolType) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: modelId,
+          instructions: systemPrompt,
+          tools: [{ type: toolType }],
+          input: inputMessages,
+        }),
+        signal: controller.signal,
+      });
+      const raw = await response.text();
+      let data = null;
+      try { data = raw ? JSON.parse(raw) : null; } catch {}
+      return { response, raw, data };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  try {
+    let { response, raw, data } = await callResponsesTool("web_search_preview");
+    if (!response.ok && response.status === 400) {
+      ({ response, raw, data } = await callResponsesTool("web_search"));
+    }
+    if (!response.ok) {
+      const detail = data?.error?.message || data?.message || raw || "OpenAI 官方联网调用失败";
+      if (response.status === 404 || response.status === 400) {
+        return { unsupported: true, detail };
+      }
+      const providerError = classifyHttpError(response.status, detail, config.providerLabel);
+      onIssue?.("openai-responses-web-search", {
+        provider: config.provider,
+        status: response.status,
+        code: providerError.code,
+        model: modelId,
+        detail,
+      });
+      throw providerError;
+    }
+
+    const parsed = parseArkResponsesOutput(data || {});
+    if (!parsed.text.trim()) {
+      throw Object.assign(new Error("OpenAI 联网搜索没有返回有效回答，请稍后再试。"), {
+        status: 502,
+        code: "AI_EMPTY_RESPONSE",
+      });
+    }
+    return {
+      text: parsed.text,
+      reasoning: parsed.reasoning,
+      model: modelId,
+      webSearch: {
+        enabled: true,
+        count: parsed.sources.length || parsed.searchRequests,
+        pagesRead: parsed.sources.filter((item) => item.pageRead).length,
+        skipped: parsed.searchRequests === 0 && parsed.sources.length === 0,
+        official: true,
+        sources: parsed.sources,
+      },
+    };
+  } catch (error) {
+    throw normalizeProviderError(error, config.providerLabel);
+  }
+}
+
+async function fetchMoonshotWebSearch({ config, modelId, apiMessages, timeoutMs, onIssue }) {
+  const endpoint = `${config.baseUrl}/chat/completions`;
+  const headers = openAiHeaders(config);
+  const tools = [{ type: "builtin_function", function: { name: "$web_search" } }];
+  const loopMessages = apiMessages.map((m) => ({ ...m }));
+  let searchRequests = 0;
+
+  try {
+    for (let round = 0; round < 4; round += 1) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      let response;
+      let raw = "";
+      let data = null;
+      try {
+        response = await fetch(endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            model: modelId,
+            messages: loopMessages,
+            tools,
+            max_tokens: 8192,
+            stream: false,
+          }),
+          signal: controller.signal,
+        });
+        raw = await response.text();
+        try { data = raw ? JSON.parse(raw) : null; } catch {}
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (!response.ok) {
+        const detail = data?.error?.message || data?.message || raw || "Kimi 官方联网调用失败";
+        if (round === 0 && (response.status === 400 || response.status === 404)) {
+          return { unsupported: true, detail };
+        }
+        const providerError = classifyHttpError(response.status, detail, config.providerLabel);
+        onIssue?.("moonshot-web-search", {
+          provider: config.provider,
+          status: response.status,
+          code: providerError.code,
+          model: modelId,
+          detail,
+        });
+        throw providerError;
+      }
+
+      const choice = data?.choices?.[0] || {};
+      const msg = choice.message || {};
+      const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+
+      if (choice.finish_reason === "tool_calls" && toolCalls.length > 0) {
+        loopMessages.push(msg);
+        for (const tc of toolCalls) {
+          searchRequests += 1;
+          loopMessages.push({
+            role: "tool",
+            tool_call_id: tc.id,
+            name: tc.function?.name || "$web_search",
+            content: tc.function?.arguments || "{}",
+          });
+        }
+        continue;
+      }
+
+      const parsed = extractTextAndReasoning(msg.content, msg.reasoning_content || msg.reasoning || "");
+      if (!parsed.text.trim()) {
+        throw Object.assign(new Error("Kimi 联网搜索没有返回有效回答，请稍后再试。"), {
+          status: 502,
+          code: "AI_EMPTY_RESPONSE",
+        });
+      }
+
+      return {
+        text: parsed.text,
+        reasoning: parsed.reasoning,
+        model: modelId,
+        webSearch: {
+          enabled: true,
+          count: searchRequests,
+          pagesRead: 0,
+          skipped: searchRequests === 0,
+          official: true,
+          sources: [],
+        },
+      };
+    }
+
+    throw Object.assign(new Error("Kimi 联网搜索轮次过多，未能生成最终回答，请稍后重试。"), {
+      status: 502,
+      code: "AI_EMPTY_RESPONSE",
+    });
   } catch (error) {
     throw normalizeProviderError(error, config.providerLabel);
   }
@@ -1385,6 +1578,8 @@ async function callAiChat({
   const chosen = resolveModelEntry(config, modelId);
   const useDeepSeekAnthropicWeb = Boolean(webSearchEnabled && config.provider === "deepseek");
   const useArkResponsesWeb = Boolean(webSearchEnabled && config.provider === "ark");
+  const useOpenAiResponsesWeb = Boolean(webSearchEnabled && config.provider === "openai");
+  const useMoonshotWeb = Boolean(webSearchEnabled && config.provider === "moonshot");
   const activeProtocol = useDeepSeekAnthropicWeb ? "anthropic" : config.protocol;
   const activeModelId = useDeepSeekAnthropicWeb ? config.webModel || chosen.id : chosen.id;
 
@@ -1395,7 +1590,11 @@ async function callAiChat({
     webSearchEnabled,
     webSearchSupported: config.supportsWebSearch,
     context,
-    isAnthropicOrGemini: activeProtocol === "anthropic" || activeProtocol === "gemini" || useArkResponsesWeb,
+    isAnthropicOrGemini:
+      activeProtocol === "anthropic" ||
+      activeProtocol === "gemini" ||
+      useArkResponsesWeb ||
+      useOpenAiResponsesWeb,
   });
 
   const latestContext = `以下是服务端刚刚重新读取的最新网盘上下文；如果它和历史对话冲突，必须以这里为准：\n${context}`;
@@ -1454,6 +1653,95 @@ async function callAiChat({
           };
         } else {
           result = arkWebOut;
+        }
+      } else if (useOpenAiResponsesWeb) {
+        const oaWebOut = await fetchOpenAiResponsesWebSearch({
+          config,
+          modelId: activeModelId,
+          systemPrompt,
+          messages,
+          timeoutMs,
+          onIssue,
+        });
+        if (oaWebOut && oaWebOut.unsupported) {
+          const fallbackPrompt = buildSystemPrompt({
+            modelLabel: chosen.label || activeModelId,
+            providerLabel: config.providerLabel,
+            mode,
+            webSearchEnabled: false,
+            webSearchSupported: false,
+            context,
+            isAnthropicOrGemini: false,
+          });
+          result = await fetchOpenAiChat({
+            config,
+            modelId: activeModelId,
+            apiMessages: [
+              { role: "system", content: fallbackPrompt },
+              { role: "system", content: latestContext },
+              ...messages,
+            ],
+            webSearchEnabled: false,
+            thinkingEnabled,
+            timeoutMs,
+            reasoningEffort,
+            onIssue,
+          });
+          result.webSearch = {
+            enabled: false,
+            count: 0,
+            pagesRead: 0,
+            skipped: true,
+            unsupported: true,
+            error: "当前 OpenAI 接口不支持原生联网工具，已自动使用常规模式回答。",
+            sources: [],
+          };
+        } else {
+          result = oaWebOut;
+        }
+      } else if (useMoonshotWeb) {
+        const msWebOut = await fetchMoonshotWebSearch({
+          config,
+          modelId: activeModelId,
+          apiMessages,
+          timeoutMs,
+          onIssue,
+        });
+        if (msWebOut && msWebOut.unsupported) {
+          const fallbackPrompt = buildSystemPrompt({
+            modelLabel: chosen.label || activeModelId,
+            providerLabel: config.providerLabel,
+            mode,
+            webSearchEnabled: false,
+            webSearchSupported: false,
+            context,
+            isAnthropicOrGemini: false,
+          });
+          result = await fetchOpenAiChat({
+            config,
+            modelId: activeModelId,
+            apiMessages: [
+              { role: "system", content: fallbackPrompt },
+              { role: "system", content: latestContext },
+              ...messages,
+            ],
+            webSearchEnabled: false,
+            thinkingEnabled,
+            timeoutMs,
+            reasoningEffort,
+            onIssue,
+          });
+          result.webSearch = {
+            enabled: false,
+            count: 0,
+            pagesRead: 0,
+            skipped: true,
+            unsupported: true,
+            error: "当前 Kimi 接口不支持原生联网工具，已自动使用常规模式回答。",
+            sources: [],
+          };
+        } else {
+          result = msWebOut;
         }
       } else if (activeProtocol === "anthropic") {
         result = await fetchAnthropicChat({
