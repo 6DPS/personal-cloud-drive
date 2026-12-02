@@ -20,6 +20,7 @@ const multer = require("multer");
 const pdfParse = require("pdf-parse");
 const { recognize: recognizeImageText } = require("tesseract.js");
 const XLSX = require("xlsx");
+const aiProvider = require("./scripts/ai-provider");
 
 const app = express();
 
@@ -252,12 +253,13 @@ const SEARCH_TEXT_MAX_BYTES = Number(process.env.SEARCH_TEXT_MAX_BYTES || 512 * 
 const SEARCH_OFFICE_MAX_BYTES = Number(process.env.SEARCH_OFFICE_MAX_BYTES || 25 * 1024 * 1024);
 const SEARCH_IMAGE_OCR_MAX_BYTES = Number(process.env.SEARCH_IMAGE_OCR_MAX_BYTES || 8 * 1024 * 1024);
 const SEARCH_UNKNOWN_TEXT_MAX_BYTES = Number(process.env.SEARCH_UNKNOWN_TEXT_MAX_BYTES || 256 * 1024);
-const YUNPAN_DEEPSEEK_KEY = process.env.YUNPAN_DEEPSEEK_KEY || process.env.DEEPSEEK_API_KEY || "";
-const DEEPSEEK_BASE_URL = (process.env.DEEPSEEK_BASE_URL || "https://api.deepseek.com").replace(/\/+$/, "");
-const DEEPSEEK_MODEL = process.env.DEEPSEEK_MODEL || "deepseek-v4-pro";
-const DEEPSEEK_ANTHROPIC_BASE_URL = (process.env.DEEPSEEK_ANTHROPIC_BASE_URL || `${DEEPSEEK_BASE_URL}/anthropic`).replace(/\/+$/, "");
-const DEEPSEEK_WEB_MODEL = process.env.DEEPSEEK_WEB_MODEL || "deepseek-v4-pro";
-const DEEPSEEK_SUMMARY_MODEL = process.env.DEEPSEEK_SUMMARY_MODEL || "deepseek-flash";
+const AI_CONFIG = aiProvider.resolveAiConfig(process.env);
+const YUNPAN_DEEPSEEK_KEY = AI_CONFIG.apiKey || "";
+const DEEPSEEK_BASE_URL = AI_CONFIG.baseUrl;
+const DEEPSEEK_MODEL = AI_CONFIG.model;
+const DEEPSEEK_ANTHROPIC_BASE_URL = AI_CONFIG.anthropicBaseUrl;
+const DEEPSEEK_WEB_MODEL = AI_CONFIG.webModel || AI_CONFIG.model;
+const DEEPSEEK_SUMMARY_MODEL = AI_CONFIG.summaryModel || AI_CONFIG.model;
 const AI_HISTORY_LIMIT = Number(process.env.AI_HISTORY_LIMIT || 10);
 const AI_CONTEXT_TEXT_CHARS = Number(process.env.AI_CONTEXT_TEXT_CHARS || 6000);
 const AI_FOLDER_ITEM_LIMIT = Number(process.env.AI_FOLDER_ITEM_LIMIT || 0);
@@ -4279,62 +4281,19 @@ async function callDeepSeekOfficialWebSearch({ mode, context, messages }) {
   }
 }
 
-async function callDeepSeek({ mode, context, messages, webSearchEnabled = false }) {
-  if (isPlaceholderDeepSeekApiKey(YUNPAN_DEEPSEEK_KEY)) {
-    throw Object.assign(
-      new Error("DeepSeek API Key 尚未配置。请在 .env 文件中设置 DEEPSEEK_API_KEY 或 YUNPAN_DEEPSEEK_KEY 后重启网盘。"),
-      { status: 503, code: "AI_KEY_MISSING" }
-    );
-  }
-
-  const systemPrompt = [
-    "你是个人云网盘里的满血 AI 助手（旗舰大模型 deepseek-v4-pro）。",
-    "用户只是问候、询问你能做什么或询问使用方式时，可以直接自然回复。",
-    "涉及文件、文件夹、资料查找、搜索、摘要、总结和内容分析时，请直接运用你的强大推理与语义理解能力，以服务端本次提供的网盘数据和文件列表为依据进行直接分析与回答。",
-    "如果网盘上下文没有提供某些信息，请直接说明不能从当前目录确认，不要编造不存在的文件。",
-    "回答使用中文，适合深度摘要、资料定位、智能搜索、重点提取和连续追问。",
-    "输出请使用清晰优雅的 Markdown：短标题、分点列表、必要的小结；根据问题复杂度自行决定详略。",
-    "如果需要数学公式，请使用标准 LaTeX：行内公式用 \\(...\\)，独立公式用 \\[...\\]。",
-    "列文件用途或资料清单时，优先用项目符号列表，并明确指出文件名或路径。",
-    "思考阶段请深入分析，回答请完整详实呈现，保证所有内容结构化完整输出。",
-    `当前日期时间：${new Date().toLocaleString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" })}。`,
-    webSearchEnabled
-      ? "联网搜索已开启时，本请求会改走 DeepSeek 官方 Anthropic Web Search 路径；当前 OpenAI 格式提示仅用于未联网请求。"
-      : "联网搜索未开启；不要声称已经联网检索。",
-    mode === "global"
-      ? "当前是 AI 全库问答与智能搜索，范围是用户当前所在目录。服务端已实时提供当前目录结构、文件列表、属性及相关内容；请直接基于这些真实数据为用户进行全库智能查找、总结或解答。若提及具体文件，请清楚写出完整文件名。"
-      : "当前是单个文件或文件夹的 AI 对话，可以基于提供的具体文件内容或文件夹上下文回答。",
-  ].join("\n");
-  const latestContext = `以下是服务端刚刚重新读取的最新网盘上下文；如果它和历史对话冲突，必须以这里为准：\n${context}`;
-  const apiMessages = [
-    { role: "system", content: systemPrompt },
-    { role: "system", content: latestContext },
-    ...messages,
-  ];
-
-  let lastError = null;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      if (!webSearchEnabled) {
-        const message = await callDeepSeekOnce({ apiMessages });
-        return {
-          text: aiFinalTextFromMessage(message),
-          reasoning: stripAiToolCallMarkup(message.reasoning_content || ""),
-          webSearch: { enabled: false, count: 0, pagesRead: 0, skipped: false, sources: [] }
-        };
-      }
-
-      return await callDeepSeekOfficialWebSearch({ mode, context, messages });
-    } catch (error) {
-      lastError = error;
-      if (attempt === 0 && isRetryableAiError(error)) {
-        await new Promise((resolve) => setTimeout(resolve, 600));
-        continue;
-      }
-      throw error;
-    }
-  }
-  throw lastError;
+async function callDeepSeek({ mode, context, messages, webSearchEnabled = false, modelId = "" }) {
+  return aiProvider.callAiChat({
+    config: AI_CONFIG,
+    modelId,
+    mode,
+    context,
+    messages,
+    webSearchEnabled,
+    timeoutMs: AI_TIMEOUT_MS,
+    reasoningEffort: AI_REASONING_EFFORT,
+    anthropicMaxTokens: AI_ANTHROPIC_MAX_TOKENS,
+    onIssue: logAiProviderIssue,
+  });
 }
 async function listFolders(basePath = "", result = [{ name: "全部文件", path: "", displayName: "全部文件", locked: false }], userId = currentUserId()) {
   const fullPath = resolveDrivePathForUser(userId, basePath);
@@ -4902,7 +4861,16 @@ app.get("/api/me", (req, res) => {
       setSessionCookie(res, activeToken);
     }
   }
-  res.json({ authenticated: Boolean(user), user: publicUser(user), token: activeToken });
+  res.json({
+    authenticated: Boolean(user),
+    user: publicUser(user),
+    token: activeToken,
+    ai: aiProvider.getPublicAiConfig(AI_CONFIG),
+  });
+});
+
+app.get("/api/ai/config", requireAuth, (req, res) => {
+  res.json(aiProvider.getPublicAiConfig(AI_CONFIG));
 });
 
 app.get("/api/user/avatar", (req, res) => {
@@ -5189,6 +5157,7 @@ app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
         context: contextData.context,
         messages,
         webSearchEnabled,
+        modelId: req.body.model || "",
       });
     } finally {
       aiMs = Date.now() - aiStartedAt;
@@ -5217,7 +5186,10 @@ app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
       text,
       reasoning: aiResponse.reasoning || "",
       results,
-      model: aiResponse.model || DEEPSEEK_MODEL,
+      model: aiResponse.model || AI_CONFIG.model,
+      modelLabel: aiResponse.modelLabel || AI_CONFIG.modelLabel,
+      provider: aiResponse.provider || AI_CONFIG.provider,
+      providerLabel: aiResponse.providerLabel || AI_CONFIG.providerLabel,
       thinking: true,
       webSearch: aiResponse.webSearch || {
         enabled: webSearchEnabled,
@@ -7248,9 +7220,15 @@ app.post("/api/ai/summarize-doc", requireAuth, async (req, res, next) => {
     }
 
     const docName = path.basename(target);
-    const summaryModel = req.body.model || DEEPSEEK_SUMMARY_MODEL;
+    const requestedSummaryModel = String(req.body.model || "").trim();
+    const summaryEntry = requestedSummaryModel
+      ? aiProvider.resolveModelEntry(AI_CONFIG, requestedSummaryModel)
+      : { id: AI_CONFIG.summaryModel || AI_CONFIG.model, label: AI_CONFIG.summaryModelLabel || AI_CONFIG.modelLabel || AI_CONFIG.model };
+    const summaryModel = summaryEntry.id;
+    const summaryModelLabel = summaryEntry.label || summaryModel;
+    const providerLabel = AI_CONFIG.providerLabel || "AI";
     const forceFresh = Boolean(req.body.force || req.body.retry);
-    const cacheKey = `${target}:${stat.size}:${Math.round(stat.mtimeMs || 0)}:${summaryModel}`;
+    const cacheKey = `${target}:${stat.size}:${Math.round(stat.mtimeMs || 0)}:${AI_CONFIG.provider}:${summaryModel}`;
 
     // 1. 命中已生成的本地总结缓存（瞬间秒开 0 毫秒出字，不消耗额度）
     if (!forceFresh) {
@@ -7265,7 +7243,7 @@ app.post("/api/ai/summarize-doc", requireAuth, async (req, res, next) => {
           });
           res.flushHeaders?.();
           sseStarted = true;
-          sendSse({ type: "start", docName, model: summaryModel, cached: true, message: "⚡ 已加载历史提炼缓存..." });
+          sendSse({ type: "start", docName, model: summaryModel, modelLabel: summaryModelLabel, providerLabel, cached: true, message: "⚡ 已加载历史提炼缓存..." });
           sendSse({ type: "chunk", content: cached.fullSummary });
           if (cached.fullReasoning) {
             sendSse({ type: "reasoning", content: cached.fullReasoning });
@@ -7274,6 +7252,8 @@ app.post("/api/ai/summarize-doc", requireAuth, async (req, res, next) => {
             type: "done",
             docName,
             model: summaryModel,
+            modelLabel: summaryModelLabel,
+            providerLabel,
             fullSummary: cached.fullSummary,
             fullReasoning: cached.fullReasoning || "",
             cached: true,
@@ -7286,6 +7266,8 @@ app.post("/api/ai/summarize-doc", requireAuth, async (req, res, next) => {
             summary: cached.fullSummary,
             reasoning: cached.fullReasoning || "",
             model: summaryModel,
+            modelLabel: summaryModelLabel,
+            providerLabel,
             cached: true,
           });
         }
@@ -7301,7 +7283,7 @@ app.post("/api/ai/summarize-doc", requireAuth, async (req, res, next) => {
       });
       res.flushHeaders?.();
       sseStarted = true;
-      sendSse({ type: "start", docName, model: summaryModel, message: "正在极速准备分析内容..." });
+      sendSse({ type: "start", docName, model: summaryModel, modelLabel: summaryModelLabel, providerLabel, message: "正在极速准备分析内容..." });
     }
 
     let docContext = null;
@@ -7317,11 +7299,11 @@ app.post("/api/ai/summarize-doc", requireAuth, async (req, res, next) => {
 
     const { systemPrompt, userPrompt, typeDesc } = docContext;
 
-    // 默认关闭冗长深度思考（thinking: disabled），实现 1 秒内首字即时流式打印；若客户端有特殊要求再按需透传
+    // 默认关闭冗长深度思考（thinking: disabled），支持该参数的通道可 1 秒内首字即时流式打印，其余通道自动纯净调用
     const thinkingOption = req.body.thinking || { type: "disabled" };
 
     if (isStream) {
-      sendSse({ type: "status", message: `AI 正在极速提炼${typeDesc || "内容"} (${summaryModel})...` });
+      sendSse({ type: "status", message: `${summaryModelLabel} 正在极速提炼${typeDesc || "内容"}...` });
 
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), AI_TIMEOUT_MS);
@@ -7333,69 +7315,16 @@ app.post("/api/ai/summarize-doc", requireAuth, async (req, res, next) => {
       });
 
       try {
-        const response = await fetch(`${DEEPSEEK_BASE_URL}/chat/completions`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${YUNPAN_DEEPSEEK_KEY}`,
-          },
-          body: JSON.stringify({
-            model: summaryModel,
-            messages: [
-              { role: "system", content: systemPrompt },
-              { role: "user", content: userPrompt },
-            ],
-            stream: true,
-            max_tokens: 8192,
-            thinking: thinkingOption,
-          }),
+        const { fullSummary, fullReasoning } = await aiProvider.streamAiSummary({
+          config: AI_CONFIG,
+          modelId: summaryModel,
+          systemPrompt,
+          userPrompt,
+          thinkingOption,
           signal: controller.signal,
+          onChunk: (content) => sendSse({ type: "chunk", content }),
+          onReasoning: (content) => sendSse({ type: "reasoning", content }),
         });
-
-        if (!response.ok) {
-          const rawErr = await response.text();
-          let errData = null;
-          try { errData = JSON.parse(rawErr); } catch {}
-          const detail = errData?.error?.message || errData?.message || rawErr || "DeepSeek API 调用失败";
-          sendSse({ type: "error", error: `AI 调用失败 (${response.status})：${detail}` });
-          return res.end();
-        }
-
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder("utf-8");
-        let buffer = "";
-        let fullSummary = "";
-        let fullReasoning = "";
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split("\n");
-          buffer = lines.pop() || "";
-
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed || !trimmed.startsWith("data:")) continue;
-            const dataStr = trimmed.slice(5).trim();
-            if (dataStr === "[DONE]") continue;
-
-            try {
-              const json = JSON.parse(dataStr);
-              const delta = json.choices?.[0]?.delta;
-              if (delta) {
-                if (delta.content) {
-                  fullSummary += delta.content;
-                  sendSse({ type: "chunk", content: delta.content });
-                }
-                if (delta.reasoning_content) {
-                  fullReasoning += delta.reasoning_content;
-                  sendSse({ type: "reasoning", content: delta.reasoning_content });
-                }
-              }
-            } catch {}
-          }
-        }
 
         if (fullSummary && fullSummary.trim()) {
           setCachedDocSummary(cacheKey, {
@@ -7410,6 +7339,8 @@ app.post("/api/ai/summarize-doc", requireAuth, async (req, res, next) => {
           type: "done",
           docName,
           model: summaryModel,
+          modelLabel: summaryModelLabel,
+          providerLabel,
           fullSummary,
           fullReasoning,
         });
@@ -7420,45 +7351,24 @@ app.post("/api/ai/summarize-doc", requireAuth, async (req, res, next) => {
           return;
         }
         console.error("[AI:summarize-doc] Fetch error:", fetchErr);
-        sendSse({ type: "error", error: `AI 调用异常：${fetchErr?.cause?.message || fetchErr.message}` });
+        sendSse({ type: "error", error: fetchErr?.message || `AI 调用异常：${fetchErr?.cause?.message || "请稍后重试"}` });
         return res.end();
       } finally {
         clearTimeout(timer);
       }
     } else {
-      // 非流式兼容调用
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), AI_TIMEOUT_MS);
+      // 非流式兼容调用（支持 OpenAI 兼容 / Anthropic / Gemini 全协议）
       try {
-        const response = await fetch(`${DEEPSEEK_BASE_URL}/chat/completions`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${YUNPAN_DEEPSEEK_KEY}`,
-          },
-          body: JSON.stringify({
-            model: summaryModel,
-            messages: [
-              { role: "system", content: systemPrompt },
-              { role: "user", content: userPrompt },
-            ],
-            stream: false,
-            max_tokens: 8192,
-            thinking: thinkingOption,
-          }),
-          signal: controller.signal,
+        const result = await aiProvider.callAiSummaryOnce({
+          config: AI_CONFIG,
+          modelId: summaryModel,
+          systemPrompt,
+          userPrompt,
+          thinkingOption,
+          timeoutMs: AI_TIMEOUT_MS,
         });
-
-        const raw = await response.text();
-        let data = null;
-        try { data = raw ? JSON.parse(raw) : null; } catch {}
-        if (!response.ok) {
-          const detail = data?.error?.message || data?.message || raw || "DeepSeek API 调用失败";
-          return res.status(response.status).json({ error: `DeepSeek API 调用失败：${detail}` });
-        }
-        const message = data?.choices?.[0]?.message || {};
-        const summary = aiFinalTextFromMessage(message);
-        const reasoning = stripAiToolCallMarkup(message.reasoning_content || "");
+        const summary = result.summary || "";
+        const reasoning = result.reasoning || "";
 
         if (summary && summary.trim()) {
           setCachedDocSummary(cacheKey, {
@@ -7474,10 +7384,12 @@ app.post("/api/ai/summarize-doc", requireAuth, async (req, res, next) => {
           docName,
           summary,
           reasoning,
-          model: data?.model || summaryModel,
+          model: result.model || summaryModel,
+          modelLabel: summaryModelLabel,
+          providerLabel,
         });
-      } finally {
-        clearTimeout(timer);
+      } catch (sumErr) {
+        return res.status(sumErr?.status || 502).json({ error: sumErr?.message || `${providerLabel} API 调用失败` });
       }
     }
   } catch (err) {

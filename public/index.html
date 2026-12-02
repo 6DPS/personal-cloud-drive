@@ -43,7 +43,7 @@
         } catch (e) {}
       })();
     </script>
-    <link rel="stylesheet" href="/styles.css?v=20261130_v1323" />
+    <link rel="stylesheet" href="/styles.css?v=20261202_v1325" />
     <link rel="stylesheet" href="/theme-dark.css?v=20261130_v1323" />
   </head>
   <body>
@@ -1101,7 +1101,7 @@
                 </div>
               </div>
               <button id="aiModeToggleBtn" class="ai-mode-toggle" type="button" aria-pressed="false">AI模式</button>
-              <button id="aiGlobalSearchBtn" class="ai-global-search hidden" type="button" title="使用满血 AI 旗舰大模型（deepseek-v4-pro）进行全库问答与检索">
+              <button id="aiGlobalSearchBtn" class="ai-global-search hidden" type="button" title="使用 AI 大模型进行全库问答与检索">
                 <svg class="btn-icon" width="16" height="16" style="width:16px;height:16px;flex-shrink:0;" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
                   <path d="M8 1.5L9.3 5.3C9.5 5.8 9.9 6.2 10.4 6.4L14.2 7.7C14.6 7.8 14.6 8.4 14.2 8.5L10.4 9.8C9.9 10 9.5 10.4 9.3 10.9L8 14.7C7.9 15.1 7.3 15.1 7.2 14.7L5.9 10.9C5.7 10.4 5.3 10 4.8 9.8L1 8.5C0.6 8.4 0.6 7.8 1 7.7L4.8 6.4C5.3 6.2 5.7 5.8 5.9 5.3L7.2 1.5C7.3 1.1 7.9 1.1 8 1.5Z" fill="currentColor"/>
                 </svg>
@@ -1185,7 +1185,7 @@
                 </svg>
               </div>
               <div class="ai-drawer-title-text">
-                <h2 id="aiDrawerTitle"><span class="title-text">AI全库问答</span><span class="model-badge">deepseek-v4-pro</span></h2>
+                <h2 id="aiDrawerTitle"><span class="title-text">AI全库问答</span></h2>
                 <p id="aiDrawerSubtitle" style="display:none;"></p>
               </div>
             </div>
@@ -1217,6 +1217,7 @@
           <div id="aiMessages" class="ai-messages" aria-live="polite"></div>
 
           <form id="aiPromptForm" class="ai-prompt-form">
+            <div id="aiModelPopover" class="ai-model-popover hidden" role="listbox" aria-label="选择 AI 模型"></div>
             <div class="ai-prompt-wrap">
               <label class="ai-prompt-box">
                 <span id="aiPromptHint">输入你的问题</span>
@@ -1229,6 +1230,13 @@
                   </button>
                   <button id="aiWebSearchToggleBtn" class="ai-model-pill ai-web-search-toggle" type="button" aria-pressed="false">
                     <span class="pill-icon">🌐</span><span class="pill-label">联网关闭</span>
+                  </button>
+                  <button id="aiModelSwitchBtn" class="ai-model-pill ai-model-switch-btn is-single" type="button" aria-haspopup="listbox" aria-expanded="false" title="当前 AI 模型">
+                    <span class="ai-model-dot" aria-hidden="true"></span>
+                    <span id="aiModelSwitchLabel" class="pill-label">AI 模型</span>
+                    <svg class="ai-model-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M4.5 9.5L8 6l3.5 3.5"></path>
+                    </svg>
                   </button>
                 </div>
                 <button id="aiPromptSendBtn" class="ai-send-btn" type="submit" aria-label="发送提问" title="发送提问 (Enter 发送，Shift+Enter 换行)">
@@ -1661,7 +1669,7 @@
     <script src="/vendor/dompurify/purify.min.js"></script>
     <script src="/vendor/katex/katex.min.js"></script>
     <script src="/vendor/katex/contrib/auto-render.min.js"></script>
-    <script src="/app.js?v=20261201_v1324"></script>
+    <script src="/app.js?v=20261202_v1325"></script>
     <script src="/login-fx.js"></script>
   </body>
 </html>

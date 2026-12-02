@@ -45,6 +45,20 @@ const state = {
   searchTokens: [],
   aiModeEnabled: false,
   aiWebSearchEnabled: false,
+  aiConfigLoaded: false,
+  aiConfig: {
+    configured: false,
+    provider: "deepseek",
+    providerLabel: "AI",
+    protocol: "openai",
+    model: "deepseek-v4-pro",
+    modelLabel: "deepseek-v4-pro",
+    summaryModel: "deepseek-flash",
+    summaryModelLabel: "deepseek-flash",
+    supportsWebSearch: true,
+    models: [],
+  },
+  aiSelectedModelId: "",
   aiDrawer: {
     mode: "global",
     item: null,
@@ -292,6 +306,10 @@ const aiDrawerTitle = $("#aiDrawerTitle");
 const aiDrawerSubtitle = $("#aiDrawerSubtitle");
 const aiModelReasonerBtn = $("#aiModelReasonerBtn");
 const aiWebSearchToggleBtn = $("#aiWebSearchToggleBtn");
+const aiModelSwitchBtn = $("#aiModelSwitchBtn");
+const aiModelSwitchLabel = $("#aiModelSwitchLabel");
+const aiModelPopover = $("#aiModelPopover");
+const AI_SELECTED_MODEL_KEY = "pcd_ai_selected_model_v1";
 const aiScopeBtn = $("#aiScopeBtn");
 const aiContextCard = $("#aiContextCard");
 const aiSuggestionList = $("#aiSuggestionList");
@@ -455,11 +473,11 @@ function syncAiGlobalBtnUi() {
     const folderName = displayFolder(state.path || "") || "当前文件夹";
     if (textSpan) textSpan.textContent = "文件夹对话";
     aiGlobalSearchBtn.classList.add("is-folder");
-    aiGlobalSearchBtn.title = `使用满血 AI 旗舰大模型（deepseek-v4-pro）围绕当前文件夹（${folderName}）进行对话与梳理`;
+    aiGlobalSearchBtn.title = `使用 AI 大模型（${aiModelDisplayName()}）围绕当前文件夹（${folderName}）进行对话与梳理`;
   } else {
     if (textSpan) textSpan.textContent = "全库问答";
     aiGlobalSearchBtn.classList.remove("is-folder");
-    aiGlobalSearchBtn.title = "使用满血 AI 旗舰大模型（deepseek-v4-pro）进行全库问答与检索";
+    aiGlobalSearchBtn.title = `使用 AI 大模型（${aiModelDisplayName()}）进行全库问答与检索`;
   }
 }
 
@@ -571,9 +589,13 @@ function syncAiWebSearchUi() {
   } else {
     aiWebSearchToggleBtn.textContent = webLabel;
   }
-  aiWebSearchToggleBtn.title = state.aiWebSearchEnabled
-    ? "已开启 DeepSeek 官方联网搜索；本次是否检索由 AI 根据问题自动判断"
-    : "默认不联网；开启后可使用 DeepSeek 官方联网搜索";
+  const providerName = aiProviderDisplayName();
+  const webSupported = state.aiConfig?.supportsWebSearch !== false;
+  aiWebSearchToggleBtn.title = !webSupported
+    ? `当前通道（${providerName}）暂不支持原生联网搜索，开启后将自动降级为常规回答`
+    : state.aiWebSearchEnabled
+      ? `已开启 ${providerName} 原生联网搜索；本次是否检索由 AI 根据问题自动判断`
+      : `默认不联网；开启后可使用 ${providerName} 原生联网搜索`;
 }
 
 function setAiWebSearchEnabled(enabled) {
@@ -648,14 +670,171 @@ function loadAiConversation(mode, item, key) {
   return saved?.length ? cloneAiMessages(saved) : aiInitialMessages(mode, item);
 }
 
-function setAiModel(model) {
-  state.aiDrawer.model = "reasoner";
-  aiModelReasonerBtn?.classList.add("active");
-  setStatus("已启用深度思考模式 (DeepSeek Reasoner)");
+function getActiveAiModelEntry() {
+  const list = Array.isArray(state.aiConfig?.models) ? state.aiConfig.models : [];
+  if (state.aiSelectedModelId) {
+    const found = list.find((m) => m.id === state.aiSelectedModelId);
+    if (found) return found;
+  }
+  if (list.length > 0) {
+    const def = list.find((m) => m.id === state.aiConfig.model);
+    if (def) return def;
+    return list[0];
+  }
+  return {
+    id: state.aiConfig?.model || "deepseek-v4-pro",
+    label: state.aiConfig?.modelLabel || state.aiConfig?.model || "deepseek-v4-pro",
+    vendor: state.aiConfig?.providerLabel || "AI",
+    accent: "#14b8a6",
+    tag: "",
+    desc: "",
+  };
 }
 
 function aiModelDisplayName() {
-  return "deepseek-v4-pro";
+  const active = getActiveAiModelEntry();
+  return active.label || active.id || "AI 模型";
+}
+
+function aiProviderDisplayName() {
+  return state.aiConfig?.providerLabel || "AI";
+}
+
+function aiSummaryModelDisplayName() {
+  return state.aiConfig?.summaryModelLabel || state.aiConfig?.summaryModel || aiModelDisplayName();
+}
+
+function syncAiModelSwitcherUi() {
+  const active = getActiveAiModelEntry();
+  const list = Array.isArray(state.aiConfig?.models) ? state.aiConfig.models : [];
+  const multi = list.length > 1;
+  if (aiModelSwitchLabel) {
+    aiModelSwitchLabel.textContent = active.label || active.id;
+  }
+  if (aiModelSwitchBtn) {
+    aiModelSwitchBtn.classList.toggle("is-single", !multi);
+    aiModelSwitchBtn.style.setProperty("--model-accent", active.accent || "#14b8a6");
+    aiModelSwitchBtn.title = multi
+      ? `当前模型：${active.label || active.id}（${aiProviderDisplayName()}）· 点击切换其他模型`
+      : `当前模型：${active.label || active.id}（${aiProviderDisplayName()}）`;
+  }
+  syncAiGlobalBtnUi();
+  syncAiWebSearchUi();
+}
+
+function renderAiModelPopover() {
+  if (!aiModelPopover) return;
+  const list = Array.isArray(state.aiConfig?.models) ? state.aiConfig.models : [];
+  const active = getActiveAiModelEntry();
+  const headerHtml = `
+    <div class="ai-model-popover-header">
+      <span class="ai-model-popover-title">切换 AI 模型</span>
+      <span class="ai-model-popover-provider">${escapeHtml(aiProviderDisplayName())} · ${list.length} 个模型</span>
+    </div>
+  `;
+  const itemsHtml = list
+    .map((item) => {
+      const isActive = item.id === active.id;
+      const vendorChip = item.vendor ? `<span class="ai-model-option-vendor">${escapeHtml(item.vendor)}</span>` : "";
+      const tagChip = item.tag ? `<span class="ai-model-option-tag">${escapeHtml(item.tag)}</span>` : "";
+      const descText = item.desc || item.id;
+      return `
+        <button class="ai-model-option${isActive ? " is-active" : ""}" type="button" role="option" aria-selected="${isActive ? "true" : "false"}" data-model-id="${escapeHtml(item.id)}" style="--item-accent:${escapeHtml(item.accent || "#14b8a6")}">
+          <span class="ai-model-option-main">
+            <span class="ai-model-option-top">
+              <span class="ai-model-option-dot" aria-hidden="true"></span>
+              <span class="ai-model-option-name">${escapeHtml(item.label || item.id)}</span>
+              ${vendorChip}
+              ${tagChip}
+            </span>
+            <span class="ai-model-option-desc">${escapeHtml(descText)}</span>
+          </span>
+          <span class="ai-model-option-check" aria-hidden="true">
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="3.5 8.5 6.8 11.6 12.8 4.8"></polyline>
+            </svg>
+          </span>
+        </button>
+      `;
+    })
+    .join("");
+  aiModelPopover.innerHTML = `${headerHtml}<div class="ai-model-popover-list">${itemsHtml}</div>`;
+}
+
+function closeAiModelPopover() {
+  if (!aiModelPopover || aiModelPopover.classList.contains("hidden")) return;
+  aiModelPopover.classList.add("hidden");
+  aiModelSwitchBtn?.setAttribute("aria-expanded", "false");
+}
+
+function openAiModelPopover() {
+  const list = Array.isArray(state.aiConfig?.models) ? state.aiConfig.models : [];
+  if (list.length <= 1 || !aiModelPopover) return;
+  renderAiModelPopover();
+  aiModelPopover.classList.remove("hidden");
+  aiModelSwitchBtn?.setAttribute("aria-expanded", "true");
+}
+
+function toggleAiModelPopover() {
+  if (!aiModelPopover) return;
+  if (aiModelPopover.classList.contains("hidden")) {
+    openAiModelPopover();
+  } else {
+    closeAiModelPopover();
+  }
+}
+
+function selectAiModel(modelId) {
+  const list = Array.isArray(state.aiConfig?.models) ? state.aiConfig.models : [];
+  const chosen = list.find((m) => m.id === modelId);
+  if (!chosen) return;
+  state.aiSelectedModelId = chosen.id;
+  try {
+    localStorage.setItem(AI_SELECTED_MODEL_KEY, chosen.id);
+  } catch {}
+  syncAiModelSwitcherUi();
+  closeAiModelPopover();
+  setStatus(`已切换 AI 模型：${chosen.label || chosen.id}`);
+}
+
+function applyAiConfig(aiConfig) {
+  if (!aiConfig || typeof aiConfig !== "object") return;
+  state.aiConfigLoaded = true;
+  state.aiConfig = {
+    ...state.aiConfig,
+    ...aiConfig,
+    models: Array.isArray(aiConfig.models) ? aiConfig.models : [],
+  };
+  let savedId = "";
+  try {
+    savedId = localStorage.getItem(AI_SELECTED_MODEL_KEY) || "";
+  } catch {}
+  const list = state.aiConfig.models;
+  if (savedId && list.some((m) => m.id === savedId)) {
+    state.aiSelectedModelId = savedId;
+  } else if (state.aiSelectedModelId && list.some((m) => m.id === state.aiSelectedModelId)) {
+    // keep current valid selection
+  } else {
+    state.aiSelectedModelId = state.aiConfig.model || list[0]?.id || "";
+  }
+  syncAiModelSwitcherUi();
+}
+
+async function refreshAiConfig() {
+  try {
+    const cfg = await api("/api/ai/config");
+    applyAiConfig(cfg);
+  } catch {}
+}
+
+function setAiModel(model) {
+  if (model && model !== "reasoner") {
+    selectAiModel(model);
+    return;
+  }
+  state.aiDrawer.model = "reasoner";
+  aiModelReasonerBtn?.classList.add("active");
+  setStatus(`已启用深度思考模式 (${aiModelDisplayName()})`);
 }
 
 function aiModelModeLabel() {
@@ -2938,7 +3117,7 @@ function renderAiDrawer() {
     } else {
       titleText = currentScope.type === "folder" ? "AI文件夹对话" : "AI全库问答";
     }
-    aiDrawerTitle.innerHTML = `<span class="title-text">${titleText}</span><span class="model-badge">${escapeHtml(aiModelDisplayName())}</span>`;
+    aiDrawerTitle.innerHTML = `<span class="title-text">${titleText}</span>`;
   }
   if (aiDrawerSubtitle) {
     aiDrawerSubtitle.textContent = "";
@@ -2946,7 +3125,7 @@ function renderAiDrawer() {
   }
   state.aiDrawer.model = "reasoner";
   aiModelReasonerBtn?.classList.add("active");
-  syncAiWebSearchUi();
+  syncAiModelSwitcherUi();
   const drawerHeader = aiDrawer?.querySelector(".ai-drawer-header");
   if (aiDrawerBackBtn) {
     if (isItemMode && state.aiDrawer.returnTo) {
@@ -3028,7 +3207,7 @@ async function requestAiAssistant({ mode, item, prompt, signal }) {
     signal,
     body: JSON.stringify({
       mode,
-      model: "reasoner",
+      model: getActiveAiModelEntry().id,
       path,
       prompt,
       webSearchEnabled: state.aiWebSearchEnabled,
@@ -3689,13 +3868,14 @@ function authUrl(url) {
 function friendlyErrorMessage(error, fallback = "操作失败") {
   const message = typeof error === "string" ? error : error?.message || fallback;
   const code = error?.code || "";
-  if (code === "AI_KEY_MISSING") return "AI API Key 还没有配置成真实值。请配置 YUNPAN_DEEPSEEK_KEY 后重启网盘服务。";
-  if (code === "AI_KEY_INVALID") return "DeepSeek API Key 无效或没有权限。请检查 Key 是否复制完整，或重新生成后重启网盘服务。";
-  if (code === "AI_QUOTA_EXCEEDED") return "DeepSeek 额度或余额不足，当前无法继续调用 AI。请充值或调整账号额度后再试。";
-  if (code === "AI_RATE_LIMITED") return "AI 请求太频繁，DeepSeek 暂时限流了。请稍等一会儿再发送。";
+  const aiProvider = aiProviderDisplayName();
+  if (code === "AI_KEY_MISSING") return message || "AI API Key 尚未配置。请在 .env 文件或系统环境变量中配置 API Key 后重启网盘服务。";
+  if (code === "AI_KEY_INVALID") return `${aiProvider} API Key 无效或没有权限。请检查 Key 是否复制完整、对应模型是否已开通后重试。`;
+  if (code === "AI_QUOTA_EXCEEDED") return `${aiProvider} 额度或余额不足，当前无法继续调用 AI。请充值或调整账号额度后再试。`;
+  if (code === "AI_RATE_LIMITED") return `AI 请求太频繁，${aiProvider} 暂时限流了。请稍等一会儿再发送。`;
   if (code === "AI_TIMEOUT") return "AI 响应超时，可能是当前问题内容较多或网络较慢。请稍后重试，或把问题拆短一点。";
-  if (code === "AI_PROVIDER_NETWORK") return "AI 连接失败，已自动重试但仍未连上。请检查网络或稍后再试。";
-  if (code === "AI_PROVIDER_UNAVAILABLE") return "DeepSeek 服务暂时不可用，已自动重试但仍失败。请稍后再试。";
+  if (code === "AI_PROVIDER_NETWORK") return `${aiProvider} 连接失败，已自动重试但仍未连上。请检查网络或稍后再试。`;
+  if (code === "AI_PROVIDER_UNAVAILABLE") return `${aiProvider} 服务暂时不可用，已自动重试但仍失败。请稍后再试。`;
   if (code === "AI_OUTPUT_TRUNCATED") return "AI 联网思考内容过长，没能生成最终回答。请重新发送，或把问题拆短一点。";
   if (code === "AI_EMPTY_RESPONSE") return "AI 没有返回有效内容，请稍后重试，或换一种问法。";
   if (code === "FOLDER_LOCKED") return "这个文件位于未解锁的加密文件夹内，请先解锁文件夹后再访问。";
@@ -3762,9 +3942,9 @@ async function api(url, options = {}) {
       if (response.status === 404) {
         fallback = "AI 接口还没生效，请重启网盘服务后再试。";
       } else if (!data) {
-        fallback = "AI 接口返回异常，请确认网盘服务已重启并且 DeepSeek API Key 已生效。";
+        fallback = "AI 接口返回异常，请确认网盘服务已重启并且 AI API Key 已生效。";
       } else if (response.status >= 500) {
-        fallback = "AI 服务暂时处理失败，请稍后重试；如果连续失败，请检查网络、DeepSeek 状态和服务日志。";
+        fallback = `AI 服务暂时处理失败，请稍后重试；如果连续失败，请检查网络、${aiProviderDisplayName()} 状态和服务日志。`;
       }
     }
     const error = new Error(friendlyErrorMessage(data || {}, fallback));
@@ -8647,6 +8827,9 @@ async function enterDrive(user = state.currentUser) {
   void refreshStarredCount();
   await refreshStorageUsage();
   await refreshAccessInfo();
+  if (!state.aiConfigLoaded) {
+    void refreshAiConfig();
+  }
   await refreshHealthStatus();
   startAccessInfoRefresh();
   startRealtimeRefresh();
@@ -9699,10 +9882,36 @@ window.addEventListener("resize", () => {
   }
 });
 
-aiDrawerCloseBtn?.addEventListener("click", closeAiDrawer);
-aiDrawerBackdrop?.addEventListener("click", closeAiDrawer);
+aiDrawerCloseBtn?.addEventListener("click", () => {
+  closeAiModelPopover();
+  closeAiDrawer();
+});
+aiDrawerBackdrop?.addEventListener("click", () => {
+  closeAiModelPopover();
+  closeAiDrawer();
+});
 aiDrawerBackBtn?.addEventListener("click", handleAiDrawerBackOrSwitch);
 aiWebSearchToggleBtn?.addEventListener("click", () => setAiWebSearchEnabled(!state.aiWebSearchEnabled));
+aiModelSwitchBtn?.addEventListener("click", (event) => {
+  event.stopPropagation();
+  toggleAiModelPopover();
+});
+aiModelPopover?.addEventListener("click", (event) => {
+  const btn = event.target.closest(".ai-model-option");
+  if (!btn) return;
+  const id = btn.getAttribute("data-model-id");
+  if (id) selectAiModel(id);
+});
+document.addEventListener("click", (event) => {
+  if (!aiModelPopover || aiModelPopover.classList.contains("hidden")) return;
+  if (aiModelPopover.contains(event.target) || aiModelSwitchBtn?.contains(event.target)) return;
+  closeAiModelPopover();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && aiModelPopover && !aiModelPopover.classList.contains("hidden")) {
+    closeAiModelPopover();
+  }
+});
 aiPromptForm?.addEventListener("submit", (event) => {
   event.preventDefault();
   pulseAiSendButton();
@@ -11725,18 +11934,20 @@ async function openAiDocSummaryModal(item, options = {}) {
   const isImage = ["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff"].includes(ext);
   const isTable = ["xlsx", "xls", "csv", "tsv"].includes(ext);
 
-  let summaryTitle = `DeepSeek 智能总结：${itemName(item)}`;
-  let initialStatus = isForce ? "正在重新提炼..." : "正在极速提炼文档并连接 DeepSeek...";
-  let loadingTitle = "正在由 DeepSeek-V4.1-Flash 极速分析提炼...";
+  const summaryProvider = aiProviderDisplayName();
+  let activeSummaryModelLabel = aiSummaryModelDisplayName();
+  let summaryTitle = `AI 智能总结：${itemName(item)}`;
+  let initialStatus = isForce ? "正在重新提炼..." : `正在极速提炼文档并连接 ${summaryProvider}...`;
+  let loadingTitle = `正在由 ${activeSummaryModelLabel} 极速分析提炼...`;
   let loadingSub = "首字秒级极速响应，实时流式输出";
 
   if (isImage) {
-    summaryTitle = `DeepSeek 智能图文总结：${itemName(item)}`;
+    summaryTitle = `AI 智能图文总结：${itemName(item)}`;
     initialStatus = isForce ? "正在重新进行 OCR 图文识别与提炼..." : "正在进行 OCR 图文识别与分析...";
-    loadingTitle = "正在进行 OCR 图文识别与 DeepSeek 深度分析...";
+    loadingTitle = `正在进行 OCR 图文识别与 ${activeSummaryModelLabel} 深度分析...`;
     loadingSub = "智能提取图片文字与核心信息，实时流式呈现";
   } else if (isTable) {
-    summaryTitle = `DeepSeek 表格智能分析：${itemName(item)}`;
+    summaryTitle = `AI 表格智能分析：${itemName(item)}`;
     initialStatus = isForce ? "正在重新解析表格数据并分析..." : "正在解析多维表格数据与指标...";
     loadingTitle = "正在深度解析表格结构与数据趋势...";
     loadingSub = "多工作表维度拆解与核心数据洞察提炼";
@@ -11876,10 +12087,11 @@ async function openAiDocSummaryModal(item, options = {}) {
         try {
           const msg = JSON.parse(jsonStr);
           if (msg.type === "start") {
+            if (msg.modelLabel || msg.model) activeSummaryModelLabel = msg.modelLabel || msg.model;
             if (statusTextElem) {
               statusTextElem.textContent = msg.cached
-                ? `⚡ 已加载历史提炼缓存`
-                : (msg.message || `DeepSeek-V4.1-Flash 正在极速提炼《${msg.docName || itemName(item)}》...`);
+                ? `⚡ 已加载历史提炼缓存 (${activeSummaryModelLabel})`
+                : (msg.message || `${activeSummaryModelLabel} 正在极速提炼《${msg.docName || itemName(item)}》...`);
             }
           } else if (msg.type === "status") {
             if (statusTextElem) statusTextElem.textContent = msg.message || "正在生成总结...";
@@ -11890,6 +12102,7 @@ async function openAiDocSummaryModal(item, options = {}) {
             fullReasoning += msg.content || "";
             scheduleRender(false);
           } else if (msg.type === "done") {
+            if (msg.modelLabel || msg.model) activeSummaryModelLabel = msg.modelLabel || msg.model;
             if (msg.fullSummary && !fullContent) fullContent = msg.fullSummary;
             if (msg.fullReasoning && !fullReasoning) fullReasoning = msg.fullReasoning;
           } else if (msg.type === "error") {
@@ -11907,7 +12120,7 @@ async function openAiDocSummaryModal(item, options = {}) {
 
     if (badgeElem) {
       badgeElem.classList.add("done");
-      if (statusTextElem) statusTextElem.textContent = "✨ 极速提炼完毕 (DeepSeek-V4.1-Flash)";
+      if (statusTextElem) statusTextElem.textContent = `✨ 极速提炼完毕 (${activeSummaryModelLabel})`;
     }
     if (retryActionBtn) {
       retryActionBtn.classList.remove("hidden");
@@ -12039,6 +12252,7 @@ syncAiModeUi();
 
 api("/api/me")
   .then(async (me) => {
+    if (me?.ai) applyAiConfig(me.ai);
     if (me.authenticated) {
       setSessionToken(me.token || sessionToken());
       await enterDrive(me.user || null);
