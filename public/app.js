@@ -44,7 +44,14 @@ const state = {
   searchSort: "relevance",
   searchTokens: [],
   aiModeEnabled: false,
-  aiThinkingEnabled: true,
+  aiThinkingEnabled: (() => {
+    try {
+      const saved = localStorage.getItem("dpsir_ai_thinking_enabled");
+      return saved === null ? true : saved !== "0";
+    } catch {
+      return true;
+    }
+  })(),
   aiWebSearchEnabled: false,
   aiConfigLoaded: false,
   aiConfig: {
@@ -585,7 +592,7 @@ function syncAiThinkingUi() {
   aiModelReasonerBtn.classList.toggle("active", enabled);
   aiModelReasonerBtn.setAttribute("aria-pressed", enabled ? "true" : "false");
   const labelEl = aiModelReasonerBtn.querySelector(".pill-label");
-  if (labelEl) labelEl.textContent = enabled ? "思考" : "思考关闭";
+  if (labelEl) labelEl.textContent = "思考";
   aiModelReasonerBtn.title = enabled
     ? "深度思考已开启（模型将先推理再作答）；点击可切换为极速直答"
     : "深度思考已关闭（极速直答模式）；点击可重新开启深度思考";
@@ -593,6 +600,9 @@ function syncAiThinkingUi() {
 
 function setAiThinkingEnabled(enabled) {
   state.aiThinkingEnabled = Boolean(enabled);
+  try {
+    localStorage.setItem("dpsir_ai_thinking_enabled", state.aiThinkingEnabled ? "1" : "0");
+  } catch {}
   syncAiThinkingUi();
   setStatus(state.aiThinkingEnabled ? "已开启深度思考模式" : "已切换为极速直答模式（关闭思考）");
 }
@@ -739,6 +749,7 @@ function syncAiModelSwitcherUi() {
   }
   syncAiGlobalBtnUi();
   syncAiWebSearchUi();
+  syncAiThinkingUi();
 }
 
 function renderAiModelPopover() {
@@ -852,8 +863,8 @@ function setAiModel(model) {
     return;
   }
   state.aiDrawer.model = "reasoner";
-  aiModelReasonerBtn?.classList.add("active");
-  setStatus(`已启用深度思考模式 (${aiModelDisplayName()})`);
+  syncAiThinkingUi();
+  setStatus(`当前对话模型：${aiModelDisplayName()}`);
 }
 
 function aiModelModeLabel() {

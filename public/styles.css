@@ -4501,25 +4501,41 @@ body:not(.ai-drawer-open) .ai-drawer-shell:not(.hidden):not(.closing) .ai-drawer
   transition: background-color 0.2s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.2s ease, color 0.2s ease, box-shadow 0.2s ease, transform 0.2s ease;
 }
 
-/* 思考指示胶囊：暖琥珀金柔和徽章，禁用点击与抬升 */
-#aiModelReasonerBtn,
-#aiModelReasonerBtn.active {
-  cursor: default !important;
-  transform: none !important;
-  pointer-events: none !important;
-  user-select: none !important;
+/* 思考开关胶囊：支持点击自由切换深度思考 / 极速直答（与联网开关手感统一） */
+#aiModelReasonerBtn.ai-model-pill {
+  cursor: pointer !important;
+  pointer-events: auto !important;
+  user-select: none;
+}
+
+#aiModelReasonerBtn.ai-model-pill:not([aria-pressed="true"]) .pill-icon {
+  opacity: 0.52;
+  filter: grayscale(0.8);
+}
+
+#aiModelReasonerBtn.ai-model-pill:not([aria-pressed="true"]):hover {
+  background: rgba(226, 232, 240, 0.95);
+  border-color: rgba(148, 163, 184, 0.7);
+  color: #1e293b;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
+  transform: translateY(-1px);
+}
+
+#aiModelReasonerBtn.active,
+#aiModelReasonerBtn[aria-pressed="true"] {
   background: rgba(254, 243, 199, 0.85) !important;
   border: 1px solid rgba(245, 158, 11, 0.35) !important;
   color: #b45309 !important;
   box-shadow: 0 1px 3px rgba(245, 158, 11, 0.1) !important;
-  filter: none !important;
 }
 
-#aiModelReasonerBtn:hover,
-#aiModelReasonerBtn:active,
-#aiModelReasonerBtn:focus-visible {
-  transform: none !important;
-  filter: none !important;
+#aiModelReasonerBtn.active:hover,
+#aiModelReasonerBtn[aria-pressed="true"]:hover {
+  background: rgba(254, 243, 199, 1) !important;
+  border-color: rgba(245, 158, 11, 0.55) !important;
+  color: #92400e !important;
+  box-shadow: 0 3px 10px rgba(245, 158, 11, 0.2) !important;
+  transform: translateY(-1px);
 }
 
 /* 范围指示胶囊：统一磨砂冷灰，禁用点击与抬升 */
