@@ -9990,15 +9990,40 @@ function setMobileSidebarOpen(open) {
   }
 }
 
+function dismissFloatingOverlays() {
+  setMobileSidebarOpen(false);
+  closeAiModelPopover();
+  const userPopover = document.getElementById("userAccountPopover");
+  if (userPopover && !userPopover.classList.contains("hidden")) {
+    userPopover.classList.add("hidden");
+    userPopover.setAttribute("aria-hidden", "true");
+    document.getElementById("sidebarUserDock")?.classList.remove("popover-open");
+  }
+  const ctxMenu = document.getElementById("customContextMenu");
+  if (ctxMenu && !ctxMenu.classList.contains("hidden")) {
+    ctxMenu.classList.add("hidden");
+    ctxMenu.setAttribute("aria-hidden", "true");
+  }
+  document.querySelectorAll(".row-action-menu, .row-action-menu-bridge").forEach((el) => el.remove());
+}
+
 mobileSidebarToggleBtn?.addEventListener("click", (event) => {
   event.stopPropagation();
-  setMobileSidebarOpen(!document.body.classList.contains("mobile-sidebar-open"));
+  const nextOpen = !document.body.classList.contains("mobile-sidebar-open");
+  if (nextOpen) {
+    closeAiModelPopover();
+  }
+  setMobileSidebarOpen(nextOpen);
 });
 mobileSidebarCloseBtn?.addEventListener("click", () => setMobileSidebarOpen(false));
 mobileSidebarBackdrop?.addEventListener("click", () => setMobileSidebarOpen(false));
 document.querySelector(".sidebar")?.addEventListener("click", (event) => {
   if (window.innerWidth > 900) return;
-  if (event.target.closest(".sidebar-cat-btn, #starredViewBtn, #trashViewBtn, #mySharesBtn, #userQuotasBtn, #inviteCodesBtn")) {
+  if (
+    event.target.closest(
+      ".sidebar-cat-btn, #starredNavBtn, #recycleBinBtn, #mySharesBtn, #userQuotasBtn, #registrationKeysBtn, #userAvatarContainer, .popover-menu-item"
+    )
+  ) {
     setMobileSidebarOpen(false);
   }
 });
@@ -10007,6 +10032,28 @@ window.addEventListener("resize", () => {
     setMobileSidebarOpen(false);
   }
 });
+
+/* 全站弹窗互斥守卫：任一业务弹窗或移动端 AI 抽屉展开时，自动清理残留悬浮菜单与移动端侧边栏，彻底避免层叠遮挡 */
+(() => {
+  if (typeof MutationObserver === "undefined") return;
+  const modalObserver = new MutationObserver((mutations) => {
+    for (const m of mutations) {
+      const target = m.target;
+      if (!(target instanceof HTMLElement)) continue;
+      if (target.classList.contains("modal") && !target.classList.contains("hidden")) {
+        dismissFloatingOverlays();
+        break;
+      }
+      if (target.classList.contains("ai-drawer-shell") && !target.classList.contains("hidden") && window.innerWidth <= 900) {
+        setMobileSidebarOpen(false);
+        break;
+      }
+    }
+  });
+  document.querySelectorAll("section.modal, .ai-drawer-shell").forEach((el) => {
+    modalObserver.observe(el, { attributes: true, attributeFilter: ["class"] });
+  });
+})();
 aiPromptForm?.addEventListener("submit", (event) => {
   event.preventDefault();
   pulseAiSendButton();

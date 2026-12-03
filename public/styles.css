@@ -3960,12 +3960,12 @@ tbody tr.selected-row .row-actions,
   border-radius: 16px;
   background: #fff;
   box-shadow: 0 16px 32px rgba(20, 36, 62, 0.16);
-  z-index: 200;
+  z-index: 95;
 }
 
 .row-action-menu-bridge {
   position: fixed;
-  z-index: 199;
+  z-index: 94;
   pointer-events: none;
 }
 
@@ -5545,10 +5545,11 @@ body:not(.ai-drawer-open) .ai-drawer-shell:not(.hidden):not(.closing) .ai-drawer
   }
 }
 
+/* 全局统一弹窗层叠优先级规范（PC / iPad / 手机全端一致，彻底杜绝互相遮挡） */
 .modal {
   position: fixed;
   inset: 0;
-  z-index: 50;
+  z-index: 120;
   display: grid;
   place-items: center;
   padding: 24px;
@@ -5558,23 +5559,24 @@ body:not(.ai-drawer-open) .ai-drawer-shell:not(.hidden):not(.closing) .ai-drawer
 }
 
 #zipArchiveModal {
-  z-index: 90 !important;
+  z-index: 150 !important;
 }
 
 #previewModal {
-  z-index: 160 !important;
+  z-index: 170 !important;
 }
 
 #aiDocSummaryModal {
-  z-index: 180 !important;
+  z-index: 190 !important;
 }
 
-#folderPasswordModal {
-  z-index: 200 !important;
+#folderPasswordModal,
+#adminResetUserModal {
+  z-index: 210 !important;
 }
 
 #dialogModal {
-  z-index: 220 !important;
+  z-index: 240 !important;
 }
 
 .modal-card {
@@ -5703,7 +5705,7 @@ body:not(.ai-drawer-open) .ai-drawer-shell:not(.hidden):not(.closing) .ai-drawer
 
 .folder-combobox-menu {
   position: absolute;
-  z-index: 80;
+  z-index: 135;
   top: calc(100% + 8px);
   left: 0;
   right: 0;
@@ -13916,7 +13918,13 @@ aside.ai-drawer {
   }
 
   /* 顶部路径与 4 键操作区紧凑精致排布 */
+  .topbar {
+    grid-template-columns: 1fr !important;
+    width: 100% !important;
+  }
+
   .path-panel {
+    width: 100% !important;
     padding: 8px 10px !important;
     border-radius: 18px !important;
   }
@@ -14018,10 +14026,23 @@ aside.ai-drawer {
     justify-content: center !important;
   }
 
-  /* 文件网格在手机上舒适两列 */
+  /* 文件网格自适应：手机 390px 自动 2 列，iPad 竖屏 768px~900px 自动 4 列 */
   .file-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
-    gap: 9px !important;
+    grid-template-columns: repeat(auto-fill, minmax(154px, 1fr)) !important;
+    gap: 10px !important;
+  }
+
+  /* 移动端侧栏内账号浮层不超出 316px 抽屉边界 */
+  .sidebar .user-account-popover {
+    left: 0 !important;
+    right: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+  }
+
+  /* 移动端 AI 抽屉层叠高于侧边栏(60)与顶栏(30)，低于各类业务弹窗(120+) */
+  .ai-drawer-shell {
+    z-index: 70 !important;
   }
 
   /* 移动端 AI 抽屉全高贴合 + 磨砂深色背景遮罩 + 单行紧凑底部工具栏 */
@@ -14128,11 +14149,28 @@ aside.ai-drawer {
     white-space: nowrap !important;
   }
 
-  /* 移动端弹窗自适应 */
+  /* 移动端弹窗自适应与防截断滚动 */
+  .modal {
+    padding: 10px !important;
+  }
+
   .modal-card {
     width: min(94vw, 560px) !important;
     max-height: 88dvh !important;
     border-radius: 20px !important;
+    overflow-y: auto !important;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  #previewModal .preview-card,
+  #zipArchiveModal .zip-archive-card,
+  #aiDocSummaryModal .ai-summary-card {
+    overflow: hidden !important;
+  }
+
+  #moveModal .modal-card,
+  #dialogModal .modal-card.small {
+    overflow: visible !important;
   }
 
   /* 深色模式移动端适配 */
@@ -14151,5 +14189,26 @@ aside.ai-drawer {
   :root[data-theme="dark"] .sidebar {
     background: #16181d !important;
     box-shadow: 16px 0 48px rgba(0, 0, 0, 0.6) !important;
+  }
+}
+
+/* iPad / 平板竖屏 (640px ~ 900px) 专属精细适配（避免嵌套 @media 兼容旧版 Safari） */
+@media (min-width: 640px) and (max-width: 900px) {
+  aside.ai-drawer,
+  .ai-drawer {
+    left: auto !important;
+    right: 12px !important;
+    top: 12px !important;
+    bottom: 12px !important;
+    width: min(500px, calc(100vw - 24px)) !important;
+    height: calc(100dvh - 24px) !important;
+  }
+
+  .modal-card {
+    width: min(88vw, 680px) !important;
+  }
+
+  .modal-card.small {
+    width: min(84vw, 460px) !important;
   }
 }
