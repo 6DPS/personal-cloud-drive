@@ -5460,10 +5460,29 @@ function positionRowActionMenu(trigger, menu, bridge = null) {
 function moreActionsMenu(items = []) {
   const wrapper = document.createElement("div");
   wrapper.className = "row-actions-menu-wrap";
-  let hoverBounds = null;
   const useClickMode = prefersClickRowActionMenu();
+  let hoverCloseTimer = 0;
+  let repositionRaf = 0;
+  let suppressedUntilLeave = false;
+  let pointerTrackingActive = false;
+
+  function clearHoverCloseTimer() {
+    if (hoverCloseTimer) {
+      window.clearTimeout(hoverCloseTimer);
+      hoverCloseTimer = 0;
+    }
+  }
+
+  function clearRepositionRaf() {
+    if (repositionRaf) {
+      window.cancelAnimationFrame(repositionRaf);
+      repositionRaf = 0;
+    }
+  }
 
   function hideMenu() {
+    clearHoverCloseTimer();
+    clearRepositionRaf();
     menu.classList.add("hidden");
     bridge.classList.add("hidden");
     menu.style.top = "";
@@ -5472,37 +5491,88 @@ function moreActionsMenu(items = []) {
     bridge.style.left = "";
     bridge.style.width = "";
     bridge.style.height = "";
-    hoverBounds = null;
-    document.removeEventListener("pointermove", handlePointerMove);
+    if (pointerTrackingActive) {
+      document.removeEventListener("pointermove", handlePointerMove);
+      pointerTrackingActive = false;
+    }
     trigger.setAttribute("aria-expanded", "false");
     wrapper.closest(".row-actions, .file-grid-actions")?.classList.remove("has-active-menu");
   }
 
   function isInsideHoverBounds(event) {
-    if (!hoverBounds) return false;
+    const target = event.target;
+    if (target instanceof Node && (trigger.contains(target) || menu.contains(target))) {
+      return true;
+    }
+    if (!trigger.isConnected || !menu.isConnected) return false;
+    const tRect = trigger.getBoundingClientRect();
+    const mRect = menu.getBoundingClientRect();
+    if (!tRect.width && !tRect.height) return false;
+    const pad = 10;
+    const left = Math.min(tRect.left, mRect.left) - pad;
+    const right = Math.max(tRect.right, mRect.right) + pad;
+    const top = Math.min(tRect.top, mRect.top) - pad;
+    const bottom = Math.max(tRect.bottom, mRect.bottom) + pad;
     return (
-      event.clientX >= hoverBounds.left &&
-      event.clientX <= hoverBounds.right &&
-      event.clientY >= hoverBounds.top &&
-      event.clientY <= hoverBounds.bottom
+      event.clientX >= left &&
+      event.clientX <= right &&
+      event.clientY >= top &&
+      event.clientY <= bottom
     );
   }
 
   function handlePointerMove(event) {
-    if (!menu.classList.contains("hidden") && !isInsideHoverBounds(event)) hideMenu();
+    if (menu.classList.contains("hidden")) return;
+    if (event.pointerType === "touch") return;
+    if (isInsideHoverBounds(event)) {
+      clearHoverCloseTimer();
+      return;
+    }
+    if (!hoverCloseTimer) {
+      hoverCloseTimer = window.setTimeout(() => {
+        hoverCloseTimer = 0;
+        if (!menu.classList.contains("hidden")) {
+          hideMenu();
+        }
+      }, 120);
+    }
   }
 
   let openedByPointerAt = 0;
 
-  function showMenu() {
+  function showMenu({ pointerDriven = false } = {}) {
+    clearHoverCloseTimer();
+    clearRepositionRaf();
+    if (!menu.isConnected) document.body.append(menu);
+    if (!bridge.isConnected) document.body.append(bridge);
     closeRowActionMenus(menu);
+    wrapper.closest(".row-actions, .file-grid-actions")?.classList.add("has-active-menu");
     menu.classList.remove("hidden");
     bridge.classList.remove("hidden");
-    hoverBounds = positionRowActionMenu(trigger, menu, bridge);
-    if (!useClickMode) document.addEventListener("pointermove", handlePointerMove);
+    positionRowActionMenu(trigger, menu, bridge);
+    repositionRaf = window.requestAnimationFrame(() => {
+      repositionRaf = 0;
+      if (!menu.classList.contains("hidden") && trigger.isConnected && menu.isConnected) {
+        positionRowActionMenu(trigger, menu, bridge);
+      }
+    });
+    if ((pointerDriven || !useClickMode) && !pointerTrackingActive) {
+      document.addEventListener("pointermove", handlePointerMove);
+      pointerTrackingActive = true;
+    }
     trigger.setAttribute("aria-expanded", "true");
-    wrapper.closest(".row-actions, .file-grid-actions")?.classList.add("has-active-menu");
-    openedByPointerAt = Date.now();
+    if (pointerDriven) {
+      openedByPointerAt = Date.now();
+    }
+  }
+
+  function handleHoverOpen(event) {
+    if (event.pointerType === "touch") return;
+    if (suppressedUntilLeave) return;
+    clearHoverCloseTimer();
+    if (menu.classList.contains("hidden")) {
+      showMenu({ pointerDriven: true });
+    }
   }
 
   function toggleMenu(event) {
@@ -5512,8 +5582,10 @@ function moreActionsMenu(items = []) {
       return;
     }
     if (menu.classList.contains("hidden")) {
-      showMenu();
+      suppressedUntilLeave = false;
+      showMenu({ pointerDriven: !useClickMode });
     } else {
+      suppressedUntilLeave = true;
       hideMenu();
     }
   }
@@ -5529,14 +5601,26 @@ function moreActionsMenu(items = []) {
   trigger.setAttribute("aria-haspopup", "menu");
   trigger.setAttribute("aria-expanded", "false");
   trigger.setAttribute("aria-controls", menuId);
-  if (!useClickMode) trigger.addEventListener("pointerenter", showMenu);
-  if (!useClickMode) trigger.addEventListener("focus", showMenu);
+  trigger.addEventListener("pointerenter", handleHoverOpen);
+  trigger.addEventListener("pointermove", handleHoverOpen);
+  trigger.addEventListener("pointerleave", () => {
+    suppressedUntilLeave = false;
+  });
+  if (!useClickMode) {
+    trigger.addEventListener("focus", () => {
+      if (!suppressedUntilLeave && trigger.matches(":focus-visible")) {
+        showMenu({ pointerDriven: false });
+      }
+    });
+  }
 
   const menu = document.createElement("div");
   menu.className = "row-action-menu hidden";
   menu.id = menuId;
   menu.setAttribute("role", "menu");
   menu.closeRowActionMenu = hideMenu;
+  menu.addEventListener("pointerenter", clearHoverCloseTimer);
+  menu.addEventListener("pointermove", clearHoverCloseTimer);
 
   const bridge = document.createElement("div");
   bridge.className = "row-action-menu-bridge hidden";
@@ -10004,7 +10088,7 @@ function dismissFloatingOverlays() {
     ctxMenu.classList.add("hidden");
     ctxMenu.setAttribute("aria-hidden", "true");
   }
-  document.querySelectorAll(".row-action-menu, .row-action-menu-bridge").forEach((el) => el.remove());
+  closeRowActionMenus();
 }
 
 mobileSidebarToggleBtn?.addEventListener("click", (event) => {
