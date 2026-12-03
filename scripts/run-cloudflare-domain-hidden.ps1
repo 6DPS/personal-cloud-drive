@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot "cloudflared-common.ps1")
@@ -48,9 +48,21 @@ function Start-TunnelWithRetries {
   }
 
   for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+    # 剥离系统代理环境变量，防止系统代理 VPN 干扰隧道直连
+    foreach ($pv in @("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")) {
+      Remove-Item -Path "Env:$pv" -ErrorAction SilentlyContinue
+    }
+    $env:NO_PROXY = "*"
+    $cfProto = if ($env:CLOUDFLARED_PROTOCOL) { $env:CLOUDFLARED_PROTOCOL.Trim().ToLower() } else { "auto" }
+    $cfArgs = @("tunnel", "--no-autoupdate", "--edge-ip-version", "4", "--metrics", "127.0.0.1:20241", "--config", "`"$configPath`"")
+    if ($cfProto -eq "http2" -or $cfProto -eq "quic") {
+      $cfArgs += @("--protocol", $cfProto)
+    }
+    $cfArgs += "run"
+
     Start-Process `
       -FilePath $cloudflared `
-      -ArgumentList @("tunnel", "--edge-ip-version", "4", "--config", $configPath, "run") `
+      -ArgumentList $cfArgs `
       -WorkingDirectory $root `
       -WindowStyle Hidden `
       -RedirectStandardOutput (Join-Path $logDir "cloudflared.out.log") `
