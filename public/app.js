@@ -345,6 +345,7 @@ const uploadProgress = $("#uploadProgress");
 const uploadProgressText = $("#uploadProgressText");
 const uploadProgressPercent = $("#uploadProgressPercent");
 const uploadProgressBar = $("#uploadProgressBar");
+const uploadPauseAllBtn = $("#uploadPauseAllBtn");
 const uploadCancelAllBtn = $("#uploadCancelAllBtn");
 const uploadProgressToggleBtn = $("#uploadProgressToggleBtn");
 const uploadFileList = $("#uploadFileList");
@@ -4547,208 +4548,25 @@ async function calculateSha256(file) {
   }
 }
 
-async function uploadFilesInChunks(files, targetPath, conflictDecisions = {}) {
-  const totalBytes = Math.max(totalUploadBytes(files), 1);
-  let completedBytes = 0;
-  for (let fileIndex = 0; fileIndex < files.length; fileIndex += 1) {
-    if (activeUploadBatch?.cancelled) break;
-    const task = uploadTasksState[fileIndex];
-    if (task?.cancelled || task?.abortController?.signal?.aborted) continue;
-
-    const file = files[fileIndex];
-    const fileSignal = task?.abortController?.signal || null;
-    await delay(0);
-    if (activeUploadBatch?.cancelled || task?.cancelled || fileSignal?.aborted) {
-      updateUploadTask(fileIndex, { status: "cancelled", statusText: "已取消" });
-      continue;
-    }
-
-    const relativePath = fileRelativePath(file);
-    const fileCompletedBytes = completedBytes;
-    const conflictAction = conflictDecisions[relativePath] || conflictDecisions[file.name] || "keep_both";
-    let lastError = null;
-
-    // Instant upload check (云端秒传与哈希比对)
-    updateUploadTask(fileIndex, { status: "hashing", statusText: "秒传校验", percent: 0, loadedBytes: 0 });
-    const hash = await calculateSha256(file);
-    if (activeUploadBatch?.cancelled || task?.cancelled || fileSignal?.aborted) {
-      updateUploadTask(fileIndex, { status: "cancelled", statusText: "已取消" });
-      continue;
-    }
-    if (hash) {
-      try {
-        const checkRes = await api("/api/upload-check-hash", {
-          method: "POST",
-          signal: fileSignal,
-          body: JSON.stringify({
-            path: targetPath,
-            targetPath,
-            name: file.name,
-            relativePath,
-            hash,
-            size: file.size,
-            conflictAction,
-          }),
-        });
-        if (checkRes && checkRes.instant) {
-          completedBytes = fileCompletedBytes + file.size;
-          updateUploadTask(fileIndex, {
-            status: "instant",
-            statusText: "云端秒传",
-            percent: 100,
-            loadedBytes: file.size,
-          });
-          setStatus(`“${file.name}” 云端秒传成功！`);
-          continue;
-        }
-      } catch (err) {
-        if (isAbortError(err) || task?.cancelled || fileSignal?.aborted) {
-          updateUploadTask(fileIndex, { status: "cancelled", statusText: "已取消" });
-          continue;
-        }
-        if (err && (err.status === 403 || err.quotaExceeded || String(err.message || "").includes("配额不足"))) {
-          updateUploadTask(fileIndex, { status: "error", statusText: "失败" });
-          throw err;
-        }
-        // Fall back seamlessly to regular chunk upload
-      }
-    }
-    const runPlan = async (plan) => {
-      let uploadId = "";
-      let stageCompletedBytes = 0;
-      try {
-        if (fileSignal?.aborted || task?.cancelled) throw createUploadAbortError();
-        updateUploadTask(fileIndex, { status: "uploading", statusText: "0%", percent: 0, loadedBytes: 0 });
-        const init = await api("/api/upload-chunk/init", {
-          method: "POST",
-          signal: fileSignal,
-          body: JSON.stringify({
-            path: targetPath,
-            name: file.name,
-            relativePath,
-            size: file.size,
-            conflictAction,
-          }),
-        });
-        uploadId = init.uploadId;
-        if (task) task.activeUploadId = uploadId;
-        const chunkSize = plan.chunkSize || init.chunkSize || FALLBACK_CHUNK_BYTES;
-        const chunkCount = Math.max(Math.ceil(file.size / chunkSize), 1);
-        const inFlightBytes = new Map();
-        const fileByteTotal = Math.max(file.size, 1);
-        const uploadChunkAtIndex = async (index) => {
-          if (fileSignal?.aborted || task?.cancelled) throw createUploadAbortError();
-          const start = index * chunkSize;
-          const end = Math.min(start + chunkSize, file.size);
-          const chunk = file.slice(start, end);
-          const form = new FormData();
-          form.append("chunk", chunk, `${file.name}.part${index}`);
-          await uploadChunkWithRetry(
-            `/api/upload-chunk/${encodeURIComponent(uploadId)}/${index}`,
-            form,
-            (loaded) => {
-              if (fileSignal?.aborted || task?.cancelled) return;
-              inFlightBytes.set(index, Math.min(loaded, chunk.size));
-              const activeBytes = [...inFlightBytes.values()].reduce((sum, value) => sum + value, 0);
-              const fileLoaded = Math.min(file.size, stageCompletedBytes + activeBytes);
-              const filePercent = Math.min(99, Math.round((fileLoaded / fileByteTotal) * 100));
-              updateUploadTask(fileIndex, {
-                status: "uploading",
-                statusText: `${filePercent}%`,
-                percent: filePercent,
-                loadedBytes: fileLoaded,
-              });
-            },
-            { partLabel: `分片 ${index + 1}/${chunkCount}` },
-            fileSignal
-          );
-          inFlightBytes.delete(index);
-          stageCompletedBytes += chunk.size;
-          if (!fileSignal?.aborted && !task?.cancelled) {
-            const fileLoaded = Math.min(file.size, stageCompletedBytes);
-            const filePercent = Math.min(99, Math.round((fileLoaded / fileByteTotal) * 100));
-            updateUploadTask(fileIndex, {
-              status: "uploading",
-              statusText: `${filePercent}%`,
-              percent: filePercent,
-              loadedBytes: fileLoaded,
-            });
-          }
-        };
-        let nextIndex = 0;
-        async function worker() {
-          while (nextIndex < chunkCount) {
-            if (fileSignal?.aborted || task?.cancelled) throw createUploadAbortError();
-            const currentIndex = nextIndex;
-            nextIndex += 1;
-            await uploadChunkAtIndex(currentIndex);
-          }
-        }
-        await Promise.all(Array.from({ length: Math.max(plan.concurrency, 1) }, () => worker()));
-        if (fileSignal?.aborted || task?.cancelled) throw createUploadAbortError();
-        updateUploadTask(fileIndex, {
-          status: "merging",
-          statusText: "合并中",
-          percent: 99,
-          loadedBytes: file.size,
-        });
-        await api(`/api/upload-chunk/${encodeURIComponent(uploadId)}/finish`, {
-          method: "POST",
-          signal: fileSignal,
-          body: JSON.stringify({ chunkCount }),
-        });
-        if (task) task.activeUploadId = "";
-        completedBytes = fileCompletedBytes + file.size;
-        updateUploadTask(fileIndex, {
-          status: "done",
-          statusText: "已完成",
-          percent: 100,
-          loadedBytes: file.size,
-        });
-        return true;
-      } catch (error) {
-        lastError = error;
-        if (uploadId) {
-          if (task && task.activeUploadId === uploadId) task.activeUploadId = "";
-          await api(`/api/upload-chunk/${encodeURIComponent(uploadId)}`, { method: "DELETE" }).catch(() => {});
-        }
-        return false;
-      }
-    };
-
-    const plans = chunkUploadPlans(file.size);
-    let uploaded = false;
-    for (let planIndex = 0; planIndex < plans.length; planIndex += 1) {
-      if (await runPlan(plans[planIndex])) {
-        uploaded = true;
-        break;
-      }
-      if (isAbortError(lastError) || task?.cancelled || fileSignal?.aborted || activeUploadBatch?.cancelled) {
-        break;
-      }
-      console.warn(`Chunk upload plan failed (${plans[planIndex].label})`, lastError);
-      if (lastError?.status === 403 || lastError?.message?.includes("配额不足")) {
-        break;
-      }
-    }
-    if (!uploaded) {
-      if (isAbortError(lastError) || task?.cancelled || fileSignal?.aborted || activeUploadBatch?.cancelled) {
-        updateUploadTask(fileIndex, { status: "cancelled", statusText: "已取消" });
-        continue;
-      }
-      updateUploadTask(fileIndex, { status: "error", statusText: "失败" });
-      throw lastError || new Error("Upload failed.");
-    }
-  }
-}
-
 let uploadHideTimer = 0;
 let uploadTasksState = [];
 let uploadDetailsExpanded = true;
-let activeUploadBatch = null;
+let uploadSchedulerPromise = null;
+let uploadLastTargetPath = "";
 
 function isUploadTaskTerminal(status) {
   return status === "done" || status === "instant" || status === "cancelled" || status === "error";
+}
+
+function isUploadTaskActive(status) {
+  return status === "queued" || status === "hashing" || status === "uploading" || status === "merging";
+}
+
+function cleanupTaskChunkSession(task) {
+  const uploadId = task?.chunkSession?.uploadId || "";
+  if (!uploadId) return Promise.resolve();
+  task.chunkSession = null;
+  return api(`/api/upload-chunk/${encodeURIComponent(uploadId)}`, { method: "DELETE" }).catch(() => {});
 }
 
 function syncUploadDetailsToggleUi() {
@@ -4760,48 +4578,135 @@ function syncUploadDetailsToggleUi() {
   uploadProgressToggleBtn.textContent = uploadDetailsExpanded ? "收起明细 ▴" : "展开明细 ▾";
 }
 
-function syncUploadCancelAllUi() {
-  if (!uploadCancelAllBtn) return;
-  const hasActiveTasks = Boolean(activeUploadBatch && !activeUploadBatch.cancelled) &&
-    uploadTasksState.some((t) => !isUploadTaskTerminal(t.status));
-  uploadCancelAllBtn.classList.toggle("hidden", !hasActiveTasks);
-  uploadCancelAllBtn.textContent = uploadTasksState.length > 1 ? "全部取消" : "取消上传";
+function syncUploadGlobalActionButtonsUi() {
+  const activeCount = uploadTasksState.filter((t) => isUploadTaskActive(t.status)).length;
+  const pausedCount = uploadTasksState.filter((t) => t.status === "paused").length;
+  const hasUnfinished = activeCount > 0 || pausedCount > 0;
+  const isMulti = uploadTasksState.length > 1;
+
+  if (uploadPauseAllBtn) {
+    uploadPauseAllBtn.classList.toggle("hidden", !hasUnfinished);
+    if (activeCount > 0) {
+      uploadPauseAllBtn.classList.remove("is-resume");
+      uploadPauseAllBtn.textContent = isMulti ? "全部暂停" : "暂停";
+      uploadPauseAllBtn.title = isMulti ? "暂停所有上传任务" : "暂停上传";
+    } else if (pausedCount > 0) {
+      uploadPauseAllBtn.classList.add("is-resume");
+      uploadPauseAllBtn.textContent = isMulti ? "全部继续" : "继续";
+      uploadPauseAllBtn.title = isMulti ? "继续所有已暂停任务" : "继续上传";
+    }
+  }
+
+  if (uploadCancelAllBtn) {
+    uploadCancelAllBtn.classList.toggle("hidden", !hasUnfinished);
+    uploadCancelAllBtn.textContent = isMulti ? "全部取消" : "取消上传";
+  }
+}
+
+function syncTaskRowButtonsUi(task) {
+  if (!task) return;
+  const terminal = isUploadTaskTerminal(task.status);
+  if (task.pauseBtnEl) {
+    task.pauseBtnEl.classList.toggle("hidden", terminal);
+    if (!terminal) {
+      const isPaused = task.status === "paused";
+      task.pauseBtnEl.classList.toggle("is-resume", isPaused);
+      task.pauseBtnEl.textContent = isPaused ? "继续" : "暂停";
+      task.pauseBtnEl.title = isPaused ? `继续上传 ${task.name}` : `暂停上传 ${task.name}`;
+    }
+  }
+  if (task.cancelBtnEl) {
+    task.cancelBtnEl.classList.toggle("hidden", terminal);
+  }
+}
+
+function checkFinalizeUploadQueueIfIdle() {
+  if (uploadSchedulerPromise || !uploadTasksState.length) return;
+  const hasActive = uploadTasksState.some((t) => isUploadTaskActive(t.status));
+  const hasPaused = uploadTasksState.some((t) => t.status === "paused");
+  if (hasActive || hasPaused) return;
+  const doneCount = uploadTasksState.filter((t) => t.status === "done" || t.status === "instant").length;
+  const cancelledCount = uploadTasksState.filter((t) => t.status === "cancelled").length;
+  hideUploadProgressSoon({ doneCount, cancelledCount });
+  if (cancelledCount > 0) {
+    setStatus(doneCount > 0 ? `已中止上传：已完成 ${doneCount} 项，已取消 ${cancelledCount} 项` : "已取消上传");
+  }
+}
+
+function pauseUploadTask(index) {
+  const task = uploadTasksState[index];
+  if (!task || !isUploadTaskActive(task.status)) return;
+  task.paused = true;
+  try {
+    task.abortController?.abort();
+  } catch {}
+  updateUploadTask(index, { status: "paused", statusText: "已暂停" });
+}
+
+function resumeUploadTask(index) {
+  const task = uploadTasksState[index];
+  if (!task || task.status !== "paused") return;
+  task.paused = false;
+  task.abortController = new AbortController();
+  updateUploadTask(index, { status: "queued", statusText: "等待中" });
+  void runUploadQueueScheduler();
 }
 
 function cancelUploadTask(index) {
   const task = uploadTasksState[index];
   if (!task || isUploadTaskTerminal(task.status)) return;
   task.cancelled = true;
+  task.paused = false;
   try {
     task.abortController?.abort();
   } catch {}
+  void cleanupTaskChunkSession(task);
   updateUploadTask(index, { status: "cancelled", statusText: "已取消" });
-  if (uploadTasksState.length === 1 && activeUploadBatch) {
-    activeUploadBatch.cancelled = true;
-    try {
-      activeUploadBatch.abortController?.abort();
-    } catch {}
+  checkFinalizeUploadQueueIfIdle();
+}
+
+function togglePauseAllUploads() {
+  const hasActive = uploadTasksState.some((t) => isUploadTaskActive(t.status));
+  if (hasActive) {
+    for (let i = 0; i < uploadTasksState.length; i += 1) {
+      if (isUploadTaskActive(uploadTasksState[i]?.status)) {
+        pauseUploadTask(i);
+      }
+    }
+    setStatus("已暂停全部上传任务");
+    return;
   }
-  syncUploadCancelAllUi();
+  let resumed = 0;
+  for (let i = 0; i < uploadTasksState.length; i += 1) {
+    if (uploadTasksState[i]?.status === "paused") {
+      uploadTasksState[i].paused = false;
+      uploadTasksState[i].abortController = new AbortController();
+      updateUploadTask(i, { status: "queued", statusText: "等待中" });
+      resumed += 1;
+    }
+  }
+  if (resumed > 0) {
+    setStatus(`已恢复 ${resumed} 个上传任务`);
+    void runUploadQueueScheduler();
+  }
 }
 
 function cancelAllUploads() {
-  if (!activeUploadBatch) return;
-  activeUploadBatch.cancelled = true;
-  try {
-    activeUploadBatch.abortController?.abort();
-  } catch {}
+  if (!uploadTasksState.length) return;
   for (let i = 0; i < uploadTasksState.length; i += 1) {
     const task = uploadTasksState[i];
     if (!task || isUploadTaskTerminal(task.status)) continue;
     task.cancelled = true;
+    task.paused = false;
     try {
       task.abortController?.abort();
     } catch {}
+    void cleanupTaskChunkSession(task);
     updateUploadTask(i, { status: "cancelled", statusText: "已取消" });
   }
-  syncUploadCancelAllUi();
+  syncUploadGlobalActionButtonsUi();
   setStatus("正在中断上传...");
+  checkFinalizeUploadQueueIfIdle();
 }
 
 uploadProgressToggleBtn?.addEventListener("click", () => {
@@ -4809,101 +4714,145 @@ uploadProgressToggleBtn?.addEventListener("click", () => {
   syncUploadDetailsToggleUi();
 });
 
+uploadPauseAllBtn?.addEventListener("click", () => {
+  togglePauseAllUploads();
+});
+
 uploadCancelAllBtn?.addEventListener("click", () => {
   cancelAllUploads();
 });
 
-function initUploadTaskList(files) {
+function createUploadTaskRowElement(task) {
+  const row = document.createElement("div");
+  row.className = "upload-file-item";
+  row.setAttribute("role", "listitem");
+  row.dataset.status = task.status;
+
+  const head = document.createElement("div");
+  head.className = "upload-file-item-head";
+
+  const nameEl = document.createElement("span");
+  nameEl.className = "upload-file-item-name";
+  nameEl.textContent = task.name;
+  nameEl.title = task.relativePath || task.name;
+
+  const rightEl = document.createElement("span");
+  rightEl.className = "upload-file-item-right";
+
+  const sizeEl = document.createElement("span");
+  sizeEl.className = "upload-file-item-size";
+  sizeEl.textContent = formatSize(task.size);
+
+  const statusEl = document.createElement("span");
+  statusEl.className = "upload-file-item-status";
+  statusEl.textContent = task.statusText;
+
+  const pauseBtn = document.createElement("button");
+  pauseBtn.type = "button";
+  pauseBtn.className = "upload-file-pause-btn";
+  pauseBtn.textContent = "暂停";
+  pauseBtn.title = `暂停上传 ${task.name}`;
+  pauseBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (task.status === "paused") {
+      resumeUploadTask(task.index);
+    } else {
+      pauseUploadTask(task.index);
+    }
+  });
+
+  const cancelBtn = document.createElement("button");
+  cancelBtn.type = "button";
+  cancelBtn.className = "upload-file-cancel-btn";
+  cancelBtn.textContent = "取消";
+  cancelBtn.title = `取消上传 ${task.name}`;
+  cancelBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    cancelUploadTask(task.index);
+  });
+
+  rightEl.append(sizeEl, statusEl, pauseBtn, cancelBtn);
+  head.append(nameEl, rightEl);
+
+  const track = document.createElement("div");
+  track.className = "upload-file-track";
+  const bar = document.createElement("span");
+  bar.style.width = `${task.percent || 0}%`;
+  track.append(bar);
+
+  row.append(head, track);
+  task.rowEl = row;
+  task.barEl = bar;
+  task.statusEl = statusEl;
+  task.pauseBtnEl = pauseBtn;
+  task.cancelBtnEl = cancelBtn;
+  syncTaskRowButtonsUi(task);
+  return row;
+}
+
+function initUploadTaskList(files, targetPath = state.path, conflictDecisions = {}) {
   if (uploadHideTimer) {
     window.clearTimeout(uploadHideTimer);
     uploadHideTimer = 0;
   }
-  state.uploadProgressMax = 0;
-  uploadDetailsExpanded = files.length > 1;
-  activeUploadBatch = {
-    abortController: new AbortController(),
-    cancelled: false,
-  };
-  uploadTasksState = files.map((file, index) => ({
-    index,
-    name: file.name,
-    relativePath: fileRelativePath(file),
-    size: Math.max(0, Number(file.size || 0)),
-    loadedBytes: 0,
-    percent: 0,
-    status: "queued",
-    statusText: "等待中",
-    cancelled: false,
-    activeUploadId: "",
-    abortController: new AbortController(),
-    rowEl: null,
-    barEl: null,
-    statusEl: null,
-    cancelBtnEl: null,
-  }));
+  const forceChunkBatch = shouldUseChunkUpload(files);
+  const canAppend = uploadTasksState.length > 0 && uploadTasksState.some((t) => !isUploadTaskTerminal(t.status));
+  const startIndex = canAppend ? uploadTasksState.length : 0;
+  if (!canAppend) {
+    state.uploadProgressMax = 0;
+    uploadTasksState = [];
+    if (uploadFileList) uploadFileList.innerHTML = "";
+  }
+  uploadLastTargetPath = targetPath;
 
-  if (uploadFileList) {
-    uploadFileList.innerHTML = "";
-    if (uploadTasksState.length > 1) {
-      const frag = document.createDocumentFragment();
-      for (const task of uploadTasksState) {
-        const row = document.createElement("div");
-        row.className = "upload-file-item";
-        row.setAttribute("role", "listitem");
-        row.dataset.status = task.status;
+  const newTasks = files.map((file, offset) => {
+    const rel = fileRelativePath(file);
+    const conflictAction = conflictDecisions[rel] || conflictDecisions[file.name] || "keep_both";
+    return {
+      index: startIndex + offset,
+      file,
+      name: file.name,
+      relativePath: rel,
+      targetPath,
+      conflictAction,
+      useChunk: Boolean(forceChunkBatch || file.size > LAN_DIRECT_UPLOAD_LIMIT),
+      size: Math.max(0, Number(file.size || 0)),
+      loadedBytes: 0,
+      percent: 0,
+      status: "queued",
+      statusText: "等待中",
+      paused: false,
+      cancelled: false,
+      chunkSession: null,
+      abortController: new AbortController(),
+      errorMessage: "",
+      rowEl: null,
+      barEl: null,
+      statusEl: null,
+      pauseBtnEl: null,
+      cancelBtnEl: null,
+    };
+  });
 
-        const head = document.createElement("div");
-        head.className = "upload-file-item-head";
+  uploadTasksState.push(...newTasks);
+  uploadDetailsExpanded = uploadTasksState.length > 1;
 
-        const nameEl = document.createElement("span");
-        nameEl.className = "upload-file-item-name";
-        nameEl.textContent = task.name;
-        nameEl.title = task.relativePath || task.name;
-
-        const rightEl = document.createElement("span");
-        rightEl.className = "upload-file-item-right";
-
-        const sizeEl = document.createElement("span");
-        sizeEl.className = "upload-file-item-size";
-        sizeEl.textContent = formatSize(task.size);
-
-        const statusEl = document.createElement("span");
-        statusEl.className = "upload-file-item-status";
-        statusEl.textContent = task.statusText;
-
-        const cancelBtn = document.createElement("button");
-        cancelBtn.type = "button";
-        cancelBtn.className = "upload-file-cancel-btn";
-        cancelBtn.textContent = "取消";
-        cancelBtn.title = `取消上传 ${task.name}`;
-        cancelBtn.addEventListener("click", (event) => {
-          event.stopPropagation();
-          cancelUploadTask(task.index);
-        });
-
-        rightEl.append(sizeEl, statusEl, cancelBtn);
-        head.append(nameEl, rightEl);
-
-        const track = document.createElement("div");
-        track.className = "upload-file-track";
-        const bar = document.createElement("span");
-        bar.style.width = "0%";
-        track.append(bar);
-
-        row.append(head, track);
-        task.rowEl = row;
-        task.barEl = bar;
-        task.statusEl = statusEl;
-        task.cancelBtnEl = cancelBtn;
-        frag.append(row);
+  if (uploadFileList && uploadTasksState.length > 1) {
+    const frag = document.createDocumentFragment();
+    // If previously single-file (no row element built yet), build rows for existing tasks too
+    for (const task of uploadTasksState) {
+      if (!task.rowEl) {
+        frag.append(createUploadTaskRowElement(task));
       }
+    }
+    if (frag.childNodes.length > 0) {
       uploadFileList.append(frag);
     }
   }
 
   uploadProgress.classList.remove("hidden");
   syncUploadDetailsToggleUi();
-  syncUploadCancelAllUi();
+  syncUploadGlobalActionButtonsUi();
   recomputeOverallUploadProgress();
 }
 
@@ -4914,13 +4863,17 @@ function recomputeOverallUploadProgress() {
   let activeLoadedBytes = 0;
   let doneCount = 0;
   let cancelledCount = 0;
-  let activeCount = 0;
+  let pausedCount = 0;
+  let activeRunningCount = 0;
+  let nonCancelledCount = 0;
   for (const task of uploadTasksState) {
     if (task.status === "cancelled") {
       cancelledCount += 1;
       continue;
     }
-    activeCount += 1;
+    nonCancelledCount += 1;
+    if (task.status === "paused") pausedCount += 1;
+    if (isUploadTaskActive(task.status)) activeRunningCount += 1;
     const weight = Math.max(task.size, 1);
     activeTotalBytes += weight;
     if (task.status === "done" || task.status === "instant") {
@@ -4931,20 +4884,31 @@ function recomputeOverallUploadProgress() {
     }
   }
   let rawPercent = 0;
-  if (activeCount === 0) {
+  if (nonCancelledCount === 0) {
     rawPercent = state.uploadProgressMax || 0;
-  } else if (doneCount === activeCount) {
+  } else if (doneCount === nonCancelledCount) {
     rawPercent = 100;
   } else {
     rawPercent = Math.min(99, Math.round((activeLoadedBytes / Math.max(activeTotalBytes, 1)) * 100));
   }
   state.uploadProgressMax = Math.max(state.uploadProgressMax || 0, rawPercent);
   uploadProgress.classList.remove("hidden");
+
   if (totalCount > 1) {
-    const cancelSuffix = cancelledCount > 0 ? `，已取消 ${cancelledCount}` : "";
-    uploadProgressText.textContent = `正在上传 ${totalCount} 个文件（已完成 ${doneCount}/${activeCount || totalCount}${cancelSuffix}）`;
+    const parts = [`已完成 ${doneCount}/${nonCancelledCount || totalCount}`];
+    if (pausedCount > 0) parts.push(`已暂停 ${pausedCount}`);
+    if (cancelledCount > 0) parts.push(`已取消 ${cancelledCount}`);
+    const prefix = activeRunningCount === 0 && pausedCount > 0 ? "上传已暂停" : `正在上传 ${totalCount} 个文件`;
+    uploadProgressText.textContent = `${prefix}（${parts.join("，")}）`;
   } else {
-    uploadProgressText.textContent = cancelledCount > 0 ? `已取消上传 ${uploadTasksState[0].name}` : `正在上传 ${uploadTasksState[0].name}`;
+    const single = uploadTasksState[0];
+    if (single.status === "paused") {
+      uploadProgressText.textContent = `已暂停上传 ${single.name}`;
+    } else if (single.status === "cancelled") {
+      uploadProgressText.textContent = `已取消上传 ${single.name}`;
+    } else {
+      uploadProgressText.textContent = `正在上传 ${single.name}`;
+    }
   }
   uploadProgressPercent.textContent = `${state.uploadProgressMax}%`;
   uploadProgressBar.style.width = `${state.uploadProgressMax}%`;
@@ -4955,6 +4919,9 @@ function updateUploadTask(index, patch = {}) {
   if (!task) return;
   const prevStatus = task.status;
   if (prevStatus === "cancelled" && patch.status && patch.status !== "cancelled") {
+    return;
+  }
+  if (prevStatus === "paused" && patch.status && patch.status !== "paused" && patch.status !== "queued" && patch.status !== "cancelled") {
     return;
   }
   if (patch.status !== undefined) task.status = patch.status;
@@ -4980,10 +4947,8 @@ function updateUploadTask(index, patch = {}) {
   if (task.statusEl) {
     task.statusEl.textContent = task.statusText;
   }
-  if (task.cancelBtnEl) {
-    task.cancelBtnEl.classList.toggle("hidden", isUploadTaskTerminal(task.status));
-  }
-  syncUploadCancelAllUi();
+  syncTaskRowButtonsUi(task);
+  syncUploadGlobalActionButtonsUi();
   recomputeOverallUploadProgress();
 }
 
@@ -4992,7 +4957,6 @@ function resetUploadProgressUi() {
     window.clearTimeout(uploadHideTimer);
     uploadHideTimer = 0;
   }
-  activeUploadBatch = null;
   uploadProgress.classList.add("hidden");
   uploadProgressBar.style.width = "0%";
   state.uploadProgressMax = 0;
@@ -5001,6 +4965,7 @@ function resetUploadProgressUi() {
     uploadFileList.innerHTML = "";
     uploadFileList.classList.add("hidden");
   }
+  uploadPauseAllBtn?.classList.add("hidden");
   uploadCancelAllBtn?.classList.add("hidden");
   uploadProgressToggleBtn?.classList.add("hidden");
 }
@@ -5018,7 +4983,7 @@ function hideUploadProgressSoon(summary = null) {
     window.clearTimeout(uploadHideTimer);
     uploadHideTimer = 0;
   }
-  activeUploadBatch = null;
+  uploadPauseAllBtn?.classList.add("hidden");
   uploadCancelAllBtn?.classList.add("hidden");
   const totalCount = uploadTasksState.length;
   const doneCount = summary?.doneCount ?? uploadTasksState.filter((t) => t.status === "done" || t.status === "instant").length;
@@ -5047,74 +5012,422 @@ function hideUploadProgressSoon(summary = null) {
   }, delayMs);
 }
 
-async function uploadSmallFilesWithPerFileProgress(files, targetPath, conflictDecisions = {}) {
-  const concurrency = Math.min(3, files.length);
-  let nextIndex = 0;
-  let firstError = null;
-
-  const uploadSingle = async (fileIndex) => {
-    const task = uploadTasksState[fileIndex];
-    if (activeUploadBatch?.cancelled || task?.cancelled || task?.abortController?.signal?.aborted) {
-      updateUploadTask(fileIndex, { status: "cancelled", statusText: "已取消" });
-      return;
+async function uploadSingleSmallTask(task) {
+  const signal = task.abortController.signal;
+  if (task.cancelled) {
+    updateUploadTask(task.index, { status: "cancelled", statusText: "已取消" });
+    return "cancelled";
+  }
+  if (task.paused) {
+    updateUploadTask(task.index, { status: "paused", statusText: "已暂停" });
+    return "paused";
+  }
+  const form = new FormData();
+  form.append("files", task.file);
+  form.append("relativePaths", task.relativePath);
+  form.append("conflictActions", JSON.stringify({ [task.relativePath]: task.conflictAction, [task.name]: task.conflictAction }));
+  updateUploadTask(task.index, { status: "uploading", statusText: `${task.percent || 0}%`, percent: task.percent || 0 });
+  try {
+    await apiUpload(
+      `/api/upload?path=${encodeURIComponent(task.targetPath)}`,
+      form,
+      [task.file],
+      (loaded, total) => {
+        if (task.cancelled || task.paused || signal.aborted) return;
+        const safeTotal = Math.max(total || task.size || 1, 1);
+        const ratio = Math.min(1, loaded / safeTotal);
+        const pct = Math.min(99, Math.round(ratio * 100));
+        updateUploadTask(task.index, {
+          status: "uploading",
+          statusText: `${pct}%`,
+          percent: pct,
+          loadedBytes: Math.round(ratio * Math.max(task.size, 1)),
+        });
+      },
+      signal
+    );
+    if (task.cancelled) {
+      updateUploadTask(task.index, { status: "cancelled", statusText: "已取消" });
+      return "cancelled";
     }
-    const file = files[fileIndex];
-    const rel = fileRelativePath(file);
-    const fileAction = conflictDecisions[rel] || conflictDecisions[file.name] || "keep_both";
-    const form = new FormData();
-    form.append("files", file);
-    form.append("relativePaths", rel);
-    form.append("conflictActions", JSON.stringify({ [rel]: fileAction, [file.name]: fileAction }));
-    updateUploadTask(fileIndex, { status: "uploading", statusText: "0%", percent: 0, loadedBytes: 0 });
-    try {
-      await apiUpload(
-        `/api/upload?path=${encodeURIComponent(targetPath)}`,
-        form,
-        [file],
-        (loaded, total) => {
-          if (task?.cancelled || task?.abortController?.signal?.aborted) return;
-          const safeTotal = Math.max(total || file.size || 1, 1);
-          const ratio = Math.min(1, loaded / safeTotal);
-          const pct = Math.min(99, Math.round(ratio * 100));
-          updateUploadTask(fileIndex, {
-            status: "uploading",
-            statusText: `${pct}%`,
-            percent: pct,
-            loadedBytes: Math.round(ratio * Math.max(file.size, 1)),
+    if (task.paused) {
+      updateUploadTask(task.index, { status: "paused", statusText: "已暂停" });
+      return "paused";
+    }
+    updateUploadTask(task.index, {
+      status: "done",
+      statusText: "已完成",
+      percent: 100,
+      loadedBytes: task.size,
+    });
+    return "done";
+  } catch (error) {
+    if (task.cancelled) {
+      updateUploadTask(task.index, { status: "cancelled", statusText: "已取消" });
+      return "cancelled";
+    }
+    if (task.paused || isAbortError(error)) {
+      updateUploadTask(task.index, { status: "paused", statusText: "已暂停" });
+      return "paused";
+    }
+    task.errorMessage = error?.message || "上传失败";
+    updateUploadTask(task.index, { status: "error", statusText: "失败" });
+    return "error";
+  }
+}
+
+async function uploadSingleChunkedTask(task) {
+  const file = task.file;
+  const signal = task.abortController.signal;
+  const fileByteTotal = Math.max(file.size, 1);
+
+  if (task.cancelled) {
+    await cleanupTaskChunkSession(task);
+    updateUploadTask(task.index, { status: "cancelled", statusText: "已取消" });
+    return "cancelled";
+  }
+  if (task.paused) {
+    updateUploadTask(task.index, { status: "paused", statusText: "已暂停" });
+    return "paused";
+  }
+
+  // Only perform instant-upload SHA-256 check when starting fresh (no existing paused chunk session)
+  if (!task.chunkSession) {
+    updateUploadTask(task.index, { status: "hashing", statusText: "秒传校验", percent: 0, loadedBytes: 0 });
+    const hash = await calculateSha256(file);
+    if (task.cancelled) {
+      updateUploadTask(task.index, { status: "cancelled", statusText: "已取消" });
+      return "cancelled";
+    }
+    if (task.paused || signal.aborted) {
+      updateUploadTask(task.index, { status: "paused", statusText: "已暂停" });
+      return "paused";
+    }
+    if (hash) {
+      try {
+        const checkRes = await api("/api/upload-check-hash", {
+          method: "POST",
+          signal,
+          body: JSON.stringify({
+            path: task.targetPath,
+            targetPath: task.targetPath,
+            name: file.name,
+            relativePath: task.relativePath,
+            hash,
+            size: file.size,
+            conflictAction: task.conflictAction,
+          }),
+        });
+        if (checkRes && checkRes.instant) {
+          updateUploadTask(task.index, {
+            status: "instant",
+            statusText: "云端秒传",
+            percent: 100,
+            loadedBytes: file.size,
           });
-        },
-        task?.abortController?.signal || null
-      );
-      if (task?.cancelled || task?.abortController?.signal?.aborted) {
-        updateUploadTask(fileIndex, { status: "cancelled", statusText: "已取消" });
-        return;
+          setStatus(`“${file.name}” 云端秒传成功！`);
+          return "instant";
+        }
+      } catch (err) {
+        if (task.cancelled) {
+          updateUploadTask(task.index, { status: "cancelled", statusText: "已取消" });
+          return "cancelled";
+        }
+        if (task.paused || isAbortError(err) || signal.aborted) {
+          updateUploadTask(task.index, { status: "paused", statusText: "已暂停" });
+          return "paused";
+        }
+        if (err && (err.status === 403 || err.quotaExceeded || String(err.message || "").includes("配额不足"))) {
+          task.errorMessage = err.message || "存储空间配额不足";
+          updateUploadTask(task.index, { status: "error", statusText: "失败" });
+          return "error";
+        }
       }
-      updateUploadTask(fileIndex, {
+    }
+  }
+
+  let lastError = null;
+  const runPlan = async (plan) => {
+    try {
+      if (task.cancelled || task.paused || signal.aborted) throw createUploadAbortError();
+
+      // Resume existing server chunk session if present, otherwise initialize a new one
+      if (!task.chunkSession) {
+        updateUploadTask(task.index, { status: "uploading", statusText: "0%", percent: 0, loadedBytes: 0 });
+        const init = await api("/api/upload-chunk/init", {
+          method: "POST",
+          signal,
+          body: JSON.stringify({
+            path: task.targetPath,
+            name: file.name,
+            relativePath: task.relativePath,
+            size: file.size,
+            conflictAction: task.conflictAction,
+          }),
+        });
+        const chunkSize = plan.chunkSize || init.chunkSize || FALLBACK_CHUNK_BYTES;
+        const chunkCount = Math.max(Math.ceil(file.size / chunkSize), 1);
+        task.chunkSession = {
+          uploadId: init.uploadId,
+          chunkSize,
+          chunkCount,
+          completedChunks: new Set(),
+          completedBytes: 0,
+        };
+      } else {
+        const resumePct = Math.min(99, Math.round((task.chunkSession.completedBytes / fileByteTotal) * 100));
+        updateUploadTask(task.index, {
+          status: "uploading",
+          statusText: `${resumePct}%`,
+          percent: resumePct,
+          loadedBytes: task.chunkSession.completedBytes,
+        });
+      }
+
+      const session = task.chunkSession;
+      const pendingIndexes = [];
+      for (let i = 0; i < session.chunkCount; i += 1) {
+        if (!session.completedChunks.has(i)) pendingIndexes.push(i);
+      }
+
+      const inFlightBytes = new Map();
+      const uploadChunkAtIndex = async (index) => {
+        if (task.cancelled || task.paused || signal.aborted) throw createUploadAbortError();
+        const start = index * session.chunkSize;
+        const end = Math.min(start + session.chunkSize, file.size);
+        const chunk = file.slice(start, end);
+        const form = new FormData();
+        form.append("chunk", chunk, `${file.name}.part${index}`);
+        await uploadChunkWithRetry(
+          `/api/upload-chunk/${encodeURIComponent(session.uploadId)}/${index}`,
+          form,
+          (loaded) => {
+            if (task.cancelled || task.paused || signal.aborted) return;
+            inFlightBytes.set(index, Math.min(loaded, chunk.size));
+            const activeBytes = [...inFlightBytes.values()].reduce((sum, value) => sum + value, 0);
+            const fileLoaded = Math.min(file.size, session.completedBytes + activeBytes);
+            const filePercent = Math.min(99, Math.round((fileLoaded / fileByteTotal) * 100));
+            updateUploadTask(task.index, {
+              status: "uploading",
+              statusText: `${filePercent}%`,
+              percent: filePercent,
+              loadedBytes: fileLoaded,
+            });
+          },
+          { partLabel: `分片 ${index + 1}/${session.chunkCount}` },
+          signal
+        );
+        inFlightBytes.delete(index);
+        if (!session.completedChunks.has(index)) {
+          session.completedChunks.add(index);
+          session.completedBytes += chunk.size;
+        }
+        if (!task.cancelled && !task.paused && !signal.aborted) {
+          const fileLoaded = Math.min(file.size, session.completedBytes);
+          const filePercent = Math.min(99, Math.round((fileLoaded / fileByteTotal) * 100));
+          updateUploadTask(task.index, {
+            status: "uploading",
+            statusText: `${filePercent}%`,
+            percent: filePercent,
+            loadedBytes: fileLoaded,
+          });
+        }
+      };
+
+      let cursor = 0;
+      async function worker() {
+        while (cursor < pendingIndexes.length) {
+          if (task.cancelled || task.paused || signal.aborted) throw createUploadAbortError();
+          const idx = pendingIndexes[cursor];
+          cursor += 1;
+          await uploadChunkAtIndex(idx);
+        }
+      }
+      await Promise.all(Array.from({ length: Math.max(plan.concurrency, 1) }, () => worker()));
+
+      if (task.cancelled || task.paused || signal.aborted) throw createUploadAbortError();
+      updateUploadTask(task.index, {
+        status: "merging",
+        statusText: "合并中",
+        percent: 99,
+        loadedBytes: file.size,
+      });
+      await api(`/api/upload-chunk/${encodeURIComponent(session.uploadId)}/finish`, {
+        method: "POST",
+        signal,
+        body: JSON.stringify({ chunkCount: session.chunkCount }),
+      });
+      task.chunkSession = null;
+      updateUploadTask(task.index, {
         status: "done",
         statusText: "已完成",
         percent: 100,
         loadedBytes: file.size,
       });
+      return true;
     } catch (error) {
-      if (isAbortError(error) || task?.cancelled || task?.abortController?.signal?.aborted) {
-        updateUploadTask(fileIndex, { status: "cancelled", statusText: "已取消" });
-        return;
+      lastError = error;
+      if (task.paused && !task.cancelled) {
+        // Keep task.chunkSession intact on pause so clicking "继续" resumes directly from remaining chunks!
+        return false;
       }
-      updateUploadTask(fileIndex, { status: "error", statusText: "失败" });
-      if (!firstError) firstError = error;
+      // On cancel, expired session (404), or real failure, clean up server session
+      await cleanupTaskChunkSession(task);
+      return false;
     }
   };
 
-  async function worker() {
-    while (nextIndex < files.length && !firstError && !activeUploadBatch?.cancelled) {
-      const idx = nextIndex;
-      nextIndex += 1;
-      await uploadSingle(idx);
+  const plans = chunkUploadPlans(file.size);
+  let uploaded = false;
+  for (let planIndex = 0; planIndex < plans.length; planIndex += 1) {
+    if (await runPlan(plans[planIndex])) {
+      uploaded = true;
+      break;
+    }
+    if (task.cancelled || task.paused || signal.aborted || isAbortError(lastError)) {
+      break;
+    }
+    console.warn(`Chunk upload plan failed (${plans[planIndex].label})`, lastError);
+    if (lastError?.status === 403 || lastError?.message?.includes("配额不足")) {
+      break;
     }
   }
 
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
-  if (firstError) throw firstError;
+  if (uploaded) return "done";
+  if (task.cancelled) {
+    await cleanupTaskChunkSession(task);
+    updateUploadTask(task.index, { status: "cancelled", statusText: "已取消" });
+    return "cancelled";
+  }
+  if (task.paused || isAbortError(lastError) || signal.aborted) {
+    updateUploadTask(task.index, { status: "paused", statusText: "已暂停" });
+    return "paused";
+  }
+  task.errorMessage = lastError?.message || "上传失败";
+  updateUploadTask(task.index, { status: "error", statusText: "失败" });
+  return "error";
+}
+
+function runUploadQueueScheduler() {
+  if (uploadSchedulerPromise) return uploadSchedulerPromise;
+
+  const promise = (async () => {
+    let newlyCompletedCount = 0;
+    let firstWaveError = null;
+    const touchedTargetPaths = new Set();
+
+    try {
+      state.busy = true;
+      syncUploadGlobalActionButtonsUi();
+
+      const pickNextQueuedTask = () => {
+        for (let i = 0; i < uploadTasksState.length; i += 1) {
+          const candidate = uploadTasksState[i];
+          if (candidate && candidate.status === "queued" && !candidate.paused && !candidate.cancelled) {
+            // Mark claimed synchronously so sibling workers never claim the same task
+            candidate.status = "uploading";
+            return candidate;
+          }
+        }
+        return null;
+      };
+
+      const hasChunkTasks = uploadTasksState.some((t) => t.useChunk && !isUploadTaskTerminal(t.status));
+      const maxWorkers = hasChunkTasks ? 1 : Math.min(3, Math.max(1, uploadTasksState.length));
+
+      async function worker() {
+        while (true) {
+          const task = pickNextQueuedTask();
+          if (!task) break;
+          task.abortController = new AbortController();
+          const outcome = task.useChunk
+            ? await uploadSingleChunkedTask(task)
+            : await uploadSingleSmallTask(task);
+          if (outcome === "done" || outcome === "instant") {
+            newlyCompletedCount += 1;
+            touchedTargetPaths.add(task.targetPath);
+          } else if (outcome === "error") {
+            if (!firstWaveError) firstWaveError = new Error(task.errorMessage || "上传失败");
+            if (String(task.errorMessage || "").includes("配额不足")) {
+              // Quota exhausted: stop remaining queued items cleanly
+              for (let j = 0; j < uploadTasksState.length; j += 1) {
+                if (uploadTasksState[j]?.status === "queued") {
+                  updateUploadTask(j, { status: "cancelled", statusText: "已取消" });
+                }
+              }
+              break;
+            }
+          }
+        }
+      }
+
+      await Promise.all(Array.from({ length: maxWorkers }, () => worker()));
+    } finally {
+      uploadSchedulerPromise = null;
+      state.busy = false;
+      syncUploadGlobalActionButtonsUi();
+      recomputeOverallUploadProgress();
+    }
+
+    // If any new files were queued while workers were winding down, seamlessly continue!
+    if (uploadTasksState.some((t) => t.status === "queued" && !t.paused && !t.cancelled)) {
+      return runUploadQueueScheduler();
+    }
+
+    if (newlyCompletedCount > 0) {
+      clearFolderCaches();
+      suppressNextRealtimeRefresh();
+      if (touchedTargetPaths.has(state.path)) {
+        await loadFolder(state.path, { replaceHistory: true, forceRefresh: true });
+      } else if (uploadLastTargetPath && uploadLastTargetPath !== state.path) {
+        await loadFolder(state.path, { replaceHistory: true, silent: true, forceRefresh: true });
+      }
+      scheduleStorageUsageRefresh({ force: true });
+    }
+
+    const doneCount = uploadTasksState.filter((t) => t.status === "done" || t.status === "instant").length;
+    const pausedCount = uploadTasksState.filter((t) => t.status === "paused").length;
+    const cancelledCount = uploadTasksState.filter((t) => t.status === "cancelled").length;
+    const errorTasks = uploadTasksState.filter((t) => t.status === "error");
+
+    if (pausedCount > 0) {
+      // Baidu Netdisk behavior: keep panel open while paused tasks remain so user can resume or cancel anytime!
+      setStatus(
+        doneCount > 0
+          ? `上传已暂停：已完成 ${doneCount} 项，已暂停 ${pausedCount} 项（可随时点击“继续”续传）`
+          : `上传已暂停（${pausedCount} 项等待继续）`
+      );
+      if (firstWaveError) {
+        await showErrorDialog(firstWaveError.message);
+      }
+      return;
+    }
+
+    if (errorTasks.length > 0 && doneCount === 0 && cancelledCount === 0) {
+      const msg = firstWaveError?.message || errorTasks[0].errorMessage || "上传失败";
+      resetUploadProgressUi();
+      await showErrorDialog(msg);
+      setStatus(msg);
+      return;
+    }
+
+    hideUploadProgressSoon({ doneCount, cancelledCount });
+    if (firstWaveError) {
+      await showErrorDialog(firstWaveError.message);
+      setStatus(firstWaveError.message);
+    } else if (cancelledCount > 0) {
+      setStatus(
+        doneCount > 0
+          ? `已中止剩余上传：已完成 ${doneCount} 项，已取消 ${cancelledCount} 项`
+          : "已取消上传"
+      );
+    } else if (uploadLastTargetPath !== state.path && doneCount > 0) {
+      setStatus(`上传完成，文件已保存到“${displayFolder(uploadLastTargetPath)}”`);
+    }
+  })();
+
+  uploadSchedulerPromise = promise;
+  return promise;
 }
 
 function formatSize(size, precision = null) {
@@ -8647,93 +8960,14 @@ async function uploadFiles(files, targetPath = state.path) {
   }
 
   try {
-    state.busy = true;
-    initUploadTaskList(files);
-    if (shouldUseChunkUpload(files)) {
-      await uploadFilesInChunks(files, targetPath, conflictDecisions);
-    } else if (files.length === 1) {
-      const file = files[0];
-      const task = uploadTasksState[0];
-      const rel = fileRelativePath(file);
-      const form = new FormData();
-      form.append("files", file);
-      form.append("relativePaths", rel);
-      form.append("conflictActions", JSON.stringify(conflictDecisions));
-      updateUploadTask(0, { status: "uploading", statusText: "0%", percent: 0, loadedBytes: 0 });
-      try {
-        await apiUpload(
-          `/api/upload?path=${encodeURIComponent(targetPath)}`,
-          form,
-          files,
-          (loaded, total) => {
-            if (task?.cancelled || task?.abortController?.signal?.aborted) return;
-            const safeTotal = Math.max(total || file.size || 1, 1);
-            const ratio = Math.min(1, loaded / safeTotal);
-            const pct = Math.min(99, Math.round(ratio * 100));
-            updateUploadTask(0, {
-              status: "uploading",
-              statusText: `${pct}%`,
-              percent: pct,
-              loadedBytes: Math.round(ratio * Math.max(file.size, 1)),
-            });
-          },
-          task?.abortController?.signal || null
-        );
-        if (!task?.cancelled && !task?.abortController?.signal?.aborted) {
-          updateUploadTask(0, { status: "done", statusText: "已完成", percent: 100, loadedBytes: file.size });
-        }
-      } catch (err) {
-        if (isAbortError(err) || task?.cancelled || task?.abortController?.signal?.aborted) {
-          updateUploadTask(0, { status: "cancelled", statusText: "已取消" });
-        } else {
-          updateUploadTask(0, { status: "error", statusText: "失败" });
-          throw err;
-        }
-      }
-    } else {
-      await uploadSmallFilesWithPerFileProgress(files, targetPath, conflictDecisions);
-    }
-
-    const doneCount = uploadTasksState.filter((t) => t.status === "done" || t.status === "instant").length;
-    const cancelledCount = uploadTasksState.filter((t) => t.status === "cancelled").length;
-    hideUploadProgressSoon({ doneCount, cancelledCount });
-
-    if (doneCount > 0) {
-      clearFolderCaches();
-      suppressNextRealtimeRefresh();
-      if (targetPath === state.path) {
-        await loadFolder(state.path, { replaceHistory: true, forceRefresh: true });
-      } else {
-        await loadFolder(state.path, { replaceHistory: true, silent: true, forceRefresh: true });
-      }
-      scheduleStorageUsageRefresh({ force: true });
-    }
-
-    if (cancelledCount > 0) {
-      if (doneCount > 0) {
-        setStatus(`已中止剩余上传：已完成 ${doneCount} 项，已取消 ${cancelledCount} 项`);
-      } else {
-        setStatus("已取消上传");
-      }
-    } else if (targetPath !== state.path) {
-      setStatus(`上传完成，文件已保存到“${displayFolder(targetPath)}”`);
-    }
+    initUploadTaskList(files, targetPath, conflictDecisions);
+    await runUploadQueueScheduler();
   } catch (error) {
-    const hadAnyCompleted = uploadTasksState.some((t) => t.status === "done" || t.status === "instant");
-    resetUploadProgressUi();
-    if (hadAnyCompleted) {
-      clearFolderCaches();
-      if (targetPath === state.path) {
-        void loadFolder(state.path, { replaceHistory: true, forceRefresh: true });
-      }
-      scheduleStorageUsageRefresh({ force: true });
-    }
     if (!isAbortError(error)) {
       await showErrorDialog(error.message);
       setStatus(error.message);
     }
   } finally {
-    activeUploadBatch = null;
     fileInput.value = "";
     folderInput.value = "";
     state.busy = false;

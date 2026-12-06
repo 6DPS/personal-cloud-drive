@@ -3495,6 +3495,41 @@ tr:hover .name-cell .star-toggle-btn {
   flex: 0 0 auto;
 }
 
+.upload-pause-all-btn {
+  appearance: none;
+  border: 1px solid rgba(217, 119, 6, 0.28);
+  background: rgba(245, 158, 11, 0.1);
+  color: #b45309;
+  border-radius: 999px;
+  padding: 2px 11px;
+  min-height: 25px;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease, transform 120ms ease;
+}
+
+.upload-pause-all-btn:hover {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(217, 119, 6, 0.46);
+}
+
+.upload-pause-all-btn.is-resume {
+  border-color: rgba(23, 105, 224, 0.28);
+  background: rgba(23, 105, 224, 0.1);
+  color: #1769e0;
+}
+
+.upload-pause-all-btn.is-resume:hover {
+  background: rgba(23, 105, 224, 0.18);
+  border-color: rgba(23, 105, 224, 0.45);
+}
+
+.upload-pause-all-btn:active {
+  transform: scale(0.97);
+}
+
 .upload-cancel-all-btn {
   appearance: none;
   border: 1px solid rgba(220, 38, 38, 0.24);
@@ -3584,6 +3619,11 @@ tr:hover .name-cell .star-toggle-btn {
   transition: background-color 160ms ease, border-color 160ms ease, opacity 160ms ease;
 }
 
+.upload-file-item[data-status="paused"] {
+  background: rgba(255, 251, 235, 0.9);
+  border-color: rgba(245, 158, 11, 0.34);
+}
+
 .upload-file-item[data-status="cancelled"] {
   opacity: 0.68;
   background: rgba(241, 245, 249, 0.72);
@@ -3636,6 +3676,10 @@ tr:hover .name-cell .star-toggle-btn {
   font-weight: 600;
 }
 
+.upload-file-item[data-status="paused"] .upload-file-item-status {
+  color: #b45309;
+}
+
 .upload-file-item[data-status="done"] .upload-file-item-status,
 .upload-file-item[data-status="instant"] .upload-file-item-status {
   color: #059669;
@@ -3643,6 +3687,43 @@ tr:hover .name-cell .star-toggle-btn {
 
 .upload-file-item[data-status="error"] .upload-file-item-status {
   color: #dc2626;
+}
+
+.upload-file-pause-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(217, 119, 6, 0.28);
+  background: rgba(255, 255, 255, 0.92);
+  color: #b45309;
+  border-radius: 999px;
+  padding: 1px 8px;
+  min-height: 21px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+
+.upload-file-pause-btn:hover {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(217, 119, 6, 0.48);
+}
+
+.upload-file-pause-btn.is-resume {
+  border-color: rgba(23, 105, 224, 0.3);
+  color: #1769e0;
+}
+
+.upload-file-pause-btn.is-resume:hover {
+  background: rgba(23, 105, 224, 0.12);
+  border-color: rgba(23, 105, 224, 0.48);
+}
+
+.upload-file-pause-btn:active {
+  transform: scale(0.95);
 }
 
 .upload-file-cancel-btn {
@@ -3691,6 +3772,10 @@ tr:hover .name-cell .star-toggle-btn {
 .upload-file-item[data-status="done"] .upload-file-track > span,
 .upload-file-item[data-status="instant"] .upload-file-track > span {
   background: #10b981;
+}
+
+.upload-file-item[data-status="paused"] .upload-file-track > span {
+  background: #f59e0b;
 }
 
 .upload-file-item[data-status="cancelled"] .upload-file-track > span {
