@@ -2461,3 +2461,24 @@ html[data-theme="dark"] .upload-file-item[data-status="error"] .upload-file-item
 html[data-theme="dark"] .upload-file-track {
   background: rgba(255, 255, 255, 0.12) !important;
 }
+
+/* 11.15 v1.4.7 标准 Windows 拖拽移动深色高亮适配 */
+html[data-theme="dark"] .file-grid-card.drop-target-row {
+  border-color: #38bdf8 !important;
+  background: rgba(14, 165, 233, 0.18) !important;
+  box-shadow: 0 0 0 2.5px rgba(56, 189, 248, 0.36), 0 10px 24px rgba(0, 0, 0, 0.36) !important;
+}
+
+html[data-theme="dark"] .breadcrumb button.drop-target-row,
+html[data-theme="dark"] #backBtn.drop-target-row {
+  background: rgba(10, 132, 255, 0.28) !important;
+  color: #7cc4ff !important;
+  box-shadow: 0 0 0 2px rgba(100, 181, 255, 0.5) !important;
+}
+
+html[data-theme="dark"] .drive-drag-ghost {
+  background: #1e2430;
+  border-color: rgba(100, 181, 255, 0.45);
+  color: #f5f5f7;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+}

@@ -5496,8 +5496,182 @@ async function submitFolderPasswordDialog(remove = false) {
 function isExternalFileDrag(event) {
   const types = event?.dataTransfer?.types;
   if (!types) return false;
-  return Array.from(types).includes("Files") && !state.draggedItemPath;
+  const typeList = Array.from(types);
+  if (state.draggedItemPath || (Array.isArray(state.draggedItemPaths) && state.draggedItemPaths.length > 0)) {
+    return false;
+  }
+  if (typeList.includes("application/x-drive-paths") || typeList.includes("application/x-drive-path")) {
+    return false;
+  }
+  return typeList.includes("Files");
 }
+
+function getDraggedItemPaths(event = null) {
+  if (Array.isArray(state.draggedItemPaths) && state.draggedItemPaths.length > 0) {
+    return state.draggedItemPaths.slice();
+  }
+  if (event?.dataTransfer) {
+    try {
+      const raw = event.dataTransfer.getData("application/x-drive-paths");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed.filter((p) => typeof p === "string" && p.length > 0);
+        }
+      }
+    } catch {}
+    const single = event.dataTransfer.getData("application/x-drive-path");
+    if (single) return [single];
+  }
+  return state.draggedItemPath ? [state.draggedItemPath] : [];
+}
+
+function clearInternalDragVisuals() {
+  state.draggedItemPath = "";
+  state.draggedItemPaths = [];
+  document.querySelectorAll(".dragging-row").forEach((el) => el.classList.remove("dragging-row"));
+  document.querySelectorAll(".drop-target-row").forEach((el) => el.classList.remove("drop-target-row"));
+  document.querySelectorAll(".drive-drag-ghost").forEach((el) => el.remove());
+}
+
+function canDropInternalDragInto(targetDirPath, event = null) {
+  if (state.trashMode) return false;
+  if (event?.dataTransfer?.files?.length) return false;
+  const paths = getDraggedItemPaths(event);
+  if (!paths.length) return false;
+  const normalizedTarget = String(targetDirPath || "");
+  for (const srcPath of paths) {
+    if (srcPath === normalizedTarget) return false;
+    if (normalizedTarget && folderIsInside(normalizedTarget, srcPath)) return false;
+  }
+  const hasMovableItem = paths.some((srcPath) => parentPath(srcPath) !== normalizedTarget);
+  return hasMovableItem;
+}
+
+function createInternalDragGhost(paths, leadItem) {
+  const ghost = document.createElement("div");
+  ghost.className = "drive-drag-ghost";
+  const count = paths.length;
+  const isFolder = leadItem && (leadItem.type === "folder" || leadItem.isDirectory);
+  const iconSpan = document.createElement("span");
+  iconSpan.className = "drive-drag-ghost-icon";
+  iconSpan.textContent = count > 1 ? "📦" : (isFolder ? "📁" : "📄");
+  const labelSpan = document.createElement("span");
+  labelSpan.className = "drive-drag-ghost-label";
+  labelSpan.textContent = count > 1 ? `移动 ${count} 个项目` : itemName(leadItem);
+  ghost.append(iconSpan, labelSpan);
+  if (count > 1) {
+    const badge = document.createElement("span");
+    badge.className = "drive-drag-ghost-count";
+    badge.textContent = String(count);
+    ghost.append(badge);
+  }
+  document.body.append(ghost);
+  return ghost;
+}
+
+function startInternalDrag(event, item, sourceEl) {
+  if (state.trashMode || !item?.path) {
+    event.preventDefault();
+    return;
+  }
+  if (event.target instanceof HTMLElement && event.target.closest("button, input, .row-action-menu")) {
+    event.preventDefault();
+    return;
+  }
+  closeRowActionMenus();
+  closeContextMenu();
+
+  const itemKey = itemKeyOf(item);
+  let paths = [item.path];
+  if (state.selectedPaths.has(itemKey) && state.selectedPaths.size > 1) {
+    const selectedOrder = selectedItems()
+      .map((entry) => entry.path)
+      .filter(Boolean);
+    if (selectedOrder.length > 0) {
+      paths = [...new Set(selectedOrder)];
+    }
+  }
+
+  state.draggedItemPaths = paths;
+  state.draggedItemPath = paths[0] || item.path;
+
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("application/x-drive-paths", JSON.stringify(paths));
+    event.dataTransfer.setData("application/x-drive-path", state.draggedItemPath);
+    event.dataTransfer.setData("text/plain", paths.length > 1 ? `${paths.length} 个项目` : itemName(item));
+    try {
+      const ghost = createInternalDragGhost(paths, item);
+      event.dataTransfer.setDragImage(ghost, 20, 20);
+      window.requestAnimationFrame(() => ghost.remove());
+    } catch {}
+  }
+
+  const draggedSet = new Set(paths);
+  document.querySelectorAll(".file-grid-card[data-path], #fileRows tr[data-path]").forEach((el) => {
+    if (draggedSet.has(el.dataset.path)) {
+      el.classList.add("dragging-row");
+    }
+  });
+  sourceEl?.classList.add("dragging-row");
+}
+
+function wireFolderDropTarget(el, getTargetDir, options = {}) {
+  if (!el || el.dataset.dropTargetWired === "1") return;
+  el.dataset.dropTargetWired = "1";
+  let dragDepth = 0;
+
+  const resolveTarget = () => (typeof getTargetDir === "function" ? getTargetDir() : getTargetDir);
+
+  el.addEventListener("dragenter", (event) => {
+    const targetDir = resolveTarget();
+    if (targetDir === null || targetDir === undefined) return;
+    if (!canDropInternalDragInto(targetDir, event)) return;
+    event.preventDefault();
+    dragDepth += 1;
+    el.classList.add("drop-target-row");
+  });
+
+  el.addEventListener("dragover", (event) => {
+    const targetDir = resolveTarget();
+    if (targetDir === null || targetDir === undefined) return;
+    if (!canDropInternalDragInto(targetDir, event)) {
+      if (getDraggedItemPaths(event).length > 0 && event.dataTransfer) {
+        event.dataTransfer.dropEffect = "none";
+      }
+      el.classList.remove("drop-target-row");
+      return;
+    }
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+    el.classList.add("drop-target-row");
+  });
+
+  el.addEventListener("dragleave", () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) {
+      el.classList.remove("drop-target-row");
+    }
+  });
+
+  el.addEventListener("drop", async (event) => {
+    dragDepth = 0;
+    el.classList.remove("drop-target-row");
+    const targetDir = resolveTarget();
+    if (targetDir === null || targetDir === undefined) return;
+    const paths = getDraggedItemPaths(event);
+    if (!paths.length || !canDropInternalDragInto(targetDir, event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    clearInternalDragVisuals();
+    const label = typeof options.getLabel === "function" ? options.getLabel(targetDir) : (options.label || displayFolder(targetDir));
+    await moveItemsToFolder(paths, targetDir, label);
+  });
+}
+
+window.addEventListener("dragend", clearInternalDragVisuals);
+window.addEventListener("blur", clearInternalDragVisuals);
 
 function previewKind(name) {
   const ext = fileExt(name);
@@ -5549,6 +5723,9 @@ function renderBreadcrumb() {
     exitCategoryMode();
     loadFolder("");
   });
+  if (!state.trashMode) {
+    wireFolderDropTarget(root, () => "", { label: "全部文件" });
+  }
   breadcrumb.append(root);
 
   if (state.trashMode) {
@@ -5590,6 +5767,9 @@ function renderBreadcrumb() {
       }
       loadFolder(targetPath);
     });
+    if (!state.trashMode) {
+      wireFolderDropTarget(button, () => targetPath, { label: part });
+    }
     breadcrumb.append(button);
   }
 
@@ -6711,7 +6891,7 @@ function renderRows(options = {}) {
   state.items.forEach((item, index) => {
     const tr = document.createElement("tr");
     tr.classList.add("no-row-animation");
-    tr.draggable = true;
+    tr.draggable = !state.trashMode;
     tr.dataset.path = item.path;
     tr.dataset.type = item.type;
     tr.classList.toggle("selected-row", state.selectedPaths.has(item.path));
@@ -6898,37 +7078,13 @@ function renderRows(options = {}) {
       state.lastAnchorKey = itemKeyOf(item);
     });
     tr.addEventListener("dragstart", (event) => {
-      state.draggedItemPath = item.path;
-      event.dataTransfer.effectAllowed = "move";
-      event.dataTransfer.setData("application/x-drive-path", item.path);
-      event.dataTransfer.setData("text/plain", itemName(item));
-      tr.classList.add("dragging-row");
+      startInternalDrag(event, item, tr);
     });
     tr.addEventListener("dragend", () => {
-      state.draggedItemPath = "";
-      tr.classList.remove("dragging-row");
-      document.querySelectorAll(".drop-target-row").forEach((row) => row.classList.remove("drop-target-row"));
+      clearInternalDragVisuals();
     });
     if (item.type === "folder") {
-      tr.addEventListener("dragover", (event) => {
-        const source = event.dataTransfer.getData("application/x-drive-path") || state.draggedItemPath;
-        if (!source || source === item.path) return;
-        event.preventDefault();
-        event.dataTransfer.dropEffect = "move";
-        tr.classList.add("drop-target-row");
-      });
-      tr.addEventListener("dragleave", () => tr.classList.remove("drop-target-row"));
-      tr.addEventListener("drop", async (event) => {
-        const source = event.dataTransfer.getData("application/x-drive-path") || state.draggedItemPath;
-        if (!source || source === item.path || event.dataTransfer.files.length) return;
-        event.preventDefault();
-        tr.classList.remove("drop-target-row");
-        const sourceItem = state.items.find((entry) => entry.path === source);
-        const sourceName = sourceItem ? itemName(sourceItem) : source.split("/").filter(Boolean).pop() || "选中项目";
-        const ok = await showConfirmDialog("移动项目", `确认将“${sourceName}”移动到“${itemName(item)}”吗？`);
-        if (!ok) return;
-        await moveItemToFolder(source, item.path);
-      });
+      wireFolderDropTarget(tr, () => item.path, { label: itemName(item) });
     }
     fragment.append(tr);
   });
@@ -7685,18 +7841,108 @@ async function runAction(fn) {
   }
 }
 
-async function moveItemToFolder(source, targetDir) {
+async function moveItemsToFolder(sourcePaths, targetDir, targetLabel = "") {
+  const normalizedTarget = String(targetDir || "");
+  const uniquePaths = [...new Set((Array.isArray(sourcePaths) ? sourcePaths : [sourcePaths]).filter(Boolean))];
+  const movablePaths = uniquePaths.filter((srcPath) => {
+    if (srcPath === normalizedTarget) return false;
+    if (normalizedTarget && folderIsInside(normalizedTarget, srcPath)) return false;
+    if (parentPath(srcPath) === normalizedTarget) return false;
+    return true;
+  });
+  if (!movablePaths.length) return;
+
+  const destinationLabel = targetLabel || displayFolder(normalizedTarget);
+  const movedPaths = [];
+  const failedItems = [];
+
   try {
     state.busy = true;
-    setStatus("正在移动...");
-    await api("/api/move", {
-      method: "POST",
-      body: JSON.stringify({ source, targetDir }),
-    });
-    clearFolderCaches();
-    suppressNextRealtimeRefresh();
-    await loadFolder(state.path, { replaceHistory: true, forceRefresh: true });
-    setStatus(`已移动到“${displayFolder(targetDir)}”`);
+    setStatus(
+      movablePaths.length > 1
+        ? `正在移动 ${movablePaths.length} 个项目到“${destinationLabel}”...`
+        : `正在移动到“${destinationLabel}”...`
+    );
+
+    const requestMove = async (srcPath) => {
+      try {
+        await api("/api/move", {
+          method: "POST",
+          body: JSON.stringify({ source: srcPath, targetDir: normalizedTarget }),
+        });
+      } catch (error) {
+        if (error?.code === "FOLDER_LOCKED" && error.folderPath) {
+          const unlocked = await unlockFolder(error.folderPath, displayFolder(error.folderPath));
+          if (!unlocked) {
+            throw Object.assign(new Error("已取消解锁目标或来源加密文件夹"), { cancelled: true });
+          }
+          await api("/api/move", {
+            method: "POST",
+            body: JSON.stringify({ source: srcPath, targetDir: normalizedTarget }),
+          });
+          return;
+        }
+        throw error;
+      }
+    };
+
+    for (const srcPath of movablePaths) {
+      try {
+        await requestMove(srcPath);
+        movedPaths.push(srcPath);
+      } catch (error) {
+        if (error?.cancelled) {
+          if (!movedPaths.length) {
+            setStatus("已取消移动");
+            return;
+          }
+          break;
+        }
+        const name = srcPath.split("/").filter(Boolean).pop() || srcPath;
+        failedItems.push({ path: srcPath, name, reason: error?.message || "移动失败" });
+      }
+    }
+
+    if (movedPaths.length > 0) {
+      for (const movedPath of movedPaths) {
+        state.selectedPaths.delete(movedPath);
+      }
+      if (state.selectedPaths.size === 0) {
+        state.selectionMode = false;
+      }
+      updateSelectionUi();
+      syncSelectionRows();
+      clearFolderCaches();
+      suppressNextRealtimeRefresh();
+      if (state.searchActive) {
+        await performSearch();
+      } else if (state.starredMode) {
+        await loadStarred();
+      } else {
+        await loadFolder(state.path, { replaceHistory: true, forceRefresh: true });
+      }
+    }
+
+    if (failedItems.length === 0) {
+      if (movedPaths.length === 1) {
+        const movedName = movedPaths[0].split("/").filter(Boolean).pop() || "项目";
+        setStatus(`已将“${movedName}”移动到“${destinationLabel}”`);
+      } else {
+        setStatus(`已将 ${movedPaths.length} 个项目移动到“${destinationLabel}”`);
+      }
+    } else if (movedPaths.length === 0) {
+      const msg = failedItems.length === 1
+        ? failedItems[0].reason
+        : `未能移动选中的 ${failedItems.length} 个项目：${failedItems[0].reason}`;
+      await showErrorDialog(msg);
+      setStatus(msg);
+    } else {
+      const skippedNames = failedItems.slice(0, 3).map((item) => item.name).join("、");
+      const moreSuffix = failedItems.length > 3 ? ` 等 ${failedItems.length} 项` : "";
+      const summary = `已移动 ${movedPaths.length} 项到“${destinationLabel}”，另有 ${failedItems.length} 项跳过（${skippedNames}${moreSuffix}：${failedItems[0].reason}）`;
+      await showErrorDialog(summary);
+      setStatus(summary);
+    }
   } catch (error) {
     await showErrorDialog(error.message);
     setStatus(error.message);
@@ -7704,6 +7950,10 @@ async function moveItemToFolder(source, targetDir) {
     state.busy = false;
     void flushPendingRealtimeRefresh();
   }
+}
+
+async function moveItemToFolder(source, targetDir) {
+  return moveItemsToFolder([source], targetDir);
 }
 
 async function openBulkMoveModal() {
@@ -10106,6 +10356,17 @@ $("#logoutBtn").addEventListener("click", async () => {
   clearUserSessionAndNavigateToLogin();
 });
 
+wireFolderDropTarget(
+  backBtn,
+  () => {
+    if (state.trashMode || state.starredMode || !state.path) return null;
+    return parentPath(state.path);
+  },
+  {
+    getLabel: (targetDir) => (targetDir ? displayFolder(targetDir) : "全部文件"),
+  }
+);
+
 backBtn.addEventListener("click", () => {
   if (state.trashMode) {
     const target = state.path || "";
@@ -11437,7 +11698,7 @@ function renderGridCards(options = {}) {
     card.className = "file-grid-card";
     card.setAttribute("role", "listitem");
     card.dataset.path = item.path;
-    card.draggable = true;
+    card.draggable = !state.trashMode;
     if (state.selectedPaths.has(item.path)) card.classList.add("selected-row");
 
     const thumb = document.createElement("div");
@@ -11485,6 +11746,7 @@ function renderGridCards(options = {}) {
       thumb.classList.add("has-image");
       const img = document.createElement("img");
       img.className = "file-grid-thumb-img";
+      img.draggable = false;
       img.alt = itemName(item);
       img.loading = "lazy";
       img.decoding = "async";
@@ -11615,33 +11877,13 @@ function renderGridCards(options = {}) {
     });
 
     card.addEventListener("dragstart", (event) => {
-      state.draggedItemPath = item.path;
-      event.dataTransfer.effectAllowed = "move";
-      event.dataTransfer.setData("application/x-drive-path", item.path);
-      event.dataTransfer.setData("text/plain", itemName(item));
+      startInternalDrag(event, item, card);
     });
     card.addEventListener("dragend", () => {
-      state.draggedItemPath = "";
-      fileGrid.querySelectorAll(".drop-target-row").forEach((el) => el.classList.remove("drop-target-row"));
+      clearInternalDragVisuals();
     });
     if (isDir) {
-      card.addEventListener("dragover", (event) => {
-        if (!state.draggedItemPath || state.draggedItemPath === item.path) return;
-        event.preventDefault();
-        card.classList.add("drop-target-row");
-      });
-      card.addEventListener("dragleave", () => card.classList.remove("drop-target-row"));
-      card.addEventListener("drop", async (event) => {
-        card.classList.remove("drop-target-row");
-        const sourcePath = state.draggedItemPath || event.dataTransfer.getData("application/x-drive-path");
-        if (!sourcePath || sourcePath === item.path || event.dataTransfer.files.length) return;
-        event.preventDefault();
-        const sourceItem = state.items.find((entry) => entry.path === sourcePath);
-        const sourceName = sourceItem ? itemName(sourceItem) : sourcePath.split("/").filter(Boolean).pop() || "选中项目";
-        const ok = await showConfirmDialog("移动项目", `确认将“${sourceName}”移动到“${itemName(item)}”吗？`);
-        if (!ok) return;
-        await moveItemToFolder(sourcePath, item.path);
-      });
+      wireFolderDropTarget(card, () => item.path, { label: itemName(item) });
     }
 
     fragment.append(card);

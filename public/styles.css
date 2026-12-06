@@ -12255,10 +12255,64 @@ tbody tr.context-active-row {
   box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.18), 0 8px 20px rgba(37, 99, 235, 0.1);
 }
 
+.file-grid-card.dragging-row {
+  opacity: 0.45;
+  transform: scale(0.97);
+}
+
 .file-grid-card.drop-target-row {
-  border-color: #0d9488;
-  background: #ecfdf5;
-  box-shadow: 0 0 0 2px rgba(13, 148, 136, 0.2);
+  border-color: #2563eb;
+  background: #eff6ff;
+  box-shadow: 0 0 0 2.5px rgba(37, 99, 235, 0.3), 0 10px 22px rgba(37, 99, 235, 0.14);
+  transform: translate3d(0, -2px, 0);
+}
+
+.breadcrumb button.drop-target-row,
+#backBtn.drop-target-row {
+  background: #e0edff !important;
+  color: #1d4ed8 !important;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.38) !important;
+  border-radius: 8px;
+}
+
+.drive-drag-ghost {
+  position: fixed;
+  top: -9999px;
+  left: -9999px;
+  z-index: 9999;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 260px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.98);
+  border: 1px solid rgba(37, 99, 235, 0.35);
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.2);
+  color: #1e293b;
+  font-size: 13px;
+  font-weight: 700;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.drive-drag-ghost-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.drive-drag-ghost-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
 }
 
 .file-grid-thumb {
