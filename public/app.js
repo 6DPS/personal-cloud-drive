@@ -1499,13 +1499,19 @@ function captureFileGridFirstRects() {
   const panelEl = driveView?.querySelector(".file-panel");
   if (!panelEl) return null;
   const panelRect = panelEl.getBoundingClientRect();
-  const cards = Array.from(fileGrid.querySelectorAll(".file-grid-card"));
+  const cards = fileGrid.querySelectorAll(".file-grid-card");
   if (!cards.length) return null;
 
+  const minTop = panelRect.top - 360;
+  const maxBottom = panelRect.bottom + 360;
+  const stopTop = panelRect.bottom + 480;
   const firstMap = new Map();
-  for (const card of cards) {
+  for (let i = 0; i < cards.length; i += 1) {
+    const card = cards[i];
     const r = card.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) continue;
+    if (r.top > stopTop) break;
+    if (r.bottom < minTop || r.top > maxBottom) continue;
     firstMap.set(card, {
       relLeft: r.left - panelRect.left,
       relTop: r.top - panelRect.top,
@@ -1526,8 +1532,9 @@ function playFileGridCardsFlip(firstSnap, playClassName) {
   const lastPanelRect = panelEl.getBoundingClientRect();
   const viewTop = lastPanelRect.top - 260;
   const viewBottom = lastPanelRect.bottom + 260;
-  const animatedCards = [];
 
+  // Phase 1: Pure READ pass — batch all getBoundingClientRect() before any DOM write to prevent layout thrashing
+  const pendingWrites = [];
   for (const [card, first] of firstSnap.firstMap.entries()) {
     if (!card.isConnected) continue;
     const last = card.getBoundingClientRect();
@@ -1544,10 +1551,14 @@ function playFileGridCardsFlip(firstSnap, playClassName) {
     const needsScale = Math.abs(scale - 1) >= 0.035;
     const needsMove = Math.abs(dx) >= 1 || Math.abs(dy) >= 1;
 
-    if (!needsMove && !needsScale) {
-      continue;
-    }
+    if (!needsMove && !needsScale) continue;
+    pendingWrites.push({ card, dx, dy, scale, needsScale });
+  }
 
+  // Phase 2: Pure WRITE pass — zero layout reads, single batched style recalc
+  const animatedCards = [];
+  for (let i = 0; i < pendingWrites.length; i += 1) {
+    const { card, dx, dy, scale, needsScale } = pendingWrites[i];
     card.classList.add("grid-flip-invert");
     if (needsScale) {
       card.style.transformOrigin = "top left";
@@ -1682,11 +1693,39 @@ function cancelAiDrawerPendingTimers() {
   resetContentDrawerInlineStyles();
 }
 
+let lastRenderedAiDrawerSig = "";
+let aiDrawerWarmupRaf = 0;
+
+function getAiDrawerRenderSignature() {
+  const msgs = Array.isArray(state.aiDrawer.messages) ? state.aiDrawer.messages : [];
+  const last = msgs.length ? msgs[msgs.length - 1] : null;
+  return [
+    state.aiDrawer.mode || "",
+    state.aiDrawer.key || "",
+    state.path || "",
+    state.aiDrawer.forceGlobal ? "1" : "0",
+    state.aiDrawer.item?.path || "",
+    state.aiDrawer.returnTo?.key || "",
+    msgs.length,
+    last?.id || "",
+    String(last?.text || "").length,
+    last?.pending ? "1" : "0",
+    state.aiThinkingEnabled ? "1" : "0",
+    state.aiConfigured ? "1" : "0",
+    state.aiSelectedModelId || "",
+    state.items?.length || 0,
+  ].join("|");
+}
+
 function openAiDrawer(mode = "global", item = null, options = {}) {
+  if (aiDrawerWarmupRaf) {
+    window.cancelAnimationFrame(aiDrawerWarmupRaf);
+    aiDrawerWarmupRaf = 0;
+  }
   cancelAiDrawerPendingTimers();
   closeAiHistoryPanel();
   closeRowActionMenus();
-  const wasHidden = !aiDrawer || aiDrawer.classList.contains("hidden");
+  const wasHidden = !aiDrawer || aiDrawer.classList.contains("hidden") || aiDrawer.classList.contains("ai-drawer-preopen");
   const wasClosing = Boolean(aiDrawer?.classList.contains("closing"));
   const previous = options.returnToCurrent ? aiDrawerSnapshot() : null;
   state.aiDrawer.mode = mode === "item" ? "item" : "global";
@@ -1701,7 +1740,13 @@ function openAiDrawer(mode = "global", item = null, options = {}) {
 
   state.aiDrawer.messages = loadAiConversation(state.aiDrawer.mode, state.aiDrawer.item, state.aiDrawer.key);
   state.aiDrawer.returnTo = previous?.mode === "global" ? previous : null;
-  renderAiDrawer();
+  const nextSig = getAiDrawerRenderSignature();
+  if (nextSig !== lastRenderedAiDrawerSig || !aiMessages?.childElementCount) {
+    renderAiDrawer();
+  } else {
+    syncAiThinkingUi();
+    syncAiModelSwitcherUi();
+  }
   syncAiPromptSendState();
 
   const launchDockedSlide = () => {
@@ -3251,6 +3296,7 @@ function renderAiDrawer() {
   renderAiContextCard();
   renderAiSuggestionsDynamic();
   renderAiMessages();
+  lastRenderedAiDrawerSig = getAiDrawerRenderSignature();
 }
 
 async function requestAiAssistant({ mode, item, prompt, signal }) {
@@ -8985,12 +9031,39 @@ async function enterDrive(user = state.currentUser) {
       setTimeout(fetchAutostartStatus, 900);
     }
   }
-  // Idle pre-warm of AI drawer DOM & GPU pipeline so first click opens with zero hitch
+  // Idle pre-warm of AI drawer DOM & GPU rasterization pipeline so first click opens with zero hitch
   const prewarmAiDrawer = () => {
+    if (!aiDrawer || !aiDrawer.classList.contains("hidden") || document.body.classList.contains("ai-drawer-open")) {
+      return;
+    }
+    if (isDesktopAiDockViewport()) {
+      let saved = NaN;
+      try {
+        saved = Number(localStorage.getItem(AI_DRAWER_WIDTH_STORAGE_KEY));
+      } catch {}
+      if (Number.isFinite(saved) && saved > 0) {
+        const { minWidth, maxWidth } = getAiDrawerWidthBounds();
+        const clamped = Math.round(Math.min(maxWidth, Math.max(minWidth, saved)));
+        document.documentElement.style.setProperty("--ai-dock-width", `${clamped}px`);
+      }
+    }
     state.aiDrawer.key = aiConversationKey("global", null, state.path);
     state.aiDrawer.messages = loadAiConversation("global", null, state.aiDrawer.key);
     renderAiDrawer();
-    if (aiDrawer) {
+    if (isDesktopAiDockViewport()) {
+      // Briefly promote off-screen preopen state (opacity: 0.001) for 2 frames so Chromium rasterizes the GPU tile while idle
+      aiDrawer.classList.add("ai-drawer-preopen");
+      aiDrawer.classList.remove("hidden");
+      aiDrawerWarmupRaf = window.requestAnimationFrame(() => {
+        aiDrawerWarmupRaf = window.requestAnimationFrame(() => {
+          aiDrawerWarmupRaf = 0;
+          if (!document.body.classList.contains("ai-drawer-open") && aiDrawer.classList.contains("ai-drawer-preopen")) {
+            aiDrawer.classList.add("hidden");
+            aiDrawer.classList.remove("ai-drawer-preopen");
+          }
+        });
+      });
+    } else {
       void aiDrawer.offsetHeight;
     }
   };

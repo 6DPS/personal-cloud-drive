@@ -8823,11 +8823,11 @@ select:focus {
       opacity 240ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
-  /* 首帧挂载准备态：先完成布局与 GPU 纹理上传，下一帧再启动同频滑入，杜绝首帧掉帧抖动 */
+  /* 首帧挂载准备态：先完成布局与 GPU 纹理上传（opacity: 0.001 强制 Chromium 提前完成光栅化），下一帧再启动同频滑入 */
   .ai-drawer-shell.ai-drawer-preopen .ai-drawer {
     transition: none !important;
     transform: translate3d(calc(100% + 16px), 0, 0) !important;
-    opacity: 0 !important;
+    opacity: 0.001 !important;
     pointer-events: none !important;
   }
 
@@ -12048,14 +12048,17 @@ tbody tr.context-active-row {
 
 .file-grid-card.grid-flip-invert {
   transition: none !important;
+  will-change: transform;
 }
 
 .file-grid-card.grid-flip-playing {
   transition: transform 320ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+  will-change: transform;
 }
 
 .file-grid-card.grid-flip-drag {
   transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+  will-change: transform;
 }
 
 @media (prefers-reduced-motion: reduce) {

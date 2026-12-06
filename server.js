@@ -2085,6 +2085,91 @@ function formatQuotaSize(bytes) {
 }
 
 const MIN_HOST_DISK_RESERVE_BYTES = Number(process.env.MIN_HOST_DISK_RESERVE_MB || 2048) * 1024 * 1024;
+const QUOTA_RESERVATION_DEFAULT_TTL_MS = 6 * 60 * 60 * 1000;
+const inFlightQuotaReservations = new Map();
+
+function pruneExpiredQuotaReservations(now = Date.now()) {
+  for (const [uid, map] of inFlightQuotaReservations.entries()) {
+    for (const [resId, entry] of map.entries()) {
+      if (!entry || entry.expiresAt <= now) {
+        map.delete(resId);
+      }
+    }
+    if (map.size === 0) {
+      inFlightQuotaReservations.delete(uid);
+    }
+  }
+}
+
+function getUserReservedQuotaBytes(userId, excludeReservationId = "") {
+  if (!userId) return 0;
+  pruneExpiredQuotaReservations();
+  const map = inFlightQuotaReservations.get(userId);
+  if (!map || map.size === 0) return 0;
+  let total = 0;
+  for (const [resId, entry] of map.entries()) {
+    if (excludeReservationId && resId === excludeReservationId) continue;
+    total += Number(entry?.bytes || 0);
+  }
+  return total;
+}
+
+function getTotalReservedQuotaBytes(excludeReservationId = "") {
+  pruneExpiredQuotaReservations();
+  let total = 0;
+  for (const map of inFlightQuotaReservations.values()) {
+    for (const [resId, entry] of map.entries()) {
+      if (excludeReservationId && resId === excludeReservationId) continue;
+      total += Number(entry?.bytes || 0);
+    }
+  }
+  return total;
+}
+
+function releaseQuotaReservation(userId, reservationId) {
+  if (!userId || !reservationId) return;
+  const map = inFlightQuotaReservations.get(userId);
+  if (!map) return;
+  map.delete(reservationId);
+  if (map.size === 0) {
+    inFlightQuotaReservations.delete(userId);
+  }
+}
+
+async function moveFileSafe(sourcePath, targetPath) {
+  try {
+    await fsp.rename(sourcePath, targetPath);
+  } catch (error) {
+    if (error && error.code === "EXDEV") {
+      await fsp.copyFile(sourcePath, targetPath);
+      await fsp.rm(sourcePath, { force: true }).catch(() => {});
+      return;
+    }
+    throw error;
+  }
+}
+
+async function replaceFileSafely(sourcePath, targetPath) {
+  const existingStat = await fsp.stat(targetPath).catch(() => null);
+  if (existingStat?.isDirectory()) {
+    throw Object.assign(new Error("目标路径是文件夹，无法直接覆盖"), { status: 409, code: "EISDIR" });
+  }
+  if (!existingStat) {
+    await moveFileSafe(sourcePath, targetPath);
+    return { replacedStat: null };
+  }
+  const backupName = `.${path.basename(targetPath)}.${crypto.randomBytes(6).toString("hex")}.replace-bak.tmp`;
+  const backupPath = path.join(path.dirname(targetPath), backupName);
+  await moveFileSafe(targetPath, backupPath);
+  try {
+    await moveFileSafe(sourcePath, targetPath);
+  } catch (moveErr) {
+    await moveFileSafe(backupPath, targetPath).catch(() => {});
+    throw moveErr;
+  }
+  await fsp.rm(backupPath, { force: true }).catch(() => {});
+  return { replacedStat: existingStat };
+}
 
 async function ensurePhysicalDiskSpace(incomingBytes = 0) {
   const vol = await storageVolumeBytes(STORAGE_BASE_ROOT);
@@ -2102,8 +2187,11 @@ async function ensurePhysicalDiskSpace(incomingBytes = 0) {
   }
 }
 
-async function ensureUserStorageQuota(userOrId, incomingBytes = 0) {
-  await ensurePhysicalDiskSpace(incomingBytes);
+async function ensureUserStorageQuota(userOrId, incomingBytes = 0, options = {}) {
+  const excludeReservationId = String(options?.excludeReservationId || "");
+  const incoming = Math.max(0, Number(incomingBytes || 0));
+  const globalReserved = getTotalReservedQuotaBytes(excludeReservationId);
+  await ensurePhysicalDiskSpace(globalReserved + incoming);
   const user =
     typeof userOrId === "object" && userOrId !== null
       ? userOrId
@@ -2113,19 +2201,68 @@ async function ensureUserStorageQuota(userOrId, incomingBytes = 0) {
   if (!Number.isFinite(quotaBytes) || quotaBytes <= 0) return;
 
   const currentBytes = await getUserStorageUsage(user.id);
-  if (currentBytes + Number(incomingBytes || 0) > quotaBytes) {
-    const usedText = formatQuotaSize(currentBytes);
+  const reservedBytes = getUserReservedQuotaBytes(user.id, excludeReservationId);
+  const effectiveUsed = currentBytes + reservedBytes;
+  if (effectiveUsed + incoming > quotaBytes) {
+    const usedText = formatQuotaSize(effectiveUsed);
     const quotaText = formatQuotaSize(quotaBytes);
-    const incomingText = incomingBytes > 0 ? `，本次上传需 ${formatQuotaSize(incomingBytes)}` : "";
+    const incomingText = incoming > 0 ? `，本次上传需 ${formatQuotaSize(incoming)}` : "";
     const error = new Error(
       `存储空间配额不足（已用 ${usedText} / 配额上限 ${quotaText}${incomingText}），请清理文件或联系管理员扩容。`
     );
     error.status = 403;
     error.quotaExceeded = true;
-    error.currentBytes = currentBytes;
+    error.currentBytes = effectiveUsed;
     error.quotaBytes = quotaBytes;
     throw error;
   }
+}
+
+async function reserveUserStorageQuota(userOrId, incomingBytes = 0, options = {}) {
+  const user =
+    typeof userOrId === "object" && userOrId !== null
+      ? userOrId
+      : accountsStore.users.find((u) => u.id === userOrId);
+  const userId = user?.id || (typeof userOrId === "string" ? userOrId : "");
+  const reservationId = String(options?.reservationId || `res_${crypto.randomBytes(10).toString("hex")}`);
+  const bytes = Math.max(0, Number(incomingBytes || 0));
+  const ttlMs = Number(options?.ttlMs || QUOTA_RESERVATION_DEFAULT_TTL_MS);
+
+  await ensureUserStorageQuota(user || userId, bytes, { excludeReservationId: reservationId });
+
+  if (userId && bytes > 0) {
+    // 同步二次核验，闭合并发上传 await 期间的竞态窗口
+    const quotaBytes = user && user.role !== "admin" && user.id !== SINGLE_USER_ID
+      ? (user.quotaBytes !== undefined ? user.quotaBytes : DEFAULT_USER_QUOTA_BYTES)
+      : 0;
+    if (Number.isFinite(quotaBytes) && quotaBytes > 0) {
+      const cachedUsage = userStorageUsageCache.get(userId)?.bytes || 0;
+      const reservedNow = getUserReservedQuotaBytes(userId, reservationId);
+      if (cachedUsage + reservedNow + bytes > quotaBytes) {
+        const usedText = formatQuotaSize(cachedUsage + reservedNow);
+        const quotaText = formatQuotaSize(quotaBytes);
+        const error = new Error(
+          `存储空间配额不足（已用 ${usedText} / 配额上限 ${quotaText}，本次上传需 ${formatQuotaSize(bytes)}），请清理文件或联系管理员扩容。`
+        );
+        error.status = 403;
+        error.quotaExceeded = true;
+        error.currentBytes = cachedUsage + reservedNow;
+        error.quotaBytes = quotaBytes;
+        throw error;
+      }
+    }
+    let map = inFlightQuotaReservations.get(userId);
+    if (!map) {
+      map = new Map();
+      inFlightQuotaReservations.set(userId, map);
+    }
+    map.set(reservationId, { bytes, expiresAt: Date.now() + ttlMs });
+  }
+
+  return {
+    reservationId,
+    release: () => releaseQuotaReservation(userId, reservationId),
+  };
 }
 
 function friendlySystemError(error, fallback = "操作失败") {
@@ -5478,9 +5615,12 @@ app.post("/api/upload", requireAuth, upload.array("files"), async (req, res, nex
   const user = req.user;
   const userId = user?.id;
   if (user) requestContext.enterWith({ user });
+  let quotaLease = null;
+  let savedCount = 0;
+  let netByteChange = 0;
   try {
     const totalIncomingBytes = files.reduce((sum, file) => sum + Number(file.size || 0), 0);
-    await ensureUserStorageQuota(req.user, totalIncomingBytes);
+    quotaLease = await reserveUserStorageQuota(req.user, totalIncomingBytes);
     await fsp.mkdir(path.join(userStorageRoot(userId), ".tmp"), { recursive: true });
     const targetPath = normalizeRelative(req.query.path || "");
     rejectHiddenDrivePath(targetPath);
@@ -5499,8 +5639,6 @@ app.post("/api/upload", requireAuth, upload.array("files"), async (req, res, nex
     } catch (_) {}
 
     await fsp.mkdir(dir, { recursive: true });
-    let savedCount = 0;
-    let netByteChange = 0;
     for (const [index, file] of files.entries()) {
       const rawRelativePath = relativePaths[index] || file.originalname;
       if (isHiddenDrivePath(rawRelativePath)) {
@@ -5515,27 +5653,34 @@ app.post("/api/upload", requireAuth, upload.array("files"), async (req, res, nex
       const relativePath = safeUploadRelativePath(rawRelativePath, file.originalname);
       const targetDir = path.join(dir, path.dirname(relativePath));
       await fsp.mkdir(targetDir, { recursive: true });
-      let target;
       if (action === "replace") {
-        target = path.join(targetDir, path.basename(relativePath));
-        const oldStat = await fsp.stat(target).catch(() => null);
-        if (oldStat) {
-          netByteChange -= oldStat.size;
-          await fsp.rm(target, { force: true }).catch(() => {});
+        const target = path.join(targetDir, path.basename(relativePath));
+        const { replacedStat } = await replaceFileSafely(file.path, target);
+        if (replacedStat) {
+          netByteChange -= replacedStat.size;
         }
       } else {
-        target = uniqueDestination(targetDir, path.basename(relativePath));
+        const target = uniqueDestination(targetDir, path.basename(relativePath));
+        await moveFileSafe(file.path, target);
       }
-      await fsp.rename(file.path, target);
       savedCount += 1;
       netByteChange += file.size;
     }
-    adjustUserStorageUsage(userId, netByteChange);
+    if (netByteChange !== 0) {
+      adjustUserStorageUsage(userId, netByteChange);
+      netByteChange = 0;
+    }
     notifyFileChange(userId);
     res.json({ ok: true, count: savedCount });
   } catch (error) {
+    if (netByteChange !== 0) {
+      adjustUserStorageUsage(userId, netByteChange);
+      netByteChange = 0;
+    }
     await Promise.all(files.map((file) => removePath(file.path).catch(() => {})));
     next(error);
+  } finally {
+    quotaLease?.release();
   }
 });
 
@@ -5543,6 +5688,8 @@ app.post("/api/upload-chunk/init", requireAuth, async (req, res, next) => {
   const user = req.user;
   const userId = user?.id;
   if (user) requestContext.enterWith({ user });
+  const uploadId = crypto.randomBytes(18).toString("base64url");
+  let quotaLease = null;
   try {
     const targetPath = normalizeRelative(req.body.path || "");
     rejectHiddenDrivePath(targetPath);
@@ -5555,9 +5702,8 @@ app.post("/api/upload-chunk/init", requireAuth, async (req, res, next) => {
     if (!Number.isFinite(size) || size < 0) {
       return res.status(400).json({ error: "Invalid file size." });
     }
-    await ensureUserStorageQuota(req.user, size);
+    quotaLease = await reserveUserStorageQuota(req.user, size, { reservationId: uploadId });
     const conflictAction = req.body.conflictAction || "keep_both";
-    const uploadId = crypto.randomBytes(18).toString("base64url");
     const sessionDir = path.join(currentUploadSessionRoot(userId), uploadId);
     await fsp.mkdir(sessionDir, { recursive: true });
     await fsp.writeFile(
@@ -5567,6 +5713,7 @@ app.post("/api/upload-chunk/init", requireAuth, async (req, res, next) => {
     );
     res.json({ uploadId, chunkSize: CHUNK_UPLOAD_BYTES });
   } catch (error) {
+    quotaLease?.release();
     next(error);
   }
 });
@@ -5579,17 +5726,38 @@ app.post("/api/upload-chunk/:uploadId/:index(\\d+)", requireAuth, chunkUpload.si
     const uploadId = safeUploadId(req.params.uploadId);
     const index = Number(req.params.index);
     if (!Number.isInteger(index) || index < 0) {
+      if (req.file?.path) await removePath(req.file.path).catch(() => {});
       return res.status(400).json({ error: "Invalid chunk index." });
     }
     if (!req.file) {
       return res.status(400).json({ error: "No chunk received." });
     }
     const sessionDir = path.join(currentUploadSessionRoot(userId), uploadId);
-    if (!fs.existsSync(path.join(sessionDir, "meta.json"))) {
+    const metaPath = path.join(sessionDir, "meta.json");
+    if (!fs.existsSync(metaPath)) {
       await removePath(req.file.path).catch(() => {});
       return res.status(404).json({ error: "Upload session expired." });
     }
-    await fsp.rename(req.file.path, path.join(sessionDir, `${index}.part`));
+    const meta = JSON.parse(await fsp.readFile(metaPath, "utf8"));
+    if (meta.userId && meta.userId !== userId) {
+      await removePath(req.file.path).catch(() => {});
+      return res.status(403).json({ error: "上传会话不属于当前账号，请重新上传" });
+    }
+    const declaredSize = Number(meta.size || 0);
+    const partFilename = `${index}.part`;
+    const entries = await fsp.readdir(sessionDir, { withFileTypes: true }).catch(() => []);
+    let otherPartsBytes = 0;
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".part") || entry.name === partFilename) continue;
+      const partStat = await fsp.stat(path.join(sessionDir, entry.name)).catch(() => null);
+      if (partStat) otherPartsBytes += partStat.size;
+    }
+    if (declaredSize > 0 && otherPartsBytes + Number(req.file.size || 0) > declaredSize) {
+      await removePath(req.file.path).catch(() => {});
+      return res.status(400).json({ error: "分片累计大小超出声明的文件大小，请重新上传" });
+    }
+    await ensurePhysicalDiskSpace(Number(req.file.size || 0));
+    await moveFileSafe(req.file.path, path.join(sessionDir, partFilename));
     res.json({ ok: true });
   } catch (error) {
     if (req.file?.path) await removePath(req.file.path).catch(() => {});
@@ -5633,7 +5801,7 @@ app.post("/api/upload-chunk/:uploadId/finish", requireAuth, async (req, res, nex
     const target = meta.conflictAction === "replace"
       ? path.join(dir, relativePath)
       : uniqueDestinationForRelativePath(dir, relativePath);
-    const tmpTarget = `${target}.uploading-${uploadId}`;
+    const tmpTarget = path.join(path.dirname(target), `.${path.basename(target)}.uploading-${uploadId}.tmp`);
     const output = fs.createWriteStream(tmpTarget, { flags: "wx" });
     let outputError = null;
     output.on("error", (err) => {
@@ -5657,19 +5825,24 @@ app.post("/api/upload-chunk/:uploadId/finish", requireAuth, async (req, res, nex
         : null;
       const netByteChange = stat.size - (existingTargetStat ? existingTargetStat.size : 0);
       if (netByteChange > 0) {
-        await ensureUserStorageQuota(req.user, netByteChange);
+        await ensureUserStorageQuota(req.user, netByteChange, { excludeReservationId: uploadId });
       }
-      if (existingTargetStat) {
-        await fsp.rm(target, { force: true }).catch(() => {});
+      if (meta.conflictAction === "replace") {
+        await replaceFileSafely(tmpTarget, target);
+      } else {
+        await moveFileSafe(tmpTarget, target);
       }
-      await fsp.rename(tmpTarget, target);
       await removePath(sessionDir).catch(() => {});
       adjustUserStorageUsage(userId, netByteChange);
+      releaseQuotaReservation(userId, uploadId);
       notifyFileChange(userId);
       res.json({ ok: true, count: 1 });
     } catch (error) {
       output.destroy();
       await removePath(tmpTarget).catch(() => {});
+      if (error && (error.status === 400 || error.quotaExceeded)) {
+        releaseQuotaReservation(userId, uploadId);
+      }
       throw error;
     }
   } catch (error) {
@@ -5684,7 +5857,9 @@ app.delete("/api/upload-chunk/:uploadId", requireAuth, async (req, res, next) =>
   const userId = user?.id;
   if (user) requestContext.enterWith({ user });
   try {
-    await removePath(path.join(currentUploadSessionRoot(userId), safeUploadId(req.params.uploadId))).catch(() => {});
+    const uploadId = safeUploadId(req.params.uploadId);
+    releaseQuotaReservation(userId, uploadId);
+    await removePath(path.join(currentUploadSessionRoot(userId), uploadId)).catch(() => {});
     res.json({ ok: true });
   } catch (error) {
     next(error);
@@ -5884,6 +6059,9 @@ app.get("/api/download", async (req, res, next) => {
       const target = resolveDrivePathForUser(user.id, rel);
       const stat = await fsp.stat(target);
       if (stat.isDirectory()) {
+        if (!tokenOk) {
+          ensureDownloadTreePasswordAccess(rel);
+        }
         return sendFolderZip(res, target);
       }
       await sendFileStream(req, res, target, {
