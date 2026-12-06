@@ -2085,7 +2085,7 @@ function formatQuotaSize(bytes) {
 }
 
 const MIN_HOST_DISK_RESERVE_BYTES = Number(process.env.MIN_HOST_DISK_RESERVE_MB || 2048) * 1024 * 1024;
-const QUOTA_RESERVATION_DEFAULT_TTL_MS = 6 * 60 * 60 * 1000;
+const QUOTA_RESERVATION_DEFAULT_TTL_MS = UPLOAD_SESSION_TTL_MS;
 const inFlightQuotaReservations = new Map();
 
 function pruneExpiredQuotaReservations(now = Date.now()) {
@@ -2141,8 +2141,14 @@ async function moveFileSafe(sourcePath, targetPath) {
     await fsp.rename(sourcePath, targetPath);
   } catch (error) {
     if (error && error.code === "EXDEV") {
-      await fsp.copyFile(sourcePath, targetPath);
-      await fsp.rm(sourcePath, { force: true }).catch(() => {});
+      const stat = await fsp.stat(sourcePath);
+      if (stat.isDirectory()) {
+        await fsp.cp(sourcePath, targetPath, { recursive: true });
+        await fsp.rm(sourcePath, { recursive: true, force: true }).catch(() => {});
+      } else {
+        await fsp.copyFile(sourcePath, targetPath);
+        await fsp.rm(sourcePath, { force: true }).catch(() => {});
+      }
       return;
     }
     throw error;
@@ -5640,6 +5646,9 @@ app.post("/api/upload", requireAuth, upload.array("files"), async (req, res, nex
 
     await fsp.mkdir(dir, { recursive: true });
     for (const [index, file] of files.entries()) {
+      if (req.aborted || res.destroyed) {
+        throw Object.assign(new Error("Upload aborted by client."), { status: 499, code: "ECONNRESET" });
+      }
       const rawRelativePath = relativePaths[index] || file.originalname;
       if (isHiddenDrivePath(rawRelativePath)) {
         await removePath(file.path).catch(() => {});
@@ -5678,6 +5687,9 @@ app.post("/api/upload", requireAuth, upload.array("files"), async (req, res, nex
       netByteChange = 0;
     }
     await Promise.all(files.map((file) => removePath(file.path).catch(() => {})));
+    if (req.aborted || res.destroyed || error?.code === "ECONNRESET" || error?.status === 499) {
+      return;
+    }
     next(error);
   } finally {
     quotaLease?.release();
@@ -6160,7 +6172,7 @@ app.post("/api/rename", requireAuth, async (req, res, next) => {
     const sourceRel = normalizeRelative(req.body.path || "");
     const targetRel = webPath(parentWebPath(sourceRel), nextName);
     const sourceStat = await fsp.stat(source);
-    await fsp.rename(source, target);
+    await moveFileSafe(source, target);
     if (rekeyStarredTree(req.user.id, sourceRel, targetRel)) {
       await saveStarredStore(req.user.id);
     }
@@ -6231,7 +6243,7 @@ app.post("/api/move", requireAuth, async (req, res, next) => {
     }
     const sourceRel = normalizeRelative(req.body.source || "");
     const targetRel = webPath(normalizeRelative(req.body.targetDir || ""), name);
-    await fsp.rename(source, target);
+    await moveFileSafe(source, target);
     if (rekeyStarredTree(req.user.id, sourceRel, targetRel)) {
       await saveStarredStore(req.user.id);
     }
