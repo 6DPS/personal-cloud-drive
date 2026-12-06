@@ -345,6 +345,8 @@ const uploadProgress = $("#uploadProgress");
 const uploadProgressText = $("#uploadProgressText");
 const uploadProgressPercent = $("#uploadProgressPercent");
 const uploadProgressBar = $("#uploadProgressBar");
+const uploadProgressToggleBtn = $("#uploadProgressToggleBtn");
+const uploadFileList = $("#uploadFileList");
 const uploadModal = $("#uploadModal");
 const uploadFolderSelect = $("#uploadFolderSelect");
 const closeUploadModalBtn = $("#closeUploadModalBtn");
@@ -4062,7 +4064,7 @@ async function api(url, options = {}) {
   return data;
 }
 
-function apiUpload(url, form, files) {
+function apiUpload(url, form, files, onProgress = null) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", url);
@@ -4072,8 +4074,12 @@ function apiUpload(url, form, files) {
 
     xhr.upload.addEventListener("progress", (event) => {
       if (!event.lengthComputable) return;
-      const percent = Math.round((event.loaded / event.total) * 100);
-      showUploadProgress(percent, files.length);
+      if (typeof onProgress === "function") {
+        onProgress(event.loaded, event.total);
+      } else {
+        const percent = Math.round((event.loaded / event.total) * 100);
+        showUploadProgress(percent, files.length);
+      }
     });
 
     xhr.addEventListener("load", () => {
@@ -4081,8 +4087,14 @@ function apiUpload(url, form, files) {
       try {
         data = JSON.parse(xhr.responseText || "{}");
       } catch {}
-      if (xhr.status >= 200 && xhr.status < 300) resolve(data);
-      else reject(new Error(friendlyErrorMessage(data || {}, data.error || "上传失败")));
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(data);
+      } else {
+        const error = new Error(friendlyErrorMessage(data || {}, data.error || "上传失败"));
+        error.status = xhr.status;
+        if (data && typeof data === "object") Object.assign(error, data);
+        reject(error);
+      }
     });
 
     xhr.addEventListener("error", () => reject(new Error("网络连接中断，上传失败，请检查当前网络后重试。")));
@@ -4463,7 +4475,8 @@ async function calculateSha256(file) {
 async function uploadFilesInChunks(files, targetPath, conflictDecisions = {}) {
   const totalBytes = Math.max(totalUploadBytes(files), 1);
   let completedBytes = 0;
-  for (const file of files) {
+  for (let fileIndex = 0; fileIndex < files.length; fileIndex += 1) {
+    const file = files[fileIndex];
     await delay(0);
     const relativePath = fileRelativePath(file);
     const fileCompletedBytes = completedBytes;
@@ -4471,6 +4484,7 @@ async function uploadFilesInChunks(files, targetPath, conflictDecisions = {}) {
     let lastError = null;
 
     // Instant upload check (云端秒传与哈希比对)
+    updateUploadTask(fileIndex, { status: "hashing", statusText: "秒传校验", percent: 0, loadedBytes: 0 });
     const hash = await calculateSha256(file);
     if (hash) {
       try {
@@ -4488,15 +4502,18 @@ async function uploadFilesInChunks(files, targetPath, conflictDecisions = {}) {
         });
         if (checkRes && checkRes.instant) {
           completedBytes = fileCompletedBytes + file.size;
-          showUploadProgress(
-            Math.min(99, Math.round((completedBytes / totalBytes) * 100)),
-            files.length
-          );
+          updateUploadTask(fileIndex, {
+            status: "instant",
+            statusText: "云端秒传",
+            percent: 100,
+            loadedBytes: file.size,
+          });
           setStatus(`“${file.name}” 云端秒传成功！`);
           continue;
         }
       } catch (err) {
         if (err && (err.status === 403 || err.quotaExceeded || String(err.message || "").includes("配额不足"))) {
+          updateUploadTask(fileIndex, { status: "error", statusText: "失败" });
           throw err;
         }
         // Fall back seamlessly to regular chunk upload
@@ -4506,6 +4523,7 @@ async function uploadFilesInChunks(files, targetPath, conflictDecisions = {}) {
       let uploadId = "";
       let stageCompletedBytes = 0;
       try {
+        updateUploadTask(fileIndex, { status: "uploading", statusText: "0%", percent: 0, loadedBytes: 0 });
         const init = await api("/api/upload-chunk/init", {
           method: "POST",
           body: JSON.stringify({
@@ -4520,6 +4538,7 @@ async function uploadFilesInChunks(files, targetPath, conflictDecisions = {}) {
         const chunkSize = plan.chunkSize || init.chunkSize || FALLBACK_CHUNK_BYTES;
         const chunkCount = Math.max(Math.ceil(file.size / chunkSize), 1);
         const inFlightBytes = new Map();
+        const fileByteTotal = Math.max(file.size, 1);
         const uploadChunkAtIndex = async (index) => {
           const start = index * chunkSize;
           const end = Math.min(start + chunkSize, file.size);
@@ -4532,20 +4551,27 @@ async function uploadFilesInChunks(files, targetPath, conflictDecisions = {}) {
             (loaded) => {
               inFlightBytes.set(index, Math.min(loaded, chunk.size));
               const activeBytes = [...inFlightBytes.values()].reduce((sum, value) => sum + value, 0);
-              const percent = Math.min(
-                99,
-                Math.round(((fileCompletedBytes + stageCompletedBytes + activeBytes) / totalBytes) * 100)
-              );
-              showUploadProgress(percent, files.length);
+              const fileLoaded = Math.min(file.size, stageCompletedBytes + activeBytes);
+              const filePercent = Math.min(99, Math.round((fileLoaded / fileByteTotal) * 100));
+              updateUploadTask(fileIndex, {
+                status: "uploading",
+                statusText: `${filePercent}%`,
+                percent: filePercent,
+                loadedBytes: fileLoaded,
+              });
             },
             { partLabel: `分片 ${index + 1}/${chunkCount}` }
           );
           inFlightBytes.delete(index);
           stageCompletedBytes += chunk.size;
-          showUploadProgress(
-            Math.min(99, Math.round(((fileCompletedBytes + stageCompletedBytes) / totalBytes) * 100)),
-            files.length
-          );
+          const fileLoaded = Math.min(file.size, stageCompletedBytes);
+          const filePercent = Math.min(99, Math.round((fileLoaded / fileByteTotal) * 100));
+          updateUploadTask(fileIndex, {
+            status: "uploading",
+            statusText: `${filePercent}%`,
+            percent: filePercent,
+            loadedBytes: fileLoaded,
+          });
         };
         let nextIndex = 0;
         async function worker() {
@@ -4556,11 +4582,23 @@ async function uploadFilesInChunks(files, targetPath, conflictDecisions = {}) {
           }
         }
         await Promise.all(Array.from({ length: Math.max(plan.concurrency, 1) }, () => worker()));
+        updateUploadTask(fileIndex, {
+          status: "merging",
+          statusText: "合并中",
+          percent: 99,
+          loadedBytes: file.size,
+        });
         await api(`/api/upload-chunk/${encodeURIComponent(uploadId)}/finish`, {
           method: "POST",
           body: JSON.stringify({ chunkCount }),
         });
         completedBytes = fileCompletedBytes + file.size;
+        updateUploadTask(fileIndex, {
+          status: "done",
+          statusText: "已完成",
+          percent: 100,
+          loadedBytes: file.size,
+        });
         return true;
       } catch (error) {
         lastError = error;
@@ -4584,9 +4622,178 @@ async function uploadFilesInChunks(files, targetPath, conflictDecisions = {}) {
       }
     }
     if (!uploaded) {
+      updateUploadTask(fileIndex, { status: "error", statusText: "失败" });
       throw lastError || new Error("Upload failed.");
     }
   }
+}
+
+let uploadHideTimer = 0;
+let uploadTasksState = [];
+let uploadDetailsExpanded = true;
+
+function syncUploadDetailsToggleUi() {
+  if (!uploadProgressToggleBtn || !uploadFileList) return;
+  const hasMultiple = uploadTasksState.length > 1;
+  uploadProgressToggleBtn.classList.toggle("hidden", !hasMultiple);
+  uploadFileList.classList.toggle("hidden", !hasMultiple || !uploadDetailsExpanded);
+  uploadProgressToggleBtn.setAttribute("aria-expanded", uploadDetailsExpanded ? "true" : "false");
+  uploadProgressToggleBtn.textContent = uploadDetailsExpanded ? "收起明细 ▴" : "展开明细 ▾";
+}
+
+uploadProgressToggleBtn?.addEventListener("click", () => {
+  uploadDetailsExpanded = !uploadDetailsExpanded;
+  syncUploadDetailsToggleUi();
+});
+
+function initUploadTaskList(files) {
+  if (uploadHideTimer) {
+    window.clearTimeout(uploadHideTimer);
+    uploadHideTimer = 0;
+  }
+  state.uploadProgressMax = 0;
+  uploadDetailsExpanded = files.length > 1;
+  uploadTasksState = files.map((file, index) => ({
+    index,
+    name: file.name,
+    relativePath: fileRelativePath(file),
+    size: Math.max(0, Number(file.size || 0)),
+    loadedBytes: 0,
+    percent: 0,
+    status: "queued",
+    statusText: "等待中",
+    rowEl: null,
+    barEl: null,
+    statusEl: null,
+  }));
+
+  if (uploadFileList) {
+    uploadFileList.innerHTML = "";
+    if (uploadTasksState.length > 1) {
+      const frag = document.createDocumentFragment();
+      for (const task of uploadTasksState) {
+        const row = document.createElement("div");
+        row.className = "upload-file-item";
+        row.setAttribute("role", "listitem");
+        row.dataset.status = task.status;
+
+        const head = document.createElement("div");
+        head.className = "upload-file-item-head";
+
+        const nameEl = document.createElement("span");
+        nameEl.className = "upload-file-item-name";
+        nameEl.textContent = task.name;
+        nameEl.title = task.relativePath || task.name;
+
+        const rightEl = document.createElement("span");
+        rightEl.className = "upload-file-item-right";
+
+        const sizeEl = document.createElement("span");
+        sizeEl.className = "upload-file-item-size";
+        sizeEl.textContent = formatSize(task.size);
+
+        const statusEl = document.createElement("span");
+        statusEl.className = "upload-file-item-status";
+        statusEl.textContent = task.statusText;
+
+        rightEl.append(sizeEl, statusEl);
+        head.append(nameEl, rightEl);
+
+        const track = document.createElement("div");
+        track.className = "upload-file-track";
+        const bar = document.createElement("span");
+        bar.style.width = "0%";
+        track.append(bar);
+
+        row.append(head, track);
+        task.rowEl = row;
+        task.barEl = bar;
+        task.statusEl = statusEl;
+        frag.append(row);
+      }
+      uploadFileList.append(frag);
+    }
+  }
+
+  uploadProgress.classList.remove("hidden");
+  syncUploadDetailsToggleUi();
+  recomputeOverallUploadProgress();
+}
+
+function recomputeOverallUploadProgress() {
+  const totalCount = uploadTasksState.length;
+  if (!totalCount) return;
+  let totalBytes = 0;
+  let loadedBytes = 0;
+  let doneCount = 0;
+  for (const task of uploadTasksState) {
+    const weight = Math.max(task.size, 1);
+    totalBytes += weight;
+    if (task.status === "done" || task.status === "instant") {
+      doneCount += 1;
+      loadedBytes += weight;
+    } else {
+      loadedBytes += Math.min(Math.max(task.loadedBytes, 0), weight);
+    }
+  }
+  const rawPercent = doneCount === totalCount
+    ? 100
+    : Math.min(99, Math.round((loadedBytes / Math.max(totalBytes, 1)) * 100));
+  state.uploadProgressMax = Math.max(state.uploadProgressMax || 0, rawPercent);
+  uploadProgress.classList.remove("hidden");
+  if (totalCount > 1) {
+    uploadProgressText.textContent = `正在上传 ${totalCount} 个文件（已完成 ${doneCount}/${totalCount}）`;
+  } else {
+    uploadProgressText.textContent = `正在上传 ${uploadTasksState[0].name}`;
+  }
+  uploadProgressPercent.textContent = `${state.uploadProgressMax}%`;
+  uploadProgressBar.style.width = `${state.uploadProgressMax}%`;
+}
+
+function updateUploadTask(index, patch = {}) {
+  const task = uploadTasksState[index];
+  if (!task) return;
+  const prevStatus = task.status;
+  if (patch.status !== undefined) task.status = patch.status;
+  if (patch.statusText !== undefined) task.statusText = patch.statusText;
+  if (patch.loadedBytes !== undefined) {
+    task.loadedBytes = Math.max(task.loadedBytes, Math.min(Number(patch.loadedBytes) || 0, Math.max(task.size, 1)));
+  }
+  if (patch.percent !== undefined) {
+    const nextPct = Math.max(0, Math.min(100, Math.round(Number(patch.percent) || 0)));
+    task.percent = task.status === "uploading" ? Math.max(task.percent, nextPct) : nextPct;
+  }
+  if (task.rowEl) {
+    task.rowEl.dataset.status = task.status;
+    if (prevStatus !== "uploading" && task.status === "uploading" && uploadDetailsExpanded) {
+      try {
+        task.rowEl.scrollIntoView({ block: "nearest" });
+      } catch {}
+    }
+  }
+  if (task.barEl) {
+    task.barEl.style.width = `${task.percent}%`;
+  }
+  if (task.statusEl) {
+    task.statusEl.textContent = task.statusText;
+  }
+  recomputeOverallUploadProgress();
+}
+
+function resetUploadProgressUi() {
+  if (uploadHideTimer) {
+    window.clearTimeout(uploadHideTimer);
+    uploadHideTimer = 0;
+  }
+  uploadProgress.classList.add("hidden");
+  uploadProgressBar.style.width = "0%";
+  state.uploadProgressMax = 0;
+  uploadTasksState = [];
+  if (uploadFileList) {
+    uploadFileList.innerHTML = "";
+    uploadFileList.classList.add("hidden");
+  }
+  uploadProgressToggleBtn?.classList.add("hidden");
 }
 
 function showUploadProgress(percent, count) {
@@ -4598,15 +4805,75 @@ function showUploadProgress(percent, count) {
 }
 
 function hideUploadProgressSoon() {
+  if (uploadHideTimer) {
+    window.clearTimeout(uploadHideTimer);
+    uploadHideTimer = 0;
+  }
+  const totalCount = uploadTasksState.length;
   state.uploadProgressMax = 100;
-  uploadProgressText.textContent = "上传完成";
+  uploadProgressText.textContent = totalCount > 1 ? `上传完成（${totalCount}/${totalCount}）` : "上传完成";
   uploadProgressPercent.textContent = "100%";
   uploadProgressBar.style.width = "100%";
-  window.setTimeout(() => {
-    uploadProgress.classList.add("hidden");
-    uploadProgressBar.style.width = "0%";
-    state.uploadProgressMax = 0;
-  }, 650);
+  const delayMs = totalCount > 1 ? 1100 : 650;
+  uploadHideTimer = window.setTimeout(() => {
+    uploadHideTimer = 0;
+    resetUploadProgressUi();
+  }, delayMs);
+}
+
+async function uploadSmallFilesWithPerFileProgress(files, targetPath, conflictDecisions = {}) {
+  const concurrency = Math.min(3, files.length);
+  let nextIndex = 0;
+  let firstError = null;
+
+  const uploadSingle = async (fileIndex) => {
+    const file = files[fileIndex];
+    const rel = fileRelativePath(file);
+    const fileAction = conflictDecisions[rel] || conflictDecisions[file.name] || "keep_both";
+    const form = new FormData();
+    form.append("files", file);
+    form.append("relativePaths", rel);
+    form.append("conflictActions", JSON.stringify({ [rel]: fileAction, [file.name]: fileAction }));
+    updateUploadTask(fileIndex, { status: "uploading", statusText: "0%", percent: 0, loadedBytes: 0 });
+    try {
+      await apiUpload(
+        `/api/upload?path=${encodeURIComponent(targetPath)}`,
+        form,
+        [file],
+        (loaded, total) => {
+          const safeTotal = Math.max(total || file.size || 1, 1);
+          const ratio = Math.min(1, loaded / safeTotal);
+          const pct = Math.min(99, Math.round(ratio * 100));
+          updateUploadTask(fileIndex, {
+            status: "uploading",
+            statusText: `${pct}%`,
+            percent: pct,
+            loadedBytes: Math.round(ratio * Math.max(file.size, 1)),
+          });
+        }
+      );
+      updateUploadTask(fileIndex, {
+        status: "done",
+        statusText: "已完成",
+        percent: 100,
+        loadedBytes: file.size,
+      });
+    } catch (error) {
+      updateUploadTask(fileIndex, { status: "error", statusText: "失败" });
+      if (!firstError) firstError = error;
+    }
+  };
+
+  async function worker() {
+    while (nextIndex < files.length && !firstError) {
+      const idx = nextIndex;
+      nextIndex += 1;
+      await uploadSingle(idx);
+    }
+  }
+
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  if (firstError) throw firstError;
 }
 
 function formatSize(size, precision = null) {
@@ -7886,18 +8153,36 @@ async function uploadFiles(files, targetPath = state.path) {
 
   try {
     state.busy = true;
-    state.uploadProgressMax = 0;
-    showUploadProgress(0, files.length);
+    initUploadTaskList(files);
     if (shouldUseChunkUpload(files)) {
       await uploadFilesInChunks(files, targetPath, conflictDecisions);
-    } else {
+    } else if (files.length === 1) {
+      const file = files[0];
+      const rel = fileRelativePath(file);
       const form = new FormData();
-      for (const file of files) {
-        form.append("files", file);
-        form.append("relativePaths", fileRelativePath(file));
-      }
+      form.append("files", file);
+      form.append("relativePaths", rel);
       form.append("conflictActions", JSON.stringify(conflictDecisions));
-      await apiUpload(`/api/upload?path=${encodeURIComponent(targetPath)}`, form, files);
+      updateUploadTask(0, { status: "uploading", statusText: "0%", percent: 0, loadedBytes: 0 });
+      await apiUpload(
+        `/api/upload?path=${encodeURIComponent(targetPath)}`,
+        form,
+        files,
+        (loaded, total) => {
+          const safeTotal = Math.max(total || file.size || 1, 1);
+          const ratio = Math.min(1, loaded / safeTotal);
+          const pct = Math.min(99, Math.round(ratio * 100));
+          updateUploadTask(0, {
+            status: "uploading",
+            statusText: `${pct}%`,
+            percent: pct,
+            loadedBytes: Math.round(ratio * Math.max(file.size, 1)),
+          });
+        }
+      );
+      updateUploadTask(0, { status: "done", statusText: "已完成", percent: 100, loadedBytes: file.size });
+    } else {
+      await uploadSmallFilesWithPerFileProgress(files, targetPath, conflictDecisions);
     }
     hideUploadProgressSoon();
     clearFolderCaches();
@@ -7910,9 +8195,15 @@ async function uploadFiles(files, targetPath = state.path) {
     }
     scheduleStorageUsageRefresh({ force: true });
   } catch (error) {
-    uploadProgress.classList.add("hidden");
-    uploadProgressBar.style.width = "0%";
-    state.uploadProgressMax = 0;
+    const hadAnyCompleted = uploadTasksState.some((t) => t.status === "done" || t.status === "instant");
+    resetUploadProgressUi();
+    if (hadAnyCompleted) {
+      clearFolderCaches();
+      if (targetPath === state.path) {
+        void loadFolder(state.path, { replaceHistory: true, forceRefresh: true });
+      }
+      scheduleStorageUsageRefresh({ force: true });
+    }
     await showErrorDialog(error.message);
     setStatus(error.message);
   } finally {

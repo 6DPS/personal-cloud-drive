@@ -2405,3 +2405,59 @@ html[data-theme="dark"] .ai-empty-card-icon.indigo {
 html[data-theme="dark"] #aiPromptInput::placeholder {
   color: rgba(235, 235, 245, 0.42) !important;
 }
+
+/* 11.14 v1.4.6 多文件独立上传进度条深色适配 */
+html[data-theme="dark"] #uploadProgressText,
+html[data-theme="dark"] #uploadProgressPercent,
+html[data-theme="dark"] .upload-progress-title-group {
+  color: #f5f5f7 !important;
+}
+
+html[data-theme="dark"] .upload-progress-toggle {
+  background: rgba(10, 132, 255, 0.16) !important;
+  border-color: rgba(10, 132, 255, 0.34) !important;
+  color: #64b5ff !important;
+}
+
+html[data-theme="dark"] .upload-progress-toggle:hover {
+  background: rgba(10, 132, 255, 0.26) !important;
+  border-color: rgba(100, 181, 255, 0.52) !important;
+}
+
+html[data-theme="dark"] .upload-file-list {
+  border-top-color: rgba(255, 255, 255, 0.1) !important;
+}
+
+html[data-theme="dark"] .upload-file-item {
+  background: rgba(255, 255, 255, 0.04) !important;
+  border-color: rgba(255, 255, 255, 0.09) !important;
+}
+
+html[data-theme="dark"] .upload-file-item-name {
+  color: #f5f5f7 !important;
+}
+
+html[data-theme="dark"] .upload-file-item-size {
+  color: rgba(235, 235, 245, 0.56) !important;
+}
+
+html[data-theme="dark"] .upload-file-item-status {
+  color: #64b5ff !important;
+}
+
+html[data-theme="dark"] .upload-file-item[data-status="queued"] .upload-file-item-status {
+  color: rgba(235, 235, 245, 0.48) !important;
+}
+
+html[data-theme="dark"] .upload-file-item[data-status="done"] .upload-file-item-status,
+html[data-theme="dark"] .upload-file-item[data-status="instant"] .upload-file-item-status {
+  color: #34d399 !important;
+}
+
+html[data-theme="dark"] .upload-file-item[data-status="error"] .upload-file-item-status {
+  color: #ff6961 !important;
+}
+
+html[data-theme="dark"] .upload-file-track {
+  background: rgba(255, 255, 255, 0.12) !important;
+}

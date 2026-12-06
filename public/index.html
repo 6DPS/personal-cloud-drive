@@ -1125,11 +1125,22 @@
           </section>
 
           <div id="uploadProgress" class="upload-progress hidden">
-            <div>
-              <span id="uploadProgressText">正在上传...</span>
-              <strong id="uploadProgressPercent">0%</strong>
+            <div class="upload-progress-head">
+              <div class="upload-progress-title-group">
+                <span id="uploadProgressText">正在上传...</span>
+              </div>
+              <div class="upload-progress-meta-group">
+                <strong id="uploadProgressPercent">0%</strong>
+                <button
+                  id="uploadProgressToggleBtn"
+                  type="button"
+                  class="upload-progress-toggle hidden"
+                  aria-expanded="true"
+                >收起明细 ▴</button>
+              </div>
             </div>
             <div class="progress-track"><span id="uploadProgressBar"></span></div>
+            <div id="uploadFileList" class="upload-file-list hidden" role="list" aria-label="单文件上传进度"></div>
           </div>
 
           <div id="selectionBar" class="selection-bar hidden">
