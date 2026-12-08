@@ -36,15 +36,24 @@ function getLocalVersion() {
   return "1.0.0";
 }
 
+function sanitizeChangelogList(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const cleaned = [];
+  for (const item of rawList) {
+    if (cleaned.length >= 20) break;
+    if (typeof item !== "string" && typeof item !== "number") continue;
+    const text = String(item).replace(/[\u0000-\u001F\u007F]/g, " ").trim();
+    if (!text) continue;
+    cleaned.push(text.length > 400 ? `${text.slice(0, 397)}...` : text);
+  }
+  return cleaned;
+}
+
 function getLocalChangelog() {
   try {
     if (fs.existsSync(PACKAGE_JSON_PATH)) {
       const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, "utf8"));
-      if (Array.isArray(pkg.changelog)) {
-        return pkg.changelog
-          .map((item) => String(item || "").trim())
-          .filter(Boolean);
-      }
+      return sanitizeChangelogList(pkg.changelog);
     }
   } catch {}
   return [];
@@ -256,6 +265,7 @@ async function checkUpdate() {
     return {
       ok: false,
       currentVersion,
+      currentChangelog: getLocalChangelog(),
       error: "无法连接到更新服务器，请检查网络连接后重试",
     };
   }
@@ -274,9 +284,10 @@ async function checkUpdate() {
   const latestVersion = latestPkg.version;
   const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
 
-  // 动态读取 package.json 中的更新日志，若无则使用标准变更描述
-  const changelog = (Array.isArray(latestPkg.changelog) && latestPkg.changelog.length > 0)
-    ? latestPkg.changelog
+  // 动态读取并清洗 package.json 中的更新日志，防止远端异常数据撑爆页面
+  const remoteChangelog = sanitizeChangelogList(latestPkg.changelog);
+  const changelog = remoteChangelog.length > 0
+    ? remoteChangelog
     : [
         `DPSir 智云盘 v${latestVersion} 升级补丁`,
         "优化桌面客户端全屏最大化自适应适配",
@@ -294,8 +305,8 @@ async function checkUpdate() {
   const localChangelog = getLocalChangelog();
   const currentChangelog = localChangelog.length > 0
     ? localChangelog
-    : (!hasUpdate && Array.isArray(latestPkg.changelog) && latestPkg.changelog.length > 0
-        ? latestPkg.changelog
+    : (!hasUpdate && remoteChangelog.length > 0
+        ? remoteChangelog
         : [`DPSir 智云盘 v${currentVersion} 稳定版（包含功能优化、交互体验提升与安全加固）`]);
 
   return {

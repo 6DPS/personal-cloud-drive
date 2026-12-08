@@ -13740,6 +13740,26 @@ function setUpdateModalError(message = "") {
   }
 }
 
+let updateCheckRequestSeq = 0;
+let activeUpdateCheckController = null;
+
+function renderChangelogList(listEl, items) {
+  if (!listEl) return 0;
+  listEl.replaceChildren();
+  const list = Array.isArray(items) ? items : [];
+  let count = 0;
+  for (const raw of list) {
+    if (count >= 20) break;
+    const text = String(raw || "").trim();
+    if (!text) continue;
+    const li = document.createElement("li");
+    li.textContent = text;
+    listEl.append(li);
+    count += 1;
+  }
+  return count;
+}
+
 function openSystemUpdateModal() {
   closeUserAccountPopover();
   systemUpdateModal?.classList.remove("hidden");
@@ -13748,8 +13768,14 @@ function openSystemUpdateModal() {
 }
 
 function closeSystemUpdateModal() {
+  updateCheckRequestSeq += 1;
+  if (activeUpdateCheckController) {
+    try { activeUpdateCheckController.abort(); } catch {}
+    activeUpdateCheckController = null;
+  }
   systemUpdateModal?.classList.add("hidden");
   systemUpdateModal?.setAttribute("aria-hidden", "true");
+  setUpdateModalError("");
 }
 
 function showUpdateView(viewName) {
@@ -13761,30 +13787,39 @@ function showUpdateView(viewName) {
 }
 
 async function triggerCheckUpdate() {
+  const reqSeq = ++updateCheckRequestSeq;
+  if (activeUpdateCheckController) {
+    try { activeUpdateCheckController.abort(); } catch {}
+  }
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  activeUpdateCheckController = controller;
+
   setUpdateModalError("");
   showUpdateView("checking");
   try {
     const headers = typeof authHeaders === "function" ? authHeaders() : {};
-    const res = await fetch("/api/system/check-update", { headers, cache: "no-store" });
-    const data = await res.json();
-    if (!data.ok) {
-      if (typeof showToast === "function") showToast(data.error || "检查更新失败", "error");
+    const res = await fetch("/api/system/check-update", {
+      headers,
+      cache: "no-store",
+      signal: controller?.signal,
+    });
+    if (reqSeq !== updateCheckRequestSeq) return;
+    const data = await res.json().catch(() => null);
+    if (reqSeq !== updateCheckRequestSeq) return;
+    if (!res.ok || !data || !data.ok) {
+      if (typeof showToast === "function") showToast(data?.error || "检查更新失败", "error");
       closeSystemUpdateModal();
       return;
     }
 
-    if (popoverVersionLabel) {
+    if (popoverVersionLabel && data.currentVersion) {
       popoverVersionLabel.textContent = `检查更新 (v${data.currentVersion})`;
     }
 
     if (data.hasUpdate) {
       if (updateAvailCurrentVer) updateAvailCurrentVer.textContent = `v${data.currentVersion}`;
       if (updateAvailLatestVer) updateAvailLatestVer.textContent = `v${data.latestVersion}`;
-      if (updateChangelogList) {
-        updateChangelogList.innerHTML = (data.changelog || [])
-          .map((item) => `<li>${escapeHtml ? escapeHtml(item) : item}</li>`)
-          .join("");
-      }
+      renderChangelogList(updateChangelogList, data.changelog);
       showUpdateView("available");
     } else {
       if (updateCurrentVersionText) updateCurrentVersionText.textContent = `v${data.currentVersion}`;
@@ -13792,19 +13827,20 @@ async function triggerCheckUpdate() {
         ? data.currentChangelog
         : (Array.isArray(data.changelog) ? data.changelog : []);
       if (updateLatestChangelogVer) updateLatestChangelogVer.textContent = `v${data.currentVersion}`;
-      if (updateLatestChangelogList) {
-        updateLatestChangelogList.innerHTML = latestNotes
-          .map((item) => `<li>${escapeHtml ? escapeHtml(item) : item}</li>`)
-          .join("");
-      }
+      const renderedCount = renderChangelogList(updateLatestChangelogList, latestNotes);
       if (updateLatestChangelogBox) {
-        updateLatestChangelogBox.classList.toggle("hidden", latestNotes.length === 0);
+        updateLatestChangelogBox.classList.toggle("hidden", renderedCount === 0);
       }
       showUpdateView("latest");
     }
   } catch (err) {
+    if (err?.name === "AbortError" || reqSeq !== updateCheckRequestSeq) return;
     if (typeof showToast === "function") showToast("检查更新超时，请检查网络连接后重试", "error");
     closeSystemUpdateModal();
+  } finally {
+    if (activeUpdateCheckController === controller) {
+      activeUpdateCheckController = null;
+    }
   }
 }
 
