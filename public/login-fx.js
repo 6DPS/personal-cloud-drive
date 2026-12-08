@@ -199,6 +199,12 @@
     const transX = currentX * 12 * formDampFactor;
     const transY = currentY * 12 * formDampFactor + floatY;
 
+    // When GLSL SDF Liquid Glass is active, use pure 2D translation so the axis-aligned SDF glass bevel stays pixel-locked with the form card
+    if (document.body.classList.contains("login-webgl-active")) {
+      loginForm.style.transform = `translate3d(${transX.toFixed(1)}px, ${transY.toFixed(1)}px, 0)`;
+      return;
+    }
+
     loginForm.style.transform = `perspective(1000px) rotateX(${tiltX.toFixed(2)}deg) rotateY(${tiltY.toFixed(2)}deg) rotateZ(${floatRotZ.toFixed(2)}deg) translate3d(${transX.toFixed(1)}px, ${transY.toFixed(1)}px, 0)`;
   }
 

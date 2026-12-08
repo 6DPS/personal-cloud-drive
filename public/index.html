@@ -40,11 +40,15 @@
           var pref = localStorage.getItem("dpsir_theme_pref") || "light";
           var dark = pref === "dark" || (pref === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
           document.documentElement.dataset.theme = dark ? "dark" : "light";
+          var glassPref = localStorage.getItem("dpsir_glass_pref") || "standard";
+          if (glassPref !== "off" && glassPref !== "subtle" && glassPref !== "standard" && glassPref !== "crystal") glassPref = "standard";
+          document.documentElement.dataset.glass = glassPref;
         } catch (e) {}
       })();
     </script>
     <link rel="stylesheet" href="/styles.css?v=20261203_v142" />
     <link rel="stylesheet" href="/theme-dark.css?v=20261203_v142" />
+    <link rel="stylesheet" href="/liquid-glass.css?v=20261208_v1410" />
   </head>
   <body>
     <!-- 全局自动更新提醒浮动卡片 (后台静默检测到新版本时自动浮现) -->
@@ -950,6 +954,23 @@
                       <button type="button" class="theme-seg-btn" data-theme-pref="system" aria-pressed="false">自动</button>
                     </div>
                   </div>
+                  <div class="popover-glass-block" role="group" aria-label="液态玻璃透明度">
+                    <div class="popover-glass-head">
+                      <span class="popover-theme-label">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/>
+                        </svg>
+                        <span>液态玻璃</span>
+                      </span>
+                      <span id="glassCurrentLabel" class="popover-glass-badge">标准</span>
+                    </div>
+                    <div id="glassModeGroup" class="popover-glass-seg">
+                      <button type="button" class="glass-seg-btn" data-glass-pref="off" aria-pressed="false">关闭</button>
+                      <button type="button" class="glass-seg-btn" data-glass-pref="subtle" aria-pressed="false">轻透</button>
+                      <button type="button" class="glass-seg-btn active" data-glass-pref="standard" aria-pressed="true">标准</button>
+                      <button type="button" class="glass-seg-btn" data-glass-pref="crystal" aria-pressed="false">通透</button>
+                    </div>
+                  </div>
                   <div class="popover-divider"></div>
                   <button id="popoverLogoutBtn" class="popover-menu-item popover-logout-item" type="button">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -1700,6 +1721,7 @@
     <script src="/vendor/katex/katex.min.js"></script>
     <script src="/vendor/katex/contrib/auto-render.min.js"></script>
     <script src="/app.js?v=20261203_v142"></script>
-    <script src="/login-fx.js"></script>
+    <script src="/login-fx.js?v=20261208_v1410"></script>
+    <script src="/liquid-glass.js?v=20261208_v1410"></script>
   </body>
 </html>
