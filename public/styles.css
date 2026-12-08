@@ -14594,9 +14594,9 @@ aside.ai-drawer {
 }
 
 /* ============================================================================
-   v1.4.10 全站按钮悬停平滑防抖精修 & 最新版本更新日志展示
+   v1.4.11 全站按钮悬停平滑防抖精修 & 最新版本更新日志展示
    - 彻底消除鼠标在菜单项、侧边栏、顶栏、排序/分类/弹窗按钮间滑动时的 1.5px 位移跳动与弹簧过冲
-   - 统一采用 Apple 风格无过冲缓动曲线 cubic-bezier(0.22, 1, 0.36, 1)，仅平滑过渡底色、描边、文字与阴影
+   - 严格保留 .ai-global-search（+ 全库问答）随「AI模式」切换时的宽度/间距丝滑挤压展开动画
    ============================================================================ */
 .popover-menu-item,
 .sidebar-tool-tile,
@@ -14615,21 +14615,14 @@ aside.ai-drawer {
 .ai-drawer-close-btn,
 #aiNewChatBtn,
 #aiHistoryBtn,
-#backBtn,
-.back-nav-btn,
-#uploadBtn,
-#newFolderBtn,
 #selectModeBtn,
-#refreshBtn,
-#searchBtn,
-#clearSearchBtn,
-.ai-global-search {
+#refreshBtn {
   transition:
     background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
     border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
     color 160ms cubic-bezier(0.22, 1, 0.36, 1),
     box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 160ms ease !important;
+    opacity 160ms ease;
 }
 
 .popover-menu-item:hover:not(:disabled),
@@ -14659,8 +14652,8 @@ aside.ai-drawer {
 #refreshBtn:hover:not(:disabled),
 #searchBtn:hover:not(:disabled),
 #clearSearchBtn:hover:not(:disabled),
-.ai-global-search:hover:not(:disabled),
-.ai-global-search:focus-visible:not(:disabled),
+.ai-global-search:not(.hidden):hover:not(:disabled),
+.ai-global-search:not(.hidden):focus-visible:not(:disabled),
 .avatar-action-btn:hover:not(:disabled),
 .ai-suggestions button:hover:not(:disabled),
 .ai-context-actions button:hover:not(:disabled),
