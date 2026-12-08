@@ -13684,6 +13684,9 @@ const updateLatestView = $("#updateLatestView");
 const updateAvailableView = $("#updateAvailableView");
 const updateApplyingView = $("#updateApplyingView");
 const updateCurrentVersionText = $("#updateCurrentVersionText");
+const updateLatestChangelogBox = $("#updateLatestChangelogBox");
+const updateLatestChangelogVer = $("#updateLatestChangelogVer");
+const updateLatestChangelogList = $("#updateLatestChangelogList");
 const updateAvailCurrentVer = $("#updateAvailCurrentVer");
 const updateAvailLatestVer = $("#updateAvailLatestVer");
 const updateChangelogList = $("#updateChangelogList");
@@ -13785,6 +13788,18 @@ async function triggerCheckUpdate() {
       showUpdateView("available");
     } else {
       if (updateCurrentVersionText) updateCurrentVersionText.textContent = `v${data.currentVersion}`;
+      const latestNotes = Array.isArray(data.currentChangelog) && data.currentChangelog.length > 0
+        ? data.currentChangelog
+        : (Array.isArray(data.changelog) ? data.changelog : []);
+      if (updateLatestChangelogVer) updateLatestChangelogVer.textContent = `v${data.currentVersion}`;
+      if (updateLatestChangelogList) {
+        updateLatestChangelogList.innerHTML = latestNotes
+          .map((item) => `<li>${escapeHtml ? escapeHtml(item) : item}</li>`)
+          .join("");
+      }
+      if (updateLatestChangelogBox) {
+        updateLatestChangelogBox.classList.toggle("hidden", latestNotes.length === 0);
+      }
       showUpdateView("latest");
     }
   } catch (err) {

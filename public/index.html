@@ -43,8 +43,8 @@
         } catch (e) {}
       })();
     </script>
-    <link rel="stylesheet" href="/styles.css?v=20261203_v142" />
-    <link rel="stylesheet" href="/theme-dark.css?v=20261203_v142" />
+    <link rel="stylesheet" href="/styles.css?v=20261208_v1410" />
+    <link rel="stylesheet" href="/theme-dark.css?v=20261208_v1410" />
   </head>
   <body>
     <!-- 全局自动更新提醒浮动卡片 (后台静默检测到新版本时自动浮现) -->
@@ -558,10 +558,17 @@
             </div>
             <h3 style="margin: 8px 0 4px; font-size: 16px;">当前已是最新版本</h3>
             <p class="update-version-tag">当前版本：<span id="updateCurrentVersionText">v1.0.0</span></p>
-            <p class="modal-description" style="margin-top: 10px;">
+            <p class="modal-description" style="margin-top: 8px;">
               您正在使用 DPSir 智云盘最新版本，所有功能与体验均已保持最新状态。
             </p>
-            <div class="modal-actions" style="margin-top: 18px;">
+            <div id="updateLatestChangelogBox" class="update-changelog-box update-latest-changelog-box hidden">
+              <div class="changelog-title">
+                <span>当前版本更新内容</span>
+                <span id="updateLatestChangelogVer" class="changelog-ver-badge">v1.0.0</span>
+              </div>
+              <ul id="updateLatestChangelogList" class="changelog-list"></ul>
+            </div>
+            <div class="modal-actions" style="margin-top: 16px;">
               <button id="closeUpdateLatestBtn" class="primary" type="button">知道了</button>
             </div>
           </div>
@@ -1699,7 +1706,7 @@
     <script src="/vendor/dompurify/purify.min.js"></script>
     <script src="/vendor/katex/katex.min.js"></script>
     <script src="/vendor/katex/contrib/auto-render.min.js"></script>
-    <script src="/app.js?v=20261203_v142"></script>
+    <script src="/app.js?v=20261208_v1410"></script>
     <script src="/login-fx.js"></script>
   </body>
 </html>

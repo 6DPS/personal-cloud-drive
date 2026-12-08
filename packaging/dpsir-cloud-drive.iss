@@ -4,7 +4,7 @@
 ; ==============================================================================
 
 #define MyAppName "DPSir 智云盘"
-#define MyAppVersion "1.4.9"
+#define MyAppVersion "1.4.10"
 #define MyAppPublisher "DPSir Studio"
 #define MyAppExeName "DPSir-ZhiYunPan.exe"
 #define MyIconFile "app-icon.ico"
@@ -22,7 +22,7 @@ DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 DisableDirPage=no
 OutputDir=..\dist
-OutputBaseFilename=DPSir-ZhiYunPan-Setup-v1.4.9
+OutputBaseFilename=DPSir-ZhiYunPan-Setup-v{#MyAppVersion}
 SetupIconFile={#MyIconFile}
 WizardSmallImageFile=wizard-small.bmp
 Compression=lzma2/ultra64

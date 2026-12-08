@@ -41,23 +41,23 @@ button {
   min-height: 38px;
   padding: 0 14px;
   transition:
-    transform 180ms cubic-bezier(0.34, 1.56, 0.64, 1),
-    box-shadow 160ms ease,
-    background 160ms ease,
-    filter 160ms ease,
+    background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
     opacity 160ms ease;
   -webkit-user-select: none;
   user-select: none;
 }
 
 button:hover:not(:disabled) {
-  transform: translateY(-1.5px);
+  transform: none;
 }
 
 button:active:not(:disabled) {
-  transform: scale(0.95);
-  transition: transform 80ms cubic-bezier(0.2, 0.9, 0.3, 1);
-  filter: brightness(0.96);
+  transform: scale(0.985);
+  transition: transform 90ms ease-out;
 }
 
 button:disabled {
@@ -4023,7 +4023,6 @@ tbody tr.no-row-animation {
 
 tbody tr:hover {
   background: #f5f9ff;
-  transform: translateX(2px);
 }
 
 tbody tr.dragging-row {
@@ -14592,4 +14591,120 @@ aside.ai-drawer {
   .modal-card.small {
     width: min(84vw, 460px) !important;
   }
+}
+
+/* ============================================================================
+   v1.4.10 全站按钮悬停平滑防抖精修 & 最新版本更新日志展示
+   - 彻底消除鼠标在菜单项、侧边栏、顶栏、排序/分类/弹窗按钮间滑动时的 1.5px 位移跳动与弹簧过冲
+   - 统一采用 Apple 风格无过冲缓动曲线 cubic-bezier(0.22, 1, 0.36, 1)，仅平滑过渡底色、描边、文字与阴影
+   ============================================================================ */
+.popover-menu-item,
+.sidebar-tool-tile,
+.sidebar-starred-btn,
+.admin-sub-btn,
+.sidebar-category-grid button,
+.dock-more-trigger,
+.sidebar-logout-pill,
+.sidebar-logout-btn,
+.row-action-menu button,
+.upload-file-action-btn,
+.upload-global-btn,
+.ai-model-pill,
+.ai-msg-action-btn,
+.ai-drawer-back-button,
+.ai-drawer-close-btn,
+#aiNewChatBtn,
+#aiHistoryBtn,
+#backBtn,
+.back-nav-btn,
+#uploadBtn,
+#newFolderBtn,
+#selectModeBtn,
+#refreshBtn,
+#searchBtn,
+#clearSearchBtn,
+.ai-global-search {
+  transition:
+    background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 160ms ease !important;
+}
+
+.popover-menu-item:hover:not(:disabled),
+.popover-menu-item:active:not(:disabled),
+.sidebar-tool-tile:hover:not(:disabled),
+.sidebar-starred-btn:hover:not(:disabled),
+.admin-sub-btn:hover:not(:disabled),
+.sidebar-category-grid button:hover:not(:disabled),
+.dock-more-trigger:hover:not(:disabled),
+.sidebar-logout-pill:hover:not(:disabled),
+.sidebar-logout-btn:hover:not(:disabled),
+.row-action-menu button:hover:not(:disabled),
+.row-action-menu button:active:not(:disabled),
+.upload-file-action-btn:hover:not(:disabled),
+.upload-global-btn:hover:not(:disabled),
+.ai-model-pill:hover:not(:disabled),
+.ai-msg-action-btn:hover:not(:disabled),
+.ai-drawer-back-button:hover:not(:disabled),
+.ai-drawer-close-btn:hover:not(:disabled),
+#aiNewChatBtn:hover:not(:disabled),
+#aiHistoryBtn:hover:not(:disabled),
+#backBtn:hover:not(:disabled),
+.back-nav-btn:hover:not(:disabled),
+#uploadBtn:hover:not(:disabled),
+#newFolderBtn:hover:not(:disabled),
+#selectModeBtn:hover:not(:disabled),
+#refreshBtn:hover:not(:disabled),
+#searchBtn:hover:not(:disabled),
+#clearSearchBtn:hover:not(:disabled),
+.ai-global-search:hover:not(:disabled),
+.ai-global-search:focus-visible:not(:disabled),
+.avatar-action-btn:hover:not(:disabled),
+.ai-suggestions button:hover:not(:disabled),
+.ai-context-actions button:hover:not(:disabled),
+.ai-result-actions button:hover:not(:disabled) {
+  transform: none !important;
+}
+
+.popover-menu-item svg {
+  transition: color 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sidebar-starred-btn .btn-icon {
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms ease;
+}
+
+.sidebar-starred-btn:hover .btn-icon {
+  transform: scale(1.06);
+}
+
+/* 更新弹窗「已是最新版本」时的当前版本更新日志区块 */
+.update-latest-changelog-box {
+  margin-top: 12px;
+  margin-bottom: 4px;
+}
+
+.update-latest-changelog-box .changelog-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.changelog-ver-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #1d4ed8;
+  background: rgba(37, 99, 235, 0.1);
+}
+
+html[data-theme="dark"] .changelog-ver-badge {
+  color: #60a5fa;
+  background: rgba(96, 165, 250, 0.16);
 }

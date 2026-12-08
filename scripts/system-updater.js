@@ -36,6 +36,20 @@ function getLocalVersion() {
   return "1.0.0";
 }
 
+function getLocalChangelog() {
+  try {
+    if (fs.existsSync(PACKAGE_JSON_PATH)) {
+      const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, "utf8"));
+      if (Array.isArray(pkg.changelog)) {
+        return pkg.changelog
+          .map((item) => String(item || "").trim())
+          .filter(Boolean);
+      }
+    }
+  } catch {}
+  return [];
+}
+
 const MAX_DOWNLOAD_BYTES = 150 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 let updateInProgress = false;
@@ -277,6 +291,13 @@ async function checkUpdate() {
     ? successfulMirror.replace("https://", "").replace("/", "")
     : "GitHub Official";
 
+  const localChangelog = getLocalChangelog();
+  const currentChangelog = localChangelog.length > 0
+    ? localChangelog
+    : (!hasUpdate && Array.isArray(latestPkg.changelog) && latestPkg.changelog.length > 0
+        ? latestPkg.changelog
+        : [`DPSir 智云盘 v${currentVersion} 稳定版（包含功能优化、交互体验提升与安全加固）`]);
+
   return {
     ok: true,
     hasUpdate,
@@ -284,6 +305,7 @@ async function checkUpdate() {
     latestVersion,
     commitSha,
     changelog,
+    currentChangelog,
     downloadUrl,
     mirrorPrefix: successfulMirror,
     mirrorUsed: mirrorDisplay,
@@ -675,6 +697,7 @@ async function applyUpdate(onProgress = null) {
 
 module.exports = {
   getLocalVersion,
+  getLocalChangelog,
   checkUpdate,
   applyUpdate,
   _internal: {

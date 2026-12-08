@@ -5120,6 +5120,7 @@ app.get("/api/system/version", (req, res) => {
     ok: true,
     name: "DPSir 智云盘",
     version: systemUpdater.getLocalVersion(),
+    changelog: systemUpdater.getLocalChangelog(),
     bootId: SERVER_BOOT_ID,
   });
 });
