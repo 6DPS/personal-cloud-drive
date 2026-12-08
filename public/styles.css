@@ -14708,3 +14708,54 @@ html[data-theme="dark"] .changelog-ver-badge {
   color: #60a5fa;
   background: rgba(96, 165, 250, 0.16);
 }
+
+/* ============================================================================
+   v1.4.13 上传位置 / 批量移动弹窗目录选择下拉列表防裁切与可视容量优化
+   - 解除 #uploadModal / #bulkMoveModal 弹窗卡片对下拉菜单的 overflow-y 裁切
+   - 适度拓宽弹窗并扩展下拉列表可视高度，一次可浏览约 10 个文件夹且不溢出视口
+   ============================================================================ */
+#uploadModal .modal-card.small,
+#bulkMoveModal .modal-card.small {
+  width: min(520px, calc(100vw - 32px));
+  overflow: visible !important;
+}
+
+#uploadModal .folder-combobox-menu,
+#bulkMoveModal .folder-combobox-menu {
+  max-height: min(46vh, 380px);
+  padding: 6px;
+  border-radius: 14px;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  box-shadow: 0 20px 48px rgba(15, 32, 62, 0.22);
+}
+
+#uploadModal .folder-combobox-menu::-webkit-scrollbar,
+#bulkMoveModal .folder-combobox-menu::-webkit-scrollbar {
+  width: 6px;
+}
+
+#uploadModal .folder-combobox-menu::-webkit-scrollbar-track,
+#bulkMoveModal .folder-combobox-menu::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+#uploadModal .folder-combobox-menu::-webkit-scrollbar-thumb,
+#bulkMoveModal .folder-combobox-menu::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.5);
+  border-radius: 999px;
+}
+
+#uploadModal .folder-combobox-option,
+#bulkMoveModal .folder-combobox-option {
+  min-height: 36px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.folder-combobox-button:hover:not(:disabled),
+.folder-combobox-option:hover:not(:disabled),
+.folder-combobox-option:active:not(:disabled) {
+  transform: none !important;
+}

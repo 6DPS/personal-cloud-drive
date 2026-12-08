@@ -4417,6 +4417,12 @@ function ensureFolderDropdown(select) {
     event.stopPropagation();
     const willOpen = menu.classList.contains("hidden");
     closeAllFolderDropdowns(select);
+    if (willOpen) {
+      const btnRect = button.getBoundingClientRect();
+      const availBelow = Math.floor(window.innerHeight - btnRect.bottom - 20);
+      const safeMaxH = Math.max(180, Math.min(380, availBelow));
+      menu.style.maxHeight = `${safeMaxH}px`;
+    }
     menu.classList.toggle("hidden", !willOpen);
     button.setAttribute("aria-expanded", willOpen ? "true" : "false");
     if (willOpen) {
@@ -4440,6 +4446,7 @@ function syncFolderDropdown(select) {
     item.type = "button";
     item.className = "folder-combobox-option";
     item.textContent = option.textContent;
+    item.title = option.textContent;
     item.dataset.value = option.value;
     item.disabled = option.disabled;
     item.setAttribute("role", "option");
