@@ -78,6 +78,9 @@ const state = {
   },
   currentAiSessionId: null,
   aiConversations: new Map(),
+  aiSessionsOwnerId: "",
+  aiSessionsCache: [],
+  aiSessionsLoaded: false,
   trashMode: false,
   starredMode: false,
   categoryMode: "",
@@ -94,6 +97,8 @@ let aiDrawerCloseTimer = null;
 let aiDrawerOpenRaf = 0;
 let aiDrawerFocusTimer = null;
 let aiDrawerPersistTimer = null;
+let aiAccountEpoch = 0;
+let aiSessionsSyncTimer = null;
 let aiDrawerAnimTimer = null;
 let aiPromptPressTimer = null;
 let aiModeRenderFrame = 0;
@@ -669,8 +674,9 @@ function aiInitialMessages(mode, item = null) {
 }
 
 function aiConversationKey(mode = state.aiDrawer.mode, item = state.aiDrawer.item, scopePath = state.path) {
+  const ownerId = getAiSessionOwnerId();
   const targetPath = mode === "item" ? item?.path || "" : (state.aiDrawer?.forceGlobal ? "" : scopePath || "");
-  return `${mode}:${targetPath}`;
+  return ownerId ? `${ownerId}::${mode}:${targetPath}` : `${mode}:${targetPath}`;
 }
 
 function cloneAiMessages(messages = []) {
@@ -694,11 +700,15 @@ function cloneAiMessages(messages = []) {
 }
 
 function saveAiConversation() {
-  if (!state.aiDrawer.key || !state.aiDrawer.messages.length) return;
+  const ownerId = getAiSessionOwnerId();
+  if (!ownerId || !state.aiDrawer.key || !state.aiDrawer.messages.length) return;
+  if (!state.aiDrawer.key.startsWith(`${ownerId}::`)) return;
   state.aiConversations.set(state.aiDrawer.key, cloneAiMessages(state.aiDrawer.messages));
 }
 
 function loadAiConversation(mode, item, key) {
+  const ownerId = getAiSessionOwnerId();
+  if (!ownerId || !key || !key.startsWith(`${ownerId}::`)) return aiInitialMessages(mode, item);
   const saved = state.aiConversations.get(key);
   return saved?.length ? cloneAiMessages(saved) : aiInitialMessages(mode, item);
 }
@@ -986,29 +996,183 @@ function autoResizeAiPromptInput() {
   aiPromptInput.style.overflowY = scrollH > 140 ? "auto" : "hidden";
 }
 
-function getAiSessionsStorageKey() {
-  const username = state.currentUser?.username || "admin";
-  return `pcd.aiSessions.${username}`;
+function getAiSessionOwnerId() {
+  const raw = state.currentUser?.id || state.currentUser?.username || "";
+  return String(raw).trim().toLowerCase();
 }
 
-function loadStoredAiSessions() {
+function getAiSessionsStorageKey(ownerOverride = "") {
+  const ownerId = String(ownerOverride || getAiSessionOwnerId()).trim().toLowerCase();
+  if (!ownerId) return "";
+  return `pcd.aiSessions.v2.${ownerId}`;
+}
+
+function readLocalAiSessionsForOwner(ownerId) {
+  const key = getAiSessionsStorageKey(ownerId);
+  if (!key) return [];
   try {
-    const raw = localStorage.getItem(getAiSessionsStorageKey());
+    const raw = localStorage.getItem(key);
     if (!raw) return [];
-    const list = JSON.parse(raw);
-    return Array.isArray(list) ? list : [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
   } catch (err) {
     console.warn("Failed to load AI sessions from localStorage:", err);
     return [];
   }
 }
 
-function saveStoredAiSessions(sessions) {
+function writeLocalAiSessionsForOwner(ownerId, sessions) {
+  const key = getAiSessionsStorageKey(ownerId);
+  if (!key) return;
   try {
     const trimmed = Array.isArray(sessions) ? sessions.slice(0, 50) : [];
-    localStorage.setItem(getAiSessionsStorageKey(), JSON.stringify(trimmed));
+    localStorage.setItem(key, JSON.stringify(trimmed));
   } catch (err) {
     console.warn("Failed to save AI sessions to localStorage:", err);
+  }
+}
+
+function loadStoredAiSessions() {
+  const ownerId = getAiSessionOwnerId();
+  if (!ownerId) return [];
+  if (state.aiSessionsOwnerId === ownerId && Array.isArray(state.aiSessionsCache)) {
+    return state.aiSessionsCache.map((s) => ({
+      ...s,
+      messages: Array.isArray(s.messages) ? cloneAiMessages(s.messages) : [],
+    }));
+  }
+  const localList = readLocalAiSessionsForOwner(ownerId);
+  state.aiSessionsOwnerId = ownerId;
+  state.aiSessionsCache = localList;
+  return localList.map((s) => ({
+    ...s,
+    messages: Array.isArray(s.messages) ? cloneAiMessages(s.messages) : [],
+  }));
+}
+
+function syncAiSessionsToServer(ownerId, sessions, { immediate = false } = {}) {
+  if (!ownerId || !sessionToken()) return;
+  const epochAtSchedule = aiAccountEpoch;
+  const payload = Array.isArray(sessions) ? sessions.slice(0, 50) : [];
+  const runPut = () => {
+    if (epochAtSchedule !== aiAccountEpoch || getAiSessionOwnerId() !== ownerId) return;
+    api("/api/ai/sessions", {
+      method: "PUT",
+      body: JSON.stringify({ sessions: payload }),
+    }).catch((err) => {
+      console.warn("Failed to sync AI sessions to server:", err?.message || err);
+    });
+  };
+  if (aiSessionsSyncTimer) {
+    window.clearTimeout(aiSessionsSyncTimer);
+    aiSessionsSyncTimer = null;
+  }
+  if (immediate) {
+    runPut();
+  } else {
+    aiSessionsSyncTimer = window.setTimeout(() => {
+      aiSessionsSyncTimer = null;
+      runPut();
+    }, 220);
+  }
+}
+
+function saveStoredAiSessions(sessions, { immediate = false } = {}) {
+  const ownerId = getAiSessionOwnerId();
+  if (!ownerId) return;
+  const trimmed = Array.isArray(sessions) ? sessions.slice(0, 50) : [];
+  state.aiSessionsOwnerId = ownerId;
+  state.aiSessionsCache = trimmed;
+  writeLocalAiSessionsForOwner(ownerId, trimmed);
+  syncAiSessionsToServer(ownerId, trimmed, { immediate });
+}
+
+async function hydrateUserAiSessionsFromServer() {
+  const ownerId = getAiSessionOwnerId();
+  if (!ownerId || !sessionToken()) return;
+  const reqEpoch = aiAccountEpoch;
+  try {
+    const data = await api("/api/ai/sessions");
+    if (reqEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== ownerId) return;
+    if (data?.ownerId && String(data.ownerId).toLowerCase() !== ownerId) return;
+    const serverSessions = Array.isArray(data?.sessions) ? data.sessions : [];
+    state.aiSessionsOwnerId = ownerId;
+    state.aiSessionsCache = serverSessions;
+    state.aiSessionsLoaded = true;
+    writeLocalAiSessionsForOwner(ownerId, serverSessions);
+    if (aiHistoryPanel && !aiHistoryPanel.classList.contains("hidden")) {
+      renderAiHistoryPanel();
+    }
+  } catch (err) {
+    if (reqEpoch !== aiAccountEpoch) return;
+    console.warn("Failed to hydrate AI sessions from server:", err?.message || err);
+  }
+}
+
+function resetAllAiStateForAccountSwitch({ skipArchive = false, clearLocalOwner = "" } = {}) {
+  const prevOwner = getAiSessionOwnerId();
+  if (!skipArchive && prevOwner && state.aiDrawer?.messages?.length) {
+    try {
+      archiveCurrentAiSession({ immediate: true });
+    } catch {}
+  }
+
+  aiAccountEpoch += 1;
+
+  if (aiSessionsSyncTimer) {
+    window.clearTimeout(aiSessionsSyncTimer);
+    aiSessionsSyncTimer = null;
+  }
+  if (aiDrawerWarmupRaf) {
+    window.cancelAnimationFrame(aiDrawerWarmupRaf);
+    aiDrawerWarmupRaf = 0;
+  }
+  cancelAiDrawerPendingTimers();
+
+  if (aiChatAbortController) {
+    try { aiChatAbortController.abort(); } catch {}
+    aiChatAbortController = null;
+  }
+  isAiGenerating = false;
+
+  if (Array.isArray(state.aiDrawer?.messages)) {
+    state.aiDrawer.messages.forEach((m) => {
+      try { clearAiPendingTimers(m); } catch {}
+    });
+  }
+
+  state.aiConversations.clear();
+  state.aiSessionsCache = [];
+  state.aiSessionsOwnerId = "";
+  state.aiSessionsLoaded = false;
+  state.currentAiSessionId = null;
+  state.aiDrawer = {
+    mode: "global",
+    item: null,
+    messages: [],
+    model: state.aiDrawer?.model || "reasoner",
+    key: "",
+    returnTo: null,
+    forceGlobal: false,
+  };
+  lastRenderedAiDrawerSig = "";
+
+  if (aiMessages) aiMessages.replaceChildren();
+  if (aiHistoryList) aiHistoryList.replaceChildren();
+  if (aiPromptInput) aiPromptInput.value = "";
+  if (aiPromptSendBtn) {
+    aiPromptSendBtn.classList.remove("is-generating");
+  }
+
+  closeAiHistoryPanel();
+  closeAiDrawer({ skipArchive: true, immediate: true });
+
+  const ownerToClear = String(clearLocalOwner || "").trim().toLowerCase();
+  if (ownerToClear) {
+    try {
+      localStorage.removeItem(getAiSessionsStorageKey(ownerToClear));
+      localStorage.removeItem(`pcd.aiSessions.${ownerToClear}`);
+    } catch {}
   }
 }
 
@@ -1088,7 +1252,8 @@ function syncCurrentAiSessionScope() {
   }
 }
 
-function archiveCurrentAiSession() {
+function archiveCurrentAiSession({ immediate = false } = {}) {
+  if (!getAiSessionOwnerId()) return;
   const messages = state.aiDrawer.messages || [];
   const userMessages = messages.filter((m) => m.role === "user" && m.text && !m.pending);
   if (!userMessages.length) return;
@@ -1143,7 +1308,7 @@ function archiveCurrentAiSession() {
   }
 
   sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-  saveStoredAiSessions(sessions);
+  saveStoredAiSessions(sessions, { immediate });
 }
 
 function renameAiSession(sessionId, newTitle) {
@@ -1155,7 +1320,7 @@ function renameAiSession(sessionId, newTitle) {
   target.title = trimmed.length > 50 ? trimmed.slice(0, 48) + "..." : trimmed;
   target.updatedAt = Date.now();
   target.customTitle = true;
-  saveStoredAiSessions(sessions);
+  saveStoredAiSessions(sessions, { immediate: true });
   renderAiHistoryPanel();
   setStatus(`会话已重命名为：“${target.title}”`);
 }
@@ -1365,7 +1530,7 @@ async function deleteAiSession(sessionId) {
   if (!confirmed) return;
 
   sessions = sessions.filter((s) => s.id !== sessionId);
-  saveStoredAiSessions(sessions);
+  saveStoredAiSessions(sessions, { immediate: true });
 
   if (state.currentAiSessionId === sessionId) {
     state.currentAiSessionId = null;
@@ -1830,7 +1995,10 @@ function openAiDrawer(mode = "global", item = null, options = {}) {
     : (currentScope.type === "folder" ? `已打开“${currentScope.label}”的 AI 文件夹对话` : "已打开 AI 全库问答"));
 
   // Defer session storage persistence until animation completes smoothly
+  const openEpoch = aiAccountEpoch;
+  const openOwner = getAiSessionOwnerId();
   aiDrawerPersistTimer = window.setTimeout(() => {
+    if (openEpoch !== aiAccountEpoch || !openOwner || getAiSessionOwnerId() !== openOwner) return;
     archiveCurrentAiSession();
     saveAiConversation();
   }, 380);
@@ -1896,11 +2064,11 @@ function handleAiDrawerBackOrSwitch() {
   }
 }
 
-function closeAiDrawer() {
+function closeAiDrawer({ skipArchive = false, immediate = false } = {}) {
   cancelAiDrawerPendingTimers();
   closeAiHistoryPanel();
   closeRowActionMenus();
-  if (!aiDrawer || aiDrawer.classList.contains("hidden") || aiDrawer.classList.contains("ai-drawer-preopen")) {
+  if (immediate || !aiDrawer || aiDrawer.classList.contains("hidden") || aiDrawer.classList.contains("ai-drawer-preopen")) {
     aiDrawer?.classList.add("hidden");
     aiDrawer?.classList.remove("closing", "ai-drawer-preopen", "ai-drawer-narrow");
     aiDrawer?.setAttribute("aria-hidden", "true");
@@ -1909,6 +2077,8 @@ function closeAiDrawer() {
     unlockFileGridAfterDrawerTransition();
     return;
   }
+  const closingEpoch = aiAccountEpoch;
+  const closingOwner = getAiSessionOwnerId();
   aiPromptInput?.blur();
   endAiDrawerResizeDrag({ persist: false });
   const contentEl = driveView?.querySelector(".content");
@@ -1928,10 +2098,13 @@ function closeAiDrawer() {
     unlockFileGridAfterDrawerTransition();
     setStatus(state.items?.length ? `已加载 ${state.items.length} 个项目，上传将保存到当前目录。` : "准备就绪");
   }, 350);
-  aiDrawerPersistTimer = window.setTimeout(() => {
-    archiveCurrentAiSession();
-    saveAiConversation();
-  }, 430);
+  if (!skipArchive && closingOwner) {
+    aiDrawerPersistTimer = window.setTimeout(() => {
+      if (closingEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== closingOwner) return;
+      archiveCurrentAiSession();
+      saveAiConversation();
+    }, 430);
+  }
 }
 
 function aiSuggestionButton(label, prompt) {
@@ -3326,6 +3499,10 @@ async function requestAiAssistant({ mode, item, prompt, signal }) {
 }
 
 async function executeAiChatTurn(prompt) {
+  const turnEpoch = aiAccountEpoch;
+  const turnOwner = getAiSessionOwnerId();
+  if (!turnOwner) return;
+
   const pendingMessage = {
     role: "assistant",
     text: aiPendingText(prompt, state.aiDrawer.mode, state.aiWebSearchEnabled),
@@ -3368,6 +3545,7 @@ async function executeAiChatTurn(prompt) {
       signal: aiChatAbortController.signal,
     });
     clearAiPendingTimers(pendingMessage);
+    if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
     const msgIdx = state.aiDrawer.messages.indexOf(pendingMessage);
     const completedMsg = {
       role: "assistant",
@@ -3397,6 +3575,7 @@ async function executeAiChatTurn(prompt) {
     }
   } catch (error) {
     clearAiPendingTimers(pendingMessage);
+    if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
     const msgIdx = state.aiDrawer.messages.indexOf(pendingMessage);
     const errText = isAbortError(error) ? "已停止生成当前回答。" : (error.message || "AI 回复失败，请稍后再试。");
     const errMessage = {
@@ -10051,6 +10230,7 @@ function showLoginNotice(msg, isSuccess = true) {
 }
 
 async function enterDrive(user = state.currentUser) {
+  resetAllAiStateForAccountSwitch({ skipArchive: true });
   state.currentUser = user || null;
   state.avatarVersion = Date.now();
   exitTrashMode();
@@ -10070,6 +10250,7 @@ async function enterDrive(user = state.currentUser) {
   if (shareModal) shareModal.classList.add("hidden");
   if (zipArchiveModal) zipArchiveModal.classList.add("hidden");
   if (aiDocSummaryModal) aiDocSummaryModal.classList.add("hidden");
+  void hydrateUserAiSessionsFromServer();
   await api("/api/folder-unlock-session/reset", { method: "POST" });
   const params = new URLSearchParams(window.location.search);
   await loadFolder(params.get("path") || "", { replaceHistory: true });
@@ -10541,7 +10722,7 @@ async function submitDeregisterAccount() {
     });
 
     closeUserSecurityModal();
-    clearUserSessionAndNavigateToLogin("", res?.message || "您的账号及存放于服务器 D 盘的所有个人数据已彻底清除注销");
+    clearUserSessionAndNavigateToLogin("", res?.message || "您的账号及存放于服务器 D 盘的所有个人数据已彻底清除注销", { isDeregister: true });
   } catch (err) {
     if (secDeregisterError) secDeregisterError.textContent = err.message || "注销失败，请重试";
     if (confirmSecDeregisterBtn) {
@@ -10798,7 +10979,15 @@ downloadNewAccountRecoveryKeyBtn?.addEventListener("click", () => {
 });
 confirmRegisterSuccessBtn?.addEventListener("click", closeRegisterSuccessModal);
 
-function clearUserSessionAndNavigateToLogin(prefilledUsername = "", successNotice = "") {
+function clearUserSessionAndNavigateToLogin(prefilledUsername = "", successNotice = "", options = {}) {
+  const prevOwner = getAiSessionOwnerId();
+  const isDeregister = Boolean(options?.isDeregister);
+  const skipAiArchive = Boolean(options?.skipAiArchive) || isDeregister;
+  // 严格时序：必须在清除 token 与 state.currentUser 之前，归档当前用户会话并彻底清空 AI 内存/定时器/DOM
+  resetAllAiStateForAccountSwitch({
+    skipArchive: skipAiArchive,
+    clearLocalOwner: isDeregister ? prevOwner : "",
+  });
   setSessionToken("");
   state.currentUser = null;
   state.avatarVersion = null;
@@ -10851,7 +11040,7 @@ function clearUserSessionAndNavigateToLogin(prefilledUsername = "", successNotic
   state.storageUsageTimer = null;
   if (state.healthTimer) window.clearInterval(state.healthTimer);
   state.healthTimer = null;
-  closeAiDrawer();
+  closeAiDrawer({ skipArchive: true, immediate: true });
   driveView.classList.add("hidden");
   loginView.classList.remove("hidden");
   setAuthMode("login");
@@ -10870,8 +11059,10 @@ function clearUserSessionAndNavigateToLogin(prefilledUsername = "", successNotic
 $("#logoutBtn").addEventListener("click", async () => {
   const ok = await showConfirmDialog("退出登录", "确认退出当前网盘账号吗？");
   if (!ok) return;
+  // 先落盘当前登录用户的 AI 对话并清空内存/DOM，再通知服务端注销会话 Cookie
+  resetAllAiStateForAccountSwitch({ skipArchive: false });
   await api("/api/logout", { method: "POST", body: "{}" }).catch(() => {});
-  clearUserSessionAndNavigateToLogin();
+  clearUserSessionAndNavigateToLogin("", "", { skipAiArchive: true });
 });
 
 wireFolderDropTarget(

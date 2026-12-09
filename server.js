@@ -842,6 +842,111 @@ function userFolderPasswordFile(userId) {
   return path.join(userRoot(userId), ".folder-passwords.json");
 }
 
+function userAiSessionsFile(userId) {
+  const safeId = String(userId || "").trim().toLowerCase().replace(/[^a-zA-Z0-9_-]/g, "");
+  if (!safeId) {
+    throw Object.assign(new Error("无效的用户标识"), { status: 400 });
+  }
+  return path.join(userRoot(safeId), ".ai-sessions.json");
+}
+
+function sanitizeAiSessionsPayload(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const cleaned = [];
+  for (const item of rawList) {
+    if (cleaned.length >= 50) break;
+    if (!item || typeof item !== "object") continue;
+    const id = String(item.id || "").trim().slice(0, 80);
+    if (!id) continue;
+    const rawMessages = Array.isArray(item.messages) ? item.messages : [];
+    const messages = [];
+    for (const m of rawMessages) {
+      if (messages.length >= 100) break;
+      if (!m || typeof m !== "object") continue;
+      const role = m.role === "user" || m.role === "assistant" ? m.role : "";
+      if (!role) continue;
+      const text = String(m.text || "").slice(0, 24000);
+      const reasoning = m.reasoning ? String(m.reasoning).slice(0, 16000) : "";
+      const results = Array.isArray(m.results)
+        ? m.results.slice(0, 20).map((r) => (r && typeof r === "object" ? {
+            name: String(r.name || "").slice(0, 260),
+            displayName: String(r.displayName || "").slice(0, 260),
+            path: String(r.path || "").slice(0, 500),
+            type: String(r.type || "").slice(0, 32),
+            size: Number.isFinite(Number(r.size)) ? Number(r.size) : 0,
+            matchReason: r.matchReason ? String(r.matchReason).slice(0, 200) : "",
+          } : null)).filter(Boolean)
+        : [];
+      const webSearch = m.webSearch && typeof m.webSearch === "object"
+        ? {
+            enabled: Boolean(m.webSearch.enabled),
+            count: Number(m.webSearch.count || 0),
+            pagesRead: Number(m.webSearch.pagesRead || 0),
+            error: String(m.webSearch.error || "").slice(0, 300),
+            skipped: Boolean(m.webSearch.skipped),
+            sources: Array.isArray(m.webSearch.sources)
+              ? m.webSearch.sources.slice(0, 12).map((s) => (s && typeof s === "object" ? {
+                  title: String(s.title || "").slice(0, 260),
+                  url: String(s.url || "").slice(0, 600),
+                  snippet: String(s.snippet || "").slice(0, 400),
+                } : null)).filter(Boolean)
+              : [],
+          }
+        : null;
+      messages.push({
+        role,
+        isInitial: Boolean(m.isInitial),
+        text,
+        reasoning,
+        results,
+        model: m.model ? String(m.model).slice(0, 120) : "",
+        modelLabel: m.modelLabel ? String(m.modelLabel).slice(0, 120) : "",
+        thinking: Boolean(m.thinking),
+        webSearch,
+      });
+    }
+    cleaned.push({
+      id,
+      title: String(item.title || "新对话").trim().slice(0, 80) || "新对话",
+      createdAt: Number(item.createdAt || Date.now()),
+      updatedAt: Number(item.updatedAt || Date.now()),
+      mode: String(item.mode || "global").slice(0, 32),
+      scopeType: String(item.scopeType || item.mode || "global").slice(0, 32),
+      scopeKey: String(item.scopeKey || "global").slice(0, 520),
+      targetLabel: String(item.targetLabel || "全局资料库").slice(0, 260),
+      itemPath: String(item.itemPath || "").slice(0, 500),
+      customTitle: Boolean(item.customTitle),
+      messages,
+    });
+  }
+  cleaned.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  return cleaned;
+}
+
+async function readUserAiSessions(userId) {
+  const filePath = userAiSessionsFile(userId);
+  try {
+    const raw = await fsp.readFile(filePath, "utf8");
+    const parsed = JSON.parse(raw);
+    return sanitizeAiSessionsPayload(Array.isArray(parsed) ? parsed : parsed?.sessions);
+  } catch (err) {
+    if (err?.code === "ENOENT") return [];
+    return [];
+  }
+}
+
+async function writeUserAiSessions(userId, sessions) {
+  const filePath = userAiSessionsFile(userId);
+  const sanitized = sanitizeAiSessionsPayload(sessions);
+  await fsp.mkdir(path.dirname(filePath), { recursive: true });
+  await safeAtomicWriteJson(filePath, {
+    ownerId: String(userId || "").trim().toLowerCase(),
+    updatedAt: Date.now(),
+    sessions: sanitized,
+  });
+  return sanitized;
+}
+
 function userAvatarFile(userId) {
   const safeId = String(userId || "").trim().toLowerCase().replace(/[^a-zA-Z0-9_-]/g, "");
   if (!safeId) {
@@ -1163,12 +1268,25 @@ async function purgeUserData(userId) {
     console.warn(`[Purge] 清理用户分享记录失败 (${userId}):`, err.message);
   }
 
-  // 4. 清理内存缓存
+  // 4. 清理内存缓存（含文档总结与 OCR 缓存中属于该用户的私有路径条目）
   folderPasswordStores.delete(userId);
   starredStores.delete(userId);
   userStorageUsageCache.delete(userId);
   userFileHashMap.delete(userId);
   activeClients.delete(userId);
+  inFlightQuotaReservations.delete(userId);
+  eventClients.delete(userId);
+  const resolvedUserPrefix = path.resolve(userFolder);
+  for (const key of Array.from(docSummaryCache.keys())) {
+    if (typeof key === "string" && key.startsWith(resolvedUserPrefix)) {
+      docSummaryCache.delete(key);
+    }
+  }
+  for (const key of Array.from(imageOcrCache.keys())) {
+    if (typeof key === "string" && key.startsWith(resolvedUserPrefix)) {
+      imageOcrCache.delete(key);
+    }
+  }
 }
 
 function normalizeAccountsUsers(users) {
@@ -5015,6 +5133,42 @@ app.get("/api/me", (req, res) => {
 
 app.get("/api/ai/config", requireAuth, (req, res) => {
   res.json(aiProvider.getPublicAiConfig(AI_CONFIG));
+});
+
+// 严格按当前登录账户物理隔离存储 AI 对话记录（users/<userId>/.ai-sessions.json）
+app.get("/api/ai/sessions", requireAuth, async (req, res, next) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+  res.setHeader("Pragma", "no-cache");
+  try {
+    const userId = req.user.id;
+    const sessions = await readUserAiSessions(userId);
+    res.json({ ok: true, ownerId: userId, sessions });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.put("/api/ai/sessions", requireAuth, async (req, res, next) => {
+  res.setHeader("Cache-Control", "no-store");
+  try {
+    const userId = req.user.id;
+    const incoming = Array.isArray(req.body?.sessions) ? req.body.sessions : [];
+    const saved = await withKeyedLock(`ai-sessions:${userId}`, () => writeUserAiSessions(userId, incoming));
+    res.json({ ok: true, ownerId: userId, count: saved.length });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete("/api/ai/sessions", requireAuth, async (req, res, next) => {
+  res.setHeader("Cache-Control", "no-store");
+  try {
+    const userId = req.user.id;
+    await withKeyedLock(`ai-sessions:${userId}`, () => writeUserAiSessions(userId, []));
+    res.json({ ok: true, ownerId: userId, count: 0 });
+  } catch (err) {
+    next(err);
+  }
 });
 
 app.get("/api/user/avatar", (req, res) => {
