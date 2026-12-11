@@ -4,7 +4,7 @@
 ; ==============================================================================
 
 #define MyAppName "DPSir 智云盘"
-#define MyAppVersion "1.4.14"
+#define MyAppVersion "1.4.15"
 #define MyAppPublisher "DPSir Studio"
 #define MyAppExeName "DPSir-ZhiYunPan.exe"
 #define MyIconFile "app-icon.ico"

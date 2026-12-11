@@ -1,10 +1,10 @@
 {
   "name": "personal-cloud-drive",
-  "version": "1.4.14",
+  "version": "1.4.15",
   "changelog": [
-    "彻底修复多账号切换时 AI 对话记录跨账号串号问题：新增服务端按账户物理沙箱隔离存储（users/<userId>/.ai-sessions.json）及 /api/ai/sessions 鉴权读写接口，账号注销时同步彻底物理清除 AI 对话与文档缓存",
-    "加固前端多租户会话隔离：移除未登录时回退至 admin 的存储键缺陷，在退出登录、切换账号与注销账号时同步中止进行中的 AI 生成、清空内存会话 Map、历史面板与延迟归档定时器，杜绝任何跨账号数据残留",
-    "保留全部既有稳定能力（上传/移动目录展开防裁切、悬停零抖动、AI 挤压动效、批量拖拽与百度网盘级断点续传）"
+    "修复 AI 接口上游 404 报错误判与详情丢失问题：将上游模型不存在/未开通的 404 精准映射为 AI_MODEL_NOT_FOUND（HTTP 502），避免误报「AI 接口还没生效，请重启网盘服务」，同时修复前端错误解析漏读 data.error 字段的问题，使火山方舟及所有厂商报错均准确可读",
+    "更新月之暗面 Kimi 官方默认模型配置：将已下线的 moonshot-v1-auto 升级为现役 kimi-k3.1-pro，内置 Kimi-K3.1-Pro / Kimi-K3.1-Pro-极速版 / Kimi-K3 开箱下拉列表，并兼容海外版 api.moonshot.ai 端点识别",
+    "火山方舟（ARK_API_KEY）全套配置与 9 模型逻辑保持零改动，其余系统功能完全不变"
   ],
   "private": true,
   "description": "DPSir 个人私有智云盘 (Personal Cloud Drive) - 核心服务与依赖配置",

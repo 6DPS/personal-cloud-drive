@@ -75,7 +75,36 @@ const DEFAULT_ARK_MODELS = [
   },
 ];
 
-const KNOWN_MODEL_META = new Map(DEFAULT_ARK_MODELS.map((m) => [m.id.toLowerCase(), m]));
+const DEFAULT_MOONSHOT_MODELS = [
+  {
+    id: "kimi-k3.1-pro",
+    label: "Kimi-K3.1-Pro",
+    vendor: "Kimi",
+    accent: "#059669",
+    tag: "旗舰长文",
+    desc: "1M 超长上下文 · 深度推理与论文精读",
+  },
+  {
+    id: "kimi-k3.1-pro-highspeed",
+    label: "Kimi-K3.1-Pro-极速版",
+    vendor: "Kimi",
+    accent: "#10b981",
+    tag: "高速推理",
+    desc: "1M 上下文 · 高吞吐极速响应",
+  },
+  {
+    id: "kimi-k3",
+    label: "Kimi-K3",
+    vendor: "Kimi",
+    accent: "#047857",
+    tag: "长文均衡",
+    desc: "1M 上下文 · 通用长文问答与总结",
+  },
+];
+
+const KNOWN_MODEL_META = new Map(
+  [...DEFAULT_ARK_MODELS, ...DEFAULT_MOONSHOT_MODELS].map((m) => [m.id.toLowerCase(), m])
+);
 
 const PROVIDER_PRESETS = {
   ark: {
@@ -174,7 +203,7 @@ const PROVIDER_PRESETS = {
     label: "Kimi",
     protocol: "openai",
     defaultBaseUrl: "https://api.moonshot.cn/v1",
-    defaultModel: "moonshot-v1-auto",
+    defaultModel: "kimi-k3.1-pro",
     defaultSummaryModel: "",
     requiresKey: true,
     supportsWebSearch: true,
@@ -277,7 +306,7 @@ function inferProviderFromHints(baseUrl = "", model = "") {
   if (u.includes("api.deepseek.com")) return "deepseek";
   if (u.includes("dashscope.aliyuncs.com")) return "qwen";
   if (u.includes("bigmodel.cn")) return "zhipu";
-  if (u.includes("moonshot.cn")) return "moonshot";
+  if (u.includes("moonshot.cn") || u.includes("moonshot.ai")) return "moonshot";
   if (u.includes("siliconflow")) return "siliconflow";
   if (u.includes("openrouter.ai")) return "openrouter";
   if (u.includes("11434") || u.includes("ollama")) return "ollama";
@@ -518,6 +547,8 @@ function resolveAiConfig(env = process.env) {
   let models = parseModelList(modelsEnvByProvider[providerId], preset.label);
   if (models.length === 0 && providerId === "ark") {
     models = DEFAULT_ARK_MODELS.map((m) => ({ ...m }));
+  } else if (models.length === 0 && providerId === "moonshot") {
+    models = DEFAULT_MOONSHOT_MODELS.map((m) => ({ ...m }));
   }
 
   const primaryInList = models.find((m) => m.id === primaryModelId);
@@ -739,10 +770,11 @@ function normalizeProviderError(error, providerLabel = "AI") {
 
 function classifyHttpError(status, detail, providerLabel = "AI") {
   const err = Object.assign(new Error(`${providerLabel} API 调用失败：${detail}`), {
-    status: status >= 500 ? 502 : status,
+    status: status >= 500 || status === 404 ? 502 : status,
   });
   if (status === 401 || status === 403) err.code = "AI_KEY_INVALID";
   else if (status === 402) err.code = "AI_QUOTA_EXCEEDED";
+  else if (status === 404) err.code = "AI_MODEL_NOT_FOUND";
   else if (status === 429) err.code = "AI_RATE_LIMITED";
   else if (status >= 500) err.code = "AI_PROVIDER_UNAVAILABLE";
   else err.code = "AI_PROVIDER_ERROR";

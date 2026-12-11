@@ -4155,11 +4155,12 @@ function authUrl(url) {
 }
 
 function friendlyErrorMessage(error, fallback = "操作失败") {
-  const message = typeof error === "string" ? error : error?.message || fallback;
+  const message = typeof error === "string" ? error : error?.message || error?.error || fallback;
   const code = error?.code || "";
   const aiProvider = aiProviderDisplayName();
   if (code === "AI_KEY_MISSING") return message || "AI API Key 尚未配置。请在 .env 文件或系统环境变量中配置 API Key 后重启网盘服务。";
   if (code === "AI_KEY_INVALID") return `${aiProvider} API Key 无效或没有权限。请检查 Key 是否复制完整、对应模型是否已开通后重试。`;
+  if (code === "AI_MODEL_NOT_FOUND") return `${aiProvider} 模型不存在或尚未开通。请检查对应模型 ID 是否正确、是否已在厂商控制台开通该模型后重试。`;
   if (code === "AI_QUOTA_EXCEEDED") return `${aiProvider} 额度或余额不足，当前无法继续调用 AI。请充值或调整账号额度后再试。`;
   if (code === "AI_RATE_LIMITED") return `AI 请求太频繁，${aiProvider} 暂时限流了。请稍等一会儿再发送。`;
   if (code === "AI_TIMEOUT") return "AI 响应超时，可能是当前问题内容较多或网络较慢。请稍后重试，或把问题拆短一点。";
@@ -4228,11 +4229,11 @@ async function api(url, options = {}) {
     }
     let fallback = (data && data.error) || "操作失败";
     if (String(url).includes("/api/ai/chat")) {
-      if (response.status === 404) {
+      if (response.status === 404 && !data?.code && !data?.error) {
         fallback = "AI 接口还没生效，请重启网盘服务后再试。";
       } else if (!data) {
         fallback = "AI 接口返回异常，请确认网盘服务已重启并且 AI API Key 已生效。";
-      } else if (response.status >= 500) {
+      } else if (response.status >= 500 && !data?.code && !data?.error) {
         fallback = `AI 服务暂时处理失败，请稍后重试；如果连续失败，请检查网络、${aiProviderDisplayName()} 状态和服务日志。`;
       }
     }

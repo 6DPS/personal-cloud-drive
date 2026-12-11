@@ -4400,10 +4400,11 @@ async function callDeepSeekOnce({ apiMessages }) {
     if (!response.ok) {
       const detail = data?.error?.message || data?.message || raw || "DeepSeek API 调用失败";
       const providerError = Object.assign(new Error(`DeepSeek API 调用失败：${detail}`), {
-        status: response.status >= 500 ? 502 : response.status,
+        status: response.status >= 500 || response.status === 404 ? 502 : response.status,
       });
       if (response.status === 401 || response.status === 403) providerError.code = "AI_KEY_INVALID";
       else if (response.status === 402) providerError.code = "AI_QUOTA_EXCEEDED";
+      else if (response.status === 404) providerError.code = "AI_MODEL_NOT_FOUND";
       else if (response.status === 429) providerError.code = "AI_RATE_LIMITED";
       else if (response.status >= 500) providerError.code = "AI_PROVIDER_UNAVAILABLE";
       logAiProviderIssue("chat-completions", {
@@ -4489,10 +4490,11 @@ async function callDeepSeekOfficialWebSearch({ mode, context, messages }) {
     if (!response.ok) {
       const detail = data?.error?.message || data?.message || raw || "DeepSeek 官方联网搜索调用失败";
       const providerError = Object.assign(new Error(`DeepSeek 官方联网搜索调用失败：${detail}`), {
-        status: response.status >= 500 ? 502 : response.status,
+        status: response.status >= 500 || response.status === 404 ? 502 : response.status,
       });
       if (response.status === 401 || response.status === 403) providerError.code = "AI_KEY_INVALID";
       else if (response.status === 402) providerError.code = "AI_QUOTA_EXCEEDED";
+      else if (response.status === 404) providerError.code = "AI_MODEL_NOT_FOUND";
       else if (response.status === 429) providerError.code = "AI_RATE_LIMITED";
       else if (response.status >= 500) providerError.code = "AI_PROVIDER_UNAVAILABLE";
       logAiProviderIssue("anthropic-web-search", {
@@ -7737,7 +7739,10 @@ app.post("/api/ai/summarize-doc", requireAuth, async (req, res, next) => {
           providerLabel,
         });
       } catch (sumErr) {
-        return res.status(sumErr?.status || 502).json({ error: sumErr?.message || `${providerLabel} API 调用失败` });
+        return res.status(sumErr?.status || 502).json({
+          error: sumErr?.message || `${providerLabel} API 调用失败`,
+          ...(sumErr?.code ? { code: sumErr.code } : {}),
+        });
       }
     }
   } catch (err) {
