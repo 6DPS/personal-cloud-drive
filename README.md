@@ -137,7 +137,7 @@ flowchart TB
 #### 1. 获取代码（内置国内免外网极速通道）
 ```bash
 # 国内网络免外网极速克隆（推荐，无需开启 VPN）：
-git clone https://gh-proxy.com/https://github.com/6DPS/personal-cloud-drive.git
+git clone https://ghfast.top/https://github.com/6DPS/personal-cloud-drive.git
 cd personal-cloud-drive
 
 # 或使用 GitHub 官方源克隆：

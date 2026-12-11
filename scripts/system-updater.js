@@ -19,12 +19,31 @@ const PACKAGE_JSON_PATH = path.join(ROOT, "package.json");
 const REPO_OWNER = "6DPS";
 const REPO_NAME = "personal-cloud-drive";
 
-// 国内高可用 GitHub 加速镜像列表（优先健康稳定节点）
+// 国内多运营商/多 CDN 高可用 GitHub 加速镜像池（2026 实测通过 RAW + 完整 ZIP + SHA 归档校验）
+// 按独立运营商与不同线路交叉排列，确保单家节点/单条运营商线路故障时秒级无感切换
 const MIRROR_PREFIXES = [
   "https://ghfast.top/",
-  "https://gh-proxy.com/",
-  "", // 直接官方通道（作为兜底）
+  "https://gh-proxy.org/",
+  "https://edgeone.gh-proxy.org/", // 腾讯 EdgeOne 国内优化线路
+  "https://ghproxy.vip/",          // 独立镜像源
+  "https://hk.gh-proxy.org/",      // 香港低延迟线路
+  "https://tvv.tw/",               // 独立亚太镜像源
+  "https://ghfile.geekertao.top/", // 独立镜像源
+  "https://gh-proxy.com/",         // Anycast 备用线路
+  "",                              // GitHub 官方直连（兜底）
 ];
+
+function getConfiguredMirrors() {
+  const custom = String(process.env.OTA_MIRROR_PREFIX || process.env.GITHUB_MIRROR_URL || "").trim();
+  const list = [];
+  if (custom && /^https?:\/\//i.test(custom)) {
+    list.push(custom.endsWith("/") ? custom : `${custom}/`);
+  }
+  for (const m of MIRROR_PREFIXES) {
+    if (!list.includes(m)) list.push(m);
+  }
+  return list;
+}
 
 function getLocalVersion() {
   try {
@@ -63,13 +82,20 @@ const MAX_DOWNLOAD_BYTES = 150 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 let updateInProgress = false;
 
-function fetchUrlBuffer(url, timeoutMs = 15000, redirectsLeft = MAX_REDIRECTS, deadlineMs = 0) {
+function fetchUrlBuffer(url, timeoutMs = 15000, redirectsLeft = MAX_REDIRECTS, deadlineMs = 0, options = {}) {
   return new Promise((resolve, reject) => {
     const deadline = deadlineMs || (Date.now() + timeoutMs);
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) {
       return reject(new Error(`请求总耗时超时 (${timeoutMs}ms)`));
     }
+    const signal = options?.signal || null;
+    if (signal?.aborted) {
+      return reject(new Error("请求已取消"));
+    }
+    const idleTimeoutMs = Number(options?.idleTimeoutMs) > 0
+      ? Math.min(Number(options.idleTimeoutMs), remainingMs)
+      : 0;
 
     let parsed;
     try {
@@ -85,25 +111,54 @@ function fetchUrlBuffer(url, timeoutMs = 15000, redirectsLeft = MAX_REDIRECTS, d
     const client = isHttps ? https : http;
     let settled = false;
     let req = null;
+    let idleTimer = null;
+
+    const cleanup = () => {
+      clearTimeout(hardTimer);
+      if (idleTimer) clearTimeout(idleTimer);
+      if (signal && onAbort) {
+        try { signal.removeEventListener("abort", onAbort); } catch {}
+      }
+    };
 
     const finishResolve = (buf) => {
       if (settled) return;
       settled = true;
-      clearTimeout(hardTimer);
+      cleanup();
       resolve(buf);
     };
     const finishReject = (err) => {
       if (settled) return;
       settled = true;
-      clearTimeout(hardTimer);
+      cleanup();
       reject(err);
     };
+
+    const resetIdleTimer = () => {
+      if (!idleTimeoutMs || settled) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        try { req?.destroy(); } catch {}
+        finishReject(new Error(`下载连接无响应超时 (${idleTimeoutMs}ms)`));
+      }, idleTimeoutMs);
+      idleTimer.unref?.();
+    };
+
+    const onAbort = () => {
+      try { req?.destroy(); } catch {}
+      finishReject(new Error("请求已取消"));
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
 
     const hardTimer = setTimeout(() => {
       try { req?.destroy(); } catch {}
       finishReject(new Error(`请求总耗时超时 (${timeoutMs}ms)`));
     }, remainingMs);
     hardTimer.unref?.();
+
+    resetIdleTimer();
 
     req = client.get(
       parsed.href,
@@ -112,23 +167,24 @@ function fetchUrlBuffer(url, timeoutMs = 15000, redirectsLeft = MAX_REDIRECTS, d
           "User-Agent": "DPSir-ZhiYunPan-Updater/1.0",
           Accept: "*/*",
         },
-        timeout: remainingMs,
+        timeout: idleTimeoutMs || remainingMs,
       },
       (res) => {
+        resetIdleTimer();
         // 自动跟随 301 / 302 重定向（限制最大深度，共享总截止时间）
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           res.resume();
           if (redirectsLeft <= 0) {
             return finishReject(new Error("重定向次数过多"));
           }
-          clearTimeout(hardTimer);
+          cleanup();
           let nextUrl;
           try {
             nextUrl = new URL(res.headers.location, parsed.href).href;
           } catch {
             return finishReject(new Error("无效的重定向地址"));
           }
-          return fetchUrlBuffer(nextUrl, timeoutMs, redirectsLeft - 1, deadline)
+          return fetchUrlBuffer(nextUrl, timeoutMs, redirectsLeft - 1, deadline, options)
             .then(finishResolve)
             .catch(finishReject);
         }
@@ -142,6 +198,7 @@ function fetchUrlBuffer(url, timeoutMs = 15000, redirectsLeft = MAX_REDIRECTS, d
         let receivedBytes = 0;
         res.on("data", (chunk) => {
           if (settled) return;
+          resetIdleTimer();
           receivedBytes += chunk.length;
           if (receivedBytes > MAX_DOWNLOAD_BYTES) {
             try { req.destroy(); } catch {}
@@ -157,7 +214,7 @@ function fetchUrlBuffer(url, timeoutMs = 15000, redirectsLeft = MAX_REDIRECTS, d
 
     req.on("timeout", () => {
       try { req.destroy(); } catch {}
-      finishReject(new Error(`请求超时 (${timeoutMs}ms)`));
+      finishReject(new Error(`请求超时 (${idleTimeoutMs || timeoutMs}ms)`));
     });
 
     req.on("error", finishReject);
@@ -209,12 +266,13 @@ async function fetchPackageViaGitHubApi(timeoutMs = 3500) {
 async function checkUpdate() {
   const currentVersion = getLocalVersion();
   const candidates = [];
+  const mirrors = getConfiguredMirrors();
 
   // 并发探测所有镜像节点的 raw package.json，同时探测 GitHub API 与 jsDelivr CDN 防止单通道超时或旧缓存覆盖新版
-  const mirrorProbes = MIRROR_PREFIXES.map(async (prefix) => {
+  const mirrorProbes = mirrors.map(async (prefix) => {
     const startedAt = Date.now();
     const targetUrl = `${prefix}https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/main/package.json?_t=${Date.now()}`;
-    const buf = await fetchUrlBuffer(targetUrl, 7000);
+    const buf = await fetchUrlBuffer(targetUrl, 8000, MAX_REDIRECTS, 0, { idleTimeoutMs: 6000 });
     const pkg = JSON.parse(buf.toString("utf8"));
     if (!pkg || !pkg.version) throw new Error("Invalid package.json");
     return { prefix, pkg, elapsedMs: Date.now() - startedAt, viaApi: false };
@@ -224,11 +282,14 @@ async function checkUpdate() {
     const startedAt = Date.now();
     const buf = await fetchUrlBuffer(
       `https://cdn.jsdelivr.net/gh/${REPO_OWNER}/${REPO_NAME}@main/package.json?_t=${Date.now()}`,
-      7000
+      8000,
+      MAX_REDIRECTS,
+      0,
+      { idleTimeoutMs: 6000 }
     );
     const pkg = JSON.parse(buf.toString("utf8"));
     if (!pkg || !pkg.version) throw new Error("Invalid jsDelivr package.json");
-    return { prefix: "https://ghfast.top/", pkg, elapsedMs: Date.now() - startedAt, viaApi: true };
+    return { prefix: mirrors[0], pkg, elapsedMs: Date.now() - startedAt, viaApi: true };
   })();
 
   const commitShaPromise = fetchLatestCommitSha(6000);
@@ -280,9 +341,21 @@ async function checkUpdate() {
 
   const winner = candidates[0];
   const latestPkg = winner.pkg;
-  const successfulMirror = winner.prefix;
   const latestVersion = latestPkg.version;
   const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
+
+  // 汇总本次探测中实际可达的下载镜像（按响应速度排序），避免 jsDelivr/API 胜出时盲选不可达镜像
+  const healthyMirrors = candidates
+    .filter((c) => !c.viaApi)
+    .sort((a, b) => {
+      const cmp = compareSemver(b.pkg.version, a.pkg.version);
+      if (cmp !== 0) return cmp;
+      return a.elapsedMs - b.elapsedMs;
+    })
+    .map((c) => c.prefix)
+    .filter((p, idx, arr) => arr.indexOf(p) === idx);
+
+  const successfulMirror = healthyMirrors.length > 0 ? healthyMirrors[0] : winner.prefix;
 
   // 动态读取并清洗 package.json 中的更新日志，防止远端异常数据撑爆页面
   const remoteChangelog = sanitizeChangelogList(latestPkg.changelog);
@@ -319,6 +392,7 @@ async function checkUpdate() {
     currentChangelog,
     downloadUrl,
     mirrorPrefix: successfulMirror,
+    healthyMirrors,
     mirrorUsed: mirrorDisplay,
   };
 }
@@ -579,8 +653,94 @@ async function extractZipAtomically(zip, subFolder, targetRoot = ROOT, options =
   return { updatedCount, skippedCount };
 }
 
+async function downloadVerifiedZipFromMirror(prefix, archivePath, targetVersion, fetchFn, signal) {
+  const url = `${prefix}https://github.com/${REPO_OWNER}/${REPO_NAME}/${archivePath}`;
+  // 总耗时放宽至 45 秒适配低速宽带，但单次无数据停滞超过 10 秒立即快切，绝不卡死在失效节点
+  const candidateBuf = await fetchFn(url, 45000, MAX_REDIRECTS, 0, {
+    idleTimeoutMs: 10000,
+    signal,
+  });
+  if (!candidateBuf || candidateBuf.length <= 20000) {
+    const err = new Error("返回更新包体积异常");
+    err.isStaleOrInvalid = true;
+    throw err;
+  }
+
+  const loadedZip = await JSZip.loadAsync(candidateBuf);
+  const rootPrefixMatch = Object.keys(loadedZip.files).find((f) => f.includes("/"));
+  const folderPrefix = rootPrefixMatch ? rootPrefixMatch.split("/")[0] : "";
+  const pkgEntry = loadedZip.files[folderPrefix ? `${folderPrefix}/package.json` : "package.json"];
+  if (pkgEntry) {
+    const zipPkg = JSON.parse(await pkgEntry.async("string"));
+    if (zipPkg?.version && targetVersion && compareSemver(zipPkg.version, targetVersion) < 0) {
+      const err = new Error(`镜像缓存仍停留在 v${zipPkg.version}`);
+      err.isStaleOrInvalid = true;
+      throw err;
+    }
+  }
+
+  return { zipBuffer: candidateBuf, zip: loadedZip, subFolder: folderPrefix, mirror: prefix };
+}
+
+async function downloadUpdateArchive({ orderedMirrors, archivePaths, latestVersion, onProgress, fetchFn = fetchUrlBuffer }) {
+  const deadMirrors = new Set();
+  const failureLogs = [];
+  const WAVE_SIZE = 2;
+
+  for (const archivePath of archivePaths) {
+    const activeMirrors = orderedMirrors.filter((m) => !deadMirrors.has(m));
+    for (let i = 0; i < activeMirrors.length; i += WAVE_SIZE) {
+      const wave = activeMirrors.slice(i, i + WAVE_SIZE);
+      if (onProgress) onProgress("正在下载更新包...");
+
+      const controller = new AbortController();
+      const waveErrors = [];
+      let winner = null;
+
+      await new Promise((resolve) => {
+        let pending = wave.length;
+        for (const prefix of wave) {
+          const mirrorName = prefix ? prefix.replace(/^https?:\/\//i, "").replace(/\/+$/, "") : "GitHub Official";
+          downloadVerifiedZipFromMirror(prefix, archivePath, latestVersion, fetchFn, controller.signal)
+            .then((result) => {
+              if (!winner) {
+                winner = result;
+                controller.abort();
+                resolve();
+              }
+            })
+            .catch((err) => {
+              if (!winner) {
+                if (!err?.isStaleOrInvalid && !/HTTP 404/i.test(String(err?.message || ""))) {
+                  deadMirrors.add(prefix);
+                }
+                waveErrors.push(`${mirrorName}: ${err?.message || "下载失败"}`);
+              }
+              pending -= 1;
+              if (pending === 0 && !winner) {
+                resolve();
+              }
+            });
+        }
+      });
+
+      if (winner) {
+        return winner;
+      }
+      failureLogs.push(...waveErrors);
+    }
+  }
+
+  if (failureLogs.length > 0) {
+    console.warn("[Updater] All OTA download channels failed:", failureLogs.slice(0, 8).join(" | "));
+  }
+  const err = new Error("更新包下载失败，已尝试全部国内加速线路与官方通道，请检查网络连接或防火墙设置后重试");
+  err.channelErrors = failureLogs;
+  throw err;
+}
+
 /**
- * 执行在线热更新 (并发锁 -> 下载 zip -> 校验版本 -> 原子覆盖+失败回滚 -> 守护进程平滑重启)
+ * 执行在线热更新 (并发锁 -> 多镜像双路竞速下载 zip -> 校验版本 -> 原子覆盖+失败回滚 -> 守护进程平滑重启)
  */
 async function applyUpdate(onProgress = null) {
   if (updateInProgress) {
@@ -596,20 +756,19 @@ async function applyUpdate(onProgress = null) {
       throw new Error(check.error || "获取更新信息失败");
     }
 
-    let zipBuffer = null;
-    let zip = null;
-    let subFolder = "";
-    let lastErr = null;
-
-    // 优先尝试刚才探测胜出的最快镜像，若异常或遇到旧版本缓存则依次自动切换节点
+    // 优先使用本次探测中实际可达且速度最快的镜像列表，再依次拼接其余备用镜像与官方直连
+    const configuredMirrors = getConfiguredMirrors();
     const bestPrefix = (check.mirrorPrefix !== undefined)
       ? check.mirrorPrefix
       : (check.mirrorUsed === "GitHub Official" ? "" : (check.mirrorUsed || ""));
+    const healthyList = Array.isArray(check.healthyMirrors) ? check.healthyMirrors : [];
 
-    const orderedMirrors = [
-      bestPrefix,
-      ...MIRROR_PREFIXES.filter((m) => m !== bestPrefix),
-    ];
+    const orderedMirrors = [];
+    for (const m of [bestPrefix, ...healthyList, ...configuredMirrors]) {
+      if (typeof m === "string" && !orderedMirrors.includes(m)) {
+        orderedMirrors.push(m);
+      }
+    }
 
     const archivePaths = [];
     if (check.commitSha) {
@@ -617,38 +776,13 @@ async function applyUpdate(onProgress = null) {
     }
     archivePaths.push("archive/refs/heads/main.zip");
 
-    for (const archivePath of archivePaths) {
-      for (const prefix of orderedMirrors) {
-        const mirrorName = prefix ? prefix.replace("https://", "").replace("/", "") : "官方通道";
-        const url = `${prefix}https://github.com/${REPO_OWNER}/${REPO_NAME}/${archivePath}`;
-        try {
-          if (onProgress) onProgress("正在下载更新包...");
-          // 单节点硬性总耗时上限 20 秒，避免慢速滴水线路长期卡死
-          const candidateBuf = await fetchUrlBuffer(url, 20000);
-          if (!candidateBuf || candidateBuf.length <= 20000) continue;
-
-          const loadedZip = await JSZip.loadAsync(candidateBuf);
-          const rootPrefixMatch = Object.keys(loadedZip.files).find((f) => f.includes("/"));
-          const folderPrefix = rootPrefixMatch ? rootPrefixMatch.split("/")[0] : "";
-          const pkgEntry = loadedZip.files[folderPrefix ? `${folderPrefix}/package.json` : "package.json"];
-          if (pkgEntry) {
-            const zipPkg = JSON.parse(await pkgEntry.async("string"));
-            if (zipPkg?.version && compareSemver(zipPkg.version, check.latestVersion) < 0) {
-              lastErr = new Error("当前更新通道版本尚未同步，正在自动切换其他通道");
-              continue;
-            }
-          }
-
-          zipBuffer = candidateBuf;
-          zip = loadedZip;
-          subFolder = folderPrefix;
-          break;
-        } catch (err) {
-          lastErr = err;
-        }
-      }
-      if (zip) break;
-    }
+    const downloaded = await downloadUpdateArchive({
+      orderedMirrors,
+      archivePaths,
+      latestVersion: check.latestVersion,
+      onProgress,
+    });
+    const { zipBuffer, zip, subFolder } = downloaded;
 
     if (!zipBuffer || !zip || zipBuffer.length < 20000) {
       throw new Error("更新包下载失败，请检查网络连接后重试");
@@ -714,6 +848,9 @@ module.exports = {
   _internal: {
     fetchUrlBuffer,
     extractZipAtomically,
+    downloadUpdateArchive,
+    getConfiguredMirrors,
+    MIRROR_PREFIXES,
     isUpdateInProgress: () => updateInProgress,
   },
 };

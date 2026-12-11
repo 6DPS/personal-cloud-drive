@@ -1,10 +1,10 @@
 {
   "name": "personal-cloud-drive",
-  "version": "1.4.15",
+  "version": "1.4.16",
   "changelog": [
-    "修复 AI 接口上游 404 报错误判与详情丢失问题：将上游模型不存在/未开通的 404 精准映射为 AI_MODEL_NOT_FOUND（HTTP 502），避免误报「AI 接口还没生效，请重启网盘服务」，同时修复前端错误解析漏读 data.error 字段的问题，使火山方舟及所有厂商报错均准确可读",
-    "更新月之暗面 Kimi 官方默认模型配置：将已下线的 moonshot-v1-auto 升级为现役 kimi-k3.1-pro，内置 Kimi-K3.1-Pro / Kimi-K3.1-Pro-极速版 / Kimi-K3 开箱下拉列表，并兼容海外版 api.moonshot.ai 端点识别",
-    "火山方舟（ARK_API_KEY）全套配置与 9 模型逻辑保持零改动，其余系统功能完全不变"
+    "全面加固 OTA 在线热更新稳定性：扩充至 8 个跨运营商/多 CDN 国内实测高速镜像（含腾讯 EdgeOne、香港线路及多个独立镜像源）与官方直连共 9 通道，并支持通过 OTA_MIRROR_PREFIX 自定义企业/私有镜像",
+    "升级双路并发竞速下载与智能熔断机制：下载总限时放宽至 45 秒以兼容慢速宽带，新增 10 秒无响应闲置快切与失活节点自动跳过，避免在单条异常线路卡死导致更新失败",
+    "火山方舟、单厂商 AI 与网盘所有既有业务功能完全保持不变"
   ],
   "private": true,
   "description": "DPSir 个人私有智云盘 (Personal Cloud Drive) - 核心服务与依赖配置",
