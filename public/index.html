@@ -43,8 +43,8 @@
         } catch (e) {}
       })();
     </script>
-    <link rel="stylesheet" href="/styles.css?v=20261209_v1414" />
-    <link rel="stylesheet" href="/theme-dark.css?v=20261209_v1414" />
+    <link rel="stylesheet" href="/styles.css?v=20261214_v1418" />
+    <link rel="stylesheet" href="/theme-dark.css?v=20261214_v1418" />
   </head>
   <body>
     <!-- 全局自动更新提醒浮动卡片 (后台静默检测到新版本时自动浮现) -->
@@ -1166,6 +1166,13 @@
             <strong id="selectionCount">已选择 0 项</strong>
             <div id="normalSelectionActions">
               <button id="selectAllBtn" class="ghost">全选</button>
+              <button id="bulkAiCompareBtn" class="ai-compare-btn" type="button" disabled title="勾选 2~8 个文件即可发起 AI 横向对比分析">
+                <svg class="btn-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3l1.8 4.8L18.6 9.6l-4.8 1.8L12 16.2l-1.8-4.8-4.8-1.8 4.8-1.8L12 3z"/>
+                  <path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z"/>
+                </svg>
+                <span class="btn-text">AI 对比分析</span>
+              </button>
               <button id="bulkStarBtn" class="ghost" title="批量星标或取消星标">⭐ 设为星标</button>
               <button id="bulkDownloadBtn" class="ghost">下载</button>
               <button id="bulkShareBtn" class="ghost" title="批量公开分享选中的项目">🔗 分享</button>
@@ -1705,7 +1712,7 @@
     <script src="/vendor/dompurify/purify.min.js"></script>
     <script src="/vendor/katex/katex.min.js"></script>
     <script src="/vendor/katex/contrib/auto-render.min.js"></script>
-    <script src="/app.js?v=20261209_v1414"></script>
+    <script src="/app.js?v=20261214_v1418"></script>
     <script src="/login-fx.js"></script>
   </body>
 </html>

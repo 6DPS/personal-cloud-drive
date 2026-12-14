@@ -14759,3 +14759,273 @@ html[data-theme="dark"] .changelog-ver-badge {
 .folder-combobox-option:active:not(:disabled) {
   transform: none !important;
 }
+
+/* ============================================================================
+   v1.4.18 多文件横向对比分析 & 胶囊风格顶部多选操作栏
+   ============================================================================ */
+.selection-bar {
+  border-radius: 999px !important;
+  padding: 8px 12px 8px 20px;
+  min-height: 50px;
+  border: 1px solid rgba(20, 115, 230, 0.22);
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 8px 24px rgba(18, 43, 86, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  transition: border-color 180ms ease, box-shadow 180ms ease, background-color 180ms ease;
+}
+
+.selection-bar #selectionCount {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #163056;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.selection-bar > div {
+  align-items: center;
+  gap: 7px;
+}
+
+.selection-bar button {
+  border-radius: 999px !important;
+}
+
+@media (max-width: 900px) {
+  .selection-bar {
+    border-radius: 24px !important;
+    padding: 10px 14px;
+    flex-wrap: wrap;
+  }
+}
+
+.drive-view.ai-drawer-docked.ai-content-compact .selection-bar,
+.drive-view.ai-drawer-docked.ai-content-tight .selection-bar {
+  border-radius: 24px !important;
+  padding: 10px 14px;
+  flex-wrap: wrap;
+}
+
+.ai-compare-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 15px;
+  border-radius: 999px !important;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: linear-gradient(135deg, #2563eb 0%, #0ea5e9 55%, #06b6d4 100%);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(14, 165, 233, 0.28);
+  transition: filter 160ms ease, box-shadow 160ms ease, background-color 160ms ease, color 160ms ease, border-color 160ms ease;
+}
+
+.ai-compare-btn:hover:not(:disabled) {
+  filter: brightness(1.06);
+  box-shadow: 0 6px 18px rgba(14, 165, 233, 0.38);
+}
+
+.ai-compare-btn:active:not(:disabled) {
+  filter: brightness(0.98);
+}
+
+.ai-compare-btn:disabled {
+  background: rgba(148, 163, 184, 0.14);
+  color: #94a3b8;
+  border-color: rgba(148, 163, 184, 0.24);
+  box-shadow: none;
+  cursor: not-allowed;
+  filter: none;
+}
+
+/* 多文件对比抽屉上下文芯片栏 */
+.ai-context-card[data-mode="multi"] {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 16px;
+  background: linear-gradient(135deg, rgba(239, 246, 255, 0.92), rgba(236, 254, 255, 0.92));
+  border: 1px solid rgba(14, 165, 233, 0.22);
+}
+
+.ai-multi-ctx-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: #1e40af;
+}
+
+.ai-multi-ctx-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+}
+
+.ai-multi-ctx-hint {
+  color: #64748b;
+  font-size: 11.5px;
+}
+
+.ai-multi-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 86px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.ai-multi-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 3px 8px 3px 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.96);
+  border: 1px solid rgba(37, 99, 235, 0.18);
+  color: #1e293b;
+  font-size: 12px;
+  line-height: 1.35;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+}
+
+.ai-multi-chip-idx {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #2563eb, #0ea5e9);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.ai-multi-chip-name {
+  max-width: 185px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.ai-multi-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-left: 1px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.16);
+  color: #64748b;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.ai-multi-chip-remove:hover {
+  background: rgba(239, 68, 68, 0.14);
+  color: #dc2626;
+}
+
+/* 多文件对比空态图标 */
+.ai-empty-emblem.multi-mode {
+  background: linear-gradient(135deg, #2563eb 0%, #0ea5e9 55%, #06b6d4 100%);
+  color: #ffffff;
+  box-shadow: 0 10px 24px rgba(14, 165, 233, 0.28);
+}
+
+/* 多文件读取透明回执条 */
+.ai-read-receipt {
+  margin: 6px 0 10px;
+  padding: 8px 11px;
+  border-radius: 12px;
+  border: 1px solid rgba(16, 185, 129, 0.24);
+  background: rgba(236, 253, 245, 0.85);
+  font-size: 12px;
+  color: #065f46;
+}
+
+.ai-read-receipt.has-warning {
+  border-color: rgba(245, 158, 11, 0.28);
+  background: rgba(255, 251, 235, 0.9);
+  color: #92400e;
+}
+
+.ai-read-receipt-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+
+.ai-read-receipt-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.ai-read-receipt-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.86);
+  border: 1px solid rgba(16, 185, 129, 0.2);
+  color: #0f5132;
+  font-size: 11.5px;
+}
+
+.ai-read-receipt-pill.status-sampled {
+  border-color: rgba(245, 158, 11, 0.3);
+  color: #92400e;
+}
+
+.ai-read-receipt-pill.status-unreadable,
+.ai-read-receipt-pill.status-ocr_timeout {
+  border-color: rgba(239, 68, 68, 0.28);
+  color: #991b1b;
+}
+
+.ai-read-receipt-pill-name {
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 历史会话列表中的多文件对比徽章 */
+.ai-history-card-badge.multi {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #0369a1;
+  background: rgba(14, 165, 233, 0.14);
+  border: 1px solid rgba(14, 165, 233, 0.24);
+  white-space: nowrap;
+  flex-shrink: 0;
+}

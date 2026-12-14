@@ -332,8 +332,10 @@ app.use(
 );
 
 const defaultJsonParser = express.json({ limit: "1mb" });
+const aiSessionsJsonParser = express.json({ limit: "25mb" });
 app.use((req, res, next) => {
-  if (req.path.replace(/\/+$/, "") === "/api/user/avatar") return next();
+  const normalizedPath = req.path.replace(/\/+$/, "");
+  if (normalizedPath === "/api/user/avatar" || normalizedPath === "/api/ai/sessions") return next();
   return defaultJsonParser(req, res, next);
 });
 app.use((req, res, next) => {
@@ -871,20 +873,20 @@ function userAiSessionsFile(userId) {
 function sanitizeAiSessionsPayload(rawList) {
   if (!Array.isArray(rawList)) return [];
   const cleaned = [];
+  const seenIds = new Set();
   for (const item of rawList) {
-    if (cleaned.length >= 50) break;
     if (!item || typeof item !== "object") continue;
     const id = String(item.id || "").trim().slice(0, 80);
-    if (!id) continue;
+    if (!id || seenIds.has(id)) continue;
+    seenIds.add(id);
     const rawMessages = Array.isArray(item.messages) ? item.messages : [];
     const messages = [];
     for (const m of rawMessages) {
-      if (messages.length >= 100) break;
       if (!m || typeof m !== "object") continue;
       const role = m.role === "user" || m.role === "assistant" ? m.role : "";
       if (!role) continue;
-      const text = String(m.text || "").slice(0, 24000);
-      const reasoning = m.reasoning ? String(m.reasoning).slice(0, 16000) : "";
+      const text = String(m.text || "").slice(0, 48000);
+      const reasoning = m.reasoning ? String(m.reasoning).slice(0, 24000) : "";
       const results = Array.isArray(m.results)
         ? m.results.slice(0, 20).map((r) => (r && typeof r === "object" ? {
             name: String(r.name || "").slice(0, 260),
@@ -895,6 +897,18 @@ function sanitizeAiSessionsPayload(rawList) {
             matchReason: r.matchReason ? String(r.matchReason).slice(0, 200) : "",
           } : null)).filter(Boolean)
         : [];
+      const multiDocs = Array.isArray(m.multiDocs)
+        ? m.multiDocs.slice(0, 8).map((d, idx) => (d && typeof d === "object" ? {
+            index: Number.isFinite(Number(d.index)) ? Number(d.index) : idx + 1,
+            name: String(d.name || "").slice(0, 260),
+            path: String(d.path || "").slice(0, 500),
+            size: Number.isFinite(Number(d.size)) ? Number(d.size) : 0,
+            status: String(d.status || "full").slice(0, 32),
+            charsRead: Number.isFinite(Number(d.charsRead)) ? Number(d.charsRead) : 0,
+            totalChars: Number.isFinite(Number(d.totalChars)) ? Number(d.totalChars) : 0,
+            note: String(d.note || "").slice(0, 200),
+          } : null)).filter(Boolean)
+        : null;
       const webSearch = m.webSearch && typeof m.webSearch === "object"
         ? {
             enabled: Boolean(m.webSearch.enabled),
@@ -917,12 +931,22 @@ function sanitizeAiSessionsPayload(rawList) {
         text,
         reasoning,
         results,
+        multiDocs,
         model: m.model ? String(m.model).slice(0, 120) : "",
         modelLabel: m.modelLabel ? String(m.modelLabel).slice(0, 120) : "",
         thinking: Boolean(m.thinking),
         webSearch,
       });
     }
+    const multiItems = Array.isArray(item.multiItems)
+      ? item.multiItems.slice(0, 8).map((mi) => (mi && typeof mi === "object" && mi.path ? {
+          path: String(mi.path || "").slice(0, 500),
+          name: String(mi.name || "").slice(0, 260),
+          displayName: String(mi.displayName || mi.name || "").slice(0, 260),
+          size: Number.isFinite(Number(mi.size)) ? Number(mi.size) : 0,
+          type: "file",
+        } : null)).filter(Boolean)
+      : [];
     cleaned.push({
       id,
       title: String(item.title || "新对话").trim().slice(0, 80) || "新对话",
@@ -930,9 +954,12 @@ function sanitizeAiSessionsPayload(rawList) {
       updatedAt: Number(item.updatedAt || Date.now()),
       mode: String(item.mode || "global").slice(0, 32),
       scopeType: String(item.scopeType || item.mode || "global").slice(0, 32),
-      scopeKey: String(item.scopeKey || "global").slice(0, 520),
+      scopeKey: String(item.scopeKey || "global").slice(0, 2400),
+      parentScopeKey: String(item.parentScopeKey || "").slice(0, 520),
+      parentScopePath: String(item.parentScopePath || "").slice(0, 500),
       targetLabel: String(item.targetLabel || "全局资料库").slice(0, 260),
       itemPath: String(item.itemPath || "").slice(0, 500),
+      multiItems,
       customTitle: Boolean(item.customTitle),
       messages,
     });
@@ -4268,6 +4295,298 @@ async function buildAiItemContext(req, itemPath, prompt) {
   return { context: lines.join("\n"), results: [], item };
 }
 
+const AI_MULTI_MIN_FILES = 2;
+const AI_MULTI_MAX_FILES = 8;
+const AI_MULTI_CONCURRENCY = 3;
+const AI_MULTI_OCR_TIMEOUT_MS = 12000;
+const AI_MULTI_LONG_CONTEXT_BUDGET = 90000;
+const AI_MULTI_STD_CONTEXT_BUDGET = 48000;
+const AI_MULTI_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif"]);
+
+function isLongContextAiModel(modelId = "") {
+  const provider = String(AI_CONFIG?.provider || "").toLowerCase();
+  if (["ark", "moonshot", "gemini", "anthropic"].includes(provider)) return true;
+  const candidate = String(modelId || AI_CONFIG?.model || "").toLowerCase();
+  return /deepseek|kimi|doubao|glm-5|claude|gemini|qwen-max|qwen-long|gpt-4o|gpt-5/.test(candidate);
+}
+
+function allocateMultiFileBudgets(lengths, totalBudget) {
+  const n = lengths.length;
+  const allocated = new Array(n).fill(0);
+  const remainingIndices = new Set();
+  for (let i = 0; i < n; i++) {
+    if (lengths[i] > 0) remainingIndices.add(i);
+  }
+  let remainingBudget = Math.max(0, Number(totalBudget) || 0);
+  while (remainingIndices.size > 0 && remainingBudget > 0) {
+    const share = Math.floor(remainingBudget / remainingIndices.size);
+    if (share <= 0) break;
+    let settledAny = false;
+    for (const idx of [...remainingIndices]) {
+      if (lengths[idx] <= share) {
+        allocated[idx] = lengths[idx];
+        remainingBudget -= lengths[idx];
+        remainingIndices.delete(idx);
+        settledAny = true;
+      }
+    }
+    if (!settledAny) {
+      const finalShare = Math.floor(remainingBudget / remainingIndices.size);
+      for (const idx of remainingIndices) {
+        allocated[idx] = finalShare;
+      }
+      remainingBudget = 0;
+      break;
+    }
+  }
+  return allocated;
+}
+
+function normalizeMultiDocText(rawText = "") {
+  return String(rawText || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function sampleMultiDocToBudget(text, budget, promptKeywords = []) {
+  if (!text || text.length <= budget) {
+    return { text: text || "", sampled: false };
+  }
+  if (budget < 600) {
+    return { text: `${text.slice(0, Math.max(0, budget))}...`, sampled: true };
+  }
+  const headLen = Math.floor(budget * 0.65);
+  const tailLen = Math.floor(budget * 0.20);
+  const midLen = Math.max(200, budget - headLen - tailLen);
+  const headPart = text.slice(0, headLen).trimEnd();
+  const tailStart = Math.max(headLen, text.length - tailLen);
+  const tailPart = text.slice(tailStart).trimStart();
+
+  let midPart = "";
+  const middleSpan = text.slice(headLen, tailStart);
+  if (middleSpan.length > 0) {
+    if (middleSpan.length <= midLen) {
+      midPart = middleSpan.trim();
+    } else {
+      let bestOffset = Math.floor((middleSpan.length - midLen) / 2);
+      const validKeywords = (promptKeywords || [])
+        .map((k) => String(k || "").trim().toLowerCase())
+        .filter((k) => k.length >= 2)
+        .slice(0, 12);
+      if (validKeywords.length) {
+        const lowerMiddle = middleSpan.toLowerCase();
+        const step = Math.max(200, Math.floor(midLen / 2));
+        let bestScore = -1;
+        for (let pos = 0; pos <= middleSpan.length - midLen; pos += step) {
+          const slice = lowerMiddle.slice(pos, pos + midLen);
+          let score = 0;
+          for (const kw of validKeywords) {
+            if (slice.includes(kw)) score += 1;
+          }
+          if (score > bestScore) {
+            bestScore = score;
+            bestOffset = pos;
+          }
+        }
+      }
+      midPart = middleSpan.slice(bestOffset, bestOffset + midLen).trim();
+    }
+  }
+
+  const parts = [headPart];
+  if (midPart) {
+    parts.push("\n\n[... 以上为文档前半部分，此处按预算省略部分中间段落，以下为高相关/中间节选 ...]\n\n" + midPart);
+  }
+  if (tailPart) {
+    parts.push("\n\n[... 以下为文档末尾核心结论部分 ...]\n\n" + tailPart);
+  }
+  return { text: parts.join(""), sampled: true };
+}
+
+async function runWithConcurrency(items, concurrency, worker) {
+  const results = new Array(items.length);
+  let cursor = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < items.length) {
+        const idx = cursor++;
+        results[idx] = await worker(items[idx], idx);
+      }
+    })
+  );
+  return results;
+}
+
+async function extractSingleMultiDocContent(target, stat) {
+  const ext = path.extname(target).toLowerCase();
+  if ([".xlsx", ".xls"].includes(ext)) {
+    const md = formatSpreadsheetForAi(target);
+    if (md && md.trim()) {
+      return { text: normalizeMultiDocText(md), ocrTimeout: false };
+    }
+  }
+  if (AI_MULTI_IMAGE_EXTS.has(ext)) {
+    let timer = null;
+    try {
+      const ocrResult = await Promise.race([
+        extractImageOcrText(target, stat).then((text) => ({ timedOut: false, text })),
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve({ timedOut: true, text: "" }), AI_MULTI_OCR_TIMEOUT_MS);
+        }),
+      ]);
+      if (ocrResult.timedOut) {
+        return { text: "", ocrTimeout: true };
+      }
+      return { text: normalizeMultiDocText(ocrResult.text || ""), ocrTimeout: false };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  const content = await extractSearchableContent(target, stat);
+  return { text: normalizeMultiDocText(content || ""), ocrTimeout: false };
+}
+
+async function buildAiMultiContext(req, rawPaths, prompt, requestedModelId = "") {
+  if (!Array.isArray(rawPaths)) {
+    throw Object.assign(new Error("请选择要进行横向对比分析的多个文件"), { status: 400 });
+  }
+  const seen = new Set();
+  const normalizedPaths = [];
+  for (const raw of rawPaths) {
+    const rel = normalizeRelative(String(raw || ""));
+    if (!rel || seen.has(rel)) continue;
+    seen.add(rel);
+    normalizedPaths.push(rel);
+  }
+  if (normalizedPaths.length < AI_MULTI_MIN_FILES) {
+    throw Object.assign(new Error(`请至少选择 ${AI_MULTI_MIN_FILES} 个文件进行多文件横向对比分析`), { status: 400 });
+  }
+  if (normalizedPaths.length > AI_MULTI_MAX_FILES) {
+    throw Object.assign(new Error(`单次最多支持同时对比 ${AI_MULTI_MAX_FILES} 个文件，请适当精简选中文件`), { status: 400 });
+  }
+
+  const userId = req.user?.id || currentUserId();
+  const validatedEntries = [];
+  for (let i = 0; i < normalizedPaths.length; i++) {
+    const rel = normalizedPaths[i];
+    rejectHiddenDrivePath(rel);
+    ensureFolderAccess(req, parentWebPath(rel), true);
+    const target = resolveDrivePathForUser(userId, rel);
+    await assertRealDriveBoundary(userId, target);
+    let lstat;
+    try {
+      lstat = await fsp.lstat(target);
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        throw Object.assign(new Error(`选中的文件不存在或已被移除：${path.basename(rel)}`), { status: 404 });
+      }
+      throw err;
+    }
+    if (lstat.isSymbolicLink()) {
+      throw Object.assign(new Error(`出于安全限制，不支持读取符号链接文件：${path.basename(rel)}`), { status: 403 });
+    }
+    if (lstat.isDirectory()) {
+      throw Object.assign(new Error("多文件对比分析仅支持勾选文件，请取消勾选文件夹后重试"), { status: 400 });
+    }
+    validatedEntries.push({
+      index: i + 1,
+      rel,
+      target,
+      stat: lstat,
+      item: aiItemForPath(rel, lstat),
+    });
+  }
+
+  const extractedList = await runWithConcurrency(validatedEntries, AI_MULTI_CONCURRENCY, async (entry) => {
+    try {
+      const extracted = await extractSingleMultiDocContent(entry.target, entry.stat);
+      return { ...entry, rawText: extracted.text, ocrTimeout: extracted.ocrTimeout };
+    } catch (err) {
+      console.warn("多文件对比内容提取失败：", entry.rel, err.message);
+      return { ...entry, rawText: "", ocrTimeout: false };
+    }
+  });
+
+  const totalBudget = isLongContextAiModel(requestedModelId)
+    ? AI_MULTI_LONG_CONTEXT_BUDGET
+    : AI_MULTI_STD_CONTEXT_BUDGET;
+  const budgets = allocateMultiFileBudgets(
+    extractedList.map((e) => e.rawText.length),
+    totalBudget
+  );
+  const promptKeywords = [
+    ...aiPromptSearchTerms(prompt),
+    ...aiPromptContentTerms(prompt),
+  ];
+
+  const multiDocs = [];
+  const docBlocks = [];
+  let readableCount = 0;
+
+  for (let i = 0; i < extractedList.length; i++) {
+    const entry = extractedList[i];
+    const totalChars = entry.rawText.length;
+    const budget = budgets[i] || 0;
+    const sizeKb = entry.stat.size >= 1024
+      ? `${(entry.stat.size / 1024).toFixed(1)} KB`
+      : `${entry.stat.size} B`;
+    let status = "full";
+    let note = "";
+    let finalText = "";
+
+    if (entry.ocrTimeout) {
+      status = "ocr_timeout";
+      note = "图片 OCR 识别超时，已跳过正文提取";
+    } else if (!totalChars) {
+      status = "unreadable";
+      note = "暂无法提取正文（可能为扫描件、音视频或二进制文件）";
+    } else {
+      readableCount += 1;
+      const sampledResult = sampleMultiDocToBudget(entry.rawText, budget, promptKeywords);
+      finalText = sampledResult.text;
+      if (sampledResult.sampled) {
+        status = "sampled";
+        note = `全文共 ${totalChars} 字，已按预算智能节选约 ${finalText.length} 字（含首部/相关段落/尾部）`;
+      } else {
+        status = "full";
+        note = `全文完整读取（共 ${totalChars} 字）`;
+      }
+    }
+
+    multiDocs.push({
+      index: entry.index,
+      name: entry.item.displayName || entry.item.name,
+      path: entry.item.path,
+      size: entry.stat.size,
+      status,
+      charsRead: finalText.length,
+      totalChars,
+      note,
+    });
+
+    const header = `=== [文档 ${entry.index}] ${entry.item.displayName || entry.item.name}（路径：${entry.item.path} | 大小：${sizeKb} | 修改时间：${entry.stat.mtime.toISOString()} | 读取状态：${note}）===`;
+    const body = finalText || `（该文档${note}，请勿编造其正文内容，仅可参考文件名与基础属性。）`;
+    docBlocks.push(`${header}\n${body}\n=== [文档 ${entry.index} 结束] ===`);
+  }
+
+  const overviewLines = [
+    `本次多文件横向对比共选中 ${multiDocs.length} 份文件，成功提取正文 ${readableCount} 份：`,
+    ...multiDocs.map((d) => `- [文档 ${d.index}] ${d.name}（${d.note}）`),
+    "",
+    ...docBlocks,
+  ];
+
+  return {
+    context: overviewLines.join("\n"),
+    results: validatedEntries.map((e) => e.item),
+    multiDocs,
+  };
+}
+
 function normalizeAiMessages(input, prompt) {
   const source = Array.isArray(input) ? input : [];
   const messages = source
@@ -5192,7 +5511,7 @@ app.get("/api/ai/sessions", requireAuth, async (req, res, next) => {
   }
 });
 
-app.put("/api/ai/sessions", requireAuth, async (req, res, next) => {
+app.put("/api/ai/sessions", requireAuth, aiSessionsJsonParser, async (req, res, next) => {
   res.setHeader("Cache-Control", "no-store");
   try {
     const userId = req.user.id;
@@ -5506,7 +5825,7 @@ app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
   let messagesCount = 0;
   let contextChars = 0;
   try {
-    mode = req.body.mode === "item" ? "item" : "global";
+    mode = req.body.mode === "item" ? "item" : (req.body.mode === "multi" ? "multi" : "global");
     const prompt = normalizeSearchText(req.body.prompt || "");
     promptChars = prompt.length;
     if (!prompt) {
@@ -5517,7 +5836,9 @@ app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
     const contextStartedAt = Date.now();
     const contextData = mode === "item"
       ? await buildAiItemContext(req, targetPath, prompt)
-      : await buildAiGlobalContext(req, prompt, targetPath);
+      : (mode === "multi"
+        ? await buildAiMultiContext(req, req.body.paths, prompt, req.body.model || "")
+        : await buildAiGlobalContext(req, prompt, targetPath));
     contextMs = Date.now() - contextStartedAt;
     contextChars = String(contextData.context || "").length;
     const messages = normalizeAiMessages(req.body.messages, prompt);
@@ -5542,7 +5863,9 @@ app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
     const reasoning = aiResponse.reasoning || "";
     const results = mode === "global"
       ? extractAiResultCards(text, reasoning, contextData.results || [], prompt)
-      : (contextData.results?.length ? extractAiResultCards(text, reasoning, contextData.results, prompt) : []);
+      : (mode === "multi"
+        ? []
+        : (contextData.results?.length ? extractAiResultCards(text, reasoning, contextData.results, prompt) : []));
     const totalMs = Date.now() - requestStartedAt;
     if (totalMs >= 8000 || contextMs >= 3000 || aiMs >= 8000) {
       logAiTiming("request-timing", {
@@ -5562,6 +5885,7 @@ app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
       text,
       reasoning: aiResponse.reasoning || "",
       results,
+      ...(Array.isArray(contextData.multiDocs) ? { multiDocs: contextData.multiDocs } : {}),
       model: aiResponse.model || AI_CONFIG.model,
       modelLabel: aiResponse.modelLabel || AI_CONFIG.modelLabel,
       provider: aiResponse.provider || AI_CONFIG.provider,

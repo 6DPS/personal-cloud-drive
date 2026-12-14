@@ -70,6 +70,8 @@ const state = {
   aiDrawer: {
     mode: "global",
     item: null,
+    multiItems: [],
+    parentScopePath: "",
     messages: [],
     model: "reasoner",
     key: "",
@@ -110,6 +112,7 @@ const AI_STOP_SQUARE_SVG = '<svg class="stop-icon" viewBox="0 0 24 24" width="13
 
 const starredNavBtn = $("#starredNavBtn");
 const sidebarStarredCount = $("#sidebarStarredCount");
+const bulkAiCompareBtn = $("#bulkAiCompareBtn");
 const bulkStarBtn = $("#bulkStarBtn");
 const fileGrid = $("#fileGrid");
 const browseToolsGroup = $("#browseToolsGroup");
@@ -658,10 +661,44 @@ function openAiGlobalSearchPlaceholder() {
   }
 }
 
+const AI_MULTI_MIN_FILES = 2;
+const AI_MULTI_MAX_FILES = 8;
+
+function normalizeAiMultiItems(items = []) {
+  if (!Array.isArray(items)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const raw of items) {
+    if (!raw || typeof raw !== "object") continue;
+    if (raw.type === "folder") continue;
+    const p = String(raw.path || "").trim();
+    if (!p || seen.has(p)) continue;
+    seen.add(p);
+    out.push({
+      path: p,
+      name: String(raw.name || p.split("/").pop() || ""),
+      displayName: String(raw.displayName || raw.name || p.split("/").pop() || ""),
+      size: Number.isFinite(Number(raw.size)) ? Number(raw.size) : 0,
+      type: "file",
+    });
+    if (out.length >= AI_MULTI_MAX_FILES) break;
+  }
+  return out;
+}
+
+function buildAiMultiScopeKey(items = []) {
+  const normalized = normalizeAiMultiItems(items);
+  const paths = normalized.map((it) => it.path).sort((a, b) => a.localeCompare(b));
+  return `multi:${paths.join("|")}`;
+}
+
 function aiInitialMessages(mode, item = null) {
   const currentScope = getCurrentAiScope();
   let targetLabel = "全部文件";
-  if (currentScope.type === "item") {
+  if (currentScope.type === "multi") {
+    const count = (currentScope.multiItems || []).length;
+    targetLabel = count ? `已选中的 ${count} 份文档进行横向对比分析` : "选中的多份文档进行横向对比分析";
+  } else if (currentScope.type === "item") {
     targetLabel = `当前文件“${currentScope.label}”`;
   } else if (currentScope.type === "folder") {
     targetLabel = `当前文件夹“${currentScope.label}”`;
@@ -673,8 +710,12 @@ function aiInitialMessages(mode, item = null) {
   }];
 }
 
-function aiConversationKey(mode = state.aiDrawer.mode, item = state.aiDrawer.item, scopePath = state.path) {
+function aiConversationKey(mode = state.aiDrawer.mode, item = state.aiDrawer.item, scopePath = state.path, multiItems = state.aiDrawer.multiItems) {
   const ownerId = getAiSessionOwnerId();
+  if (mode === "multi") {
+    const multiKey = buildAiMultiScopeKey(multiItems);
+    return ownerId ? `${ownerId}::${multiKey}` : multiKey;
+  }
   const targetPath = mode === "item" ? item?.path || "" : (state.aiDrawer?.forceGlobal ? "" : scopePath || "");
   return ownerId ? `${ownerId}::${mode}:${targetPath}` : `${mode}:${targetPath}`;
 }
@@ -688,7 +729,9 @@ function cloneAiMessages(messages = []) {
       text: message.text,
       reasoning: message.reasoning || "",
       results: Array.isArray(message.results) ? message.results.map((item) => ({ ...item })) : [],
+      multiDocs: Array.isArray(message.multiDocs) ? message.multiDocs.map((doc) => ({ ...doc })) : null,
       model: message.model,
+      modelLabel: message.modelLabel || "",
       thinking: message.thinking,
       webSearch: message.webSearch
         ? {
@@ -914,6 +957,10 @@ function aiModelModeLabel() {
 
 function aiPendingText(prompt, mode, webSearchEnabled = false) {
   const text = String(prompt || "");
+  if (mode === "multi") {
+    const count = (state.aiDrawer?.multiItems || []).length;
+    return `正在并发读取选中的 ${count || "多"} 份文档并分配上下文预算，请稍等...`;
+  }
   if (mode === "item") {
     if (/总结|摘要|概括|重点|提纲/.test(text)) return "正在读取文件并提炼重点，请稍等...";
     if (/分析|原因|对比|建议|评价/.test(text)) return "正在结合文件内容分析，请稍等...";
@@ -960,17 +1007,21 @@ function clearAiPendingTimers(pendingMessage) {
 function scheduleAiPendingStages(pendingMessage, prompt, mode, webSearchEnabled) {
   clearAiPendingTimers(pendingMessage);
   const timers = [];
-  const nextStageText = mode === "item"
-    ? (webSearchEnabled ? "上下文已整理，正在结合文件内容并准备联网检索，请稍等..." : "上下文已整理，正在读取文件内容，请稍等...")
-    : (webSearchEnabled ? "上下文已整理，正在准备联网检索，请稍等..." : "上下文已整理，正在请求 AI 处理，请稍等...");
+  const nextStageText = mode === "multi"
+    ? (webSearchEnabled ? "多份文档内容已解析完毕，正在准备联网检索并横向对比推理，请稍等..." : "多份文档内容已解析完毕，正在进行横向对比推理，请稍等...")
+    : (mode === "item"
+      ? (webSearchEnabled ? "上下文已整理，正在结合文件内容并准备联网检索，请稍等..." : "上下文已整理，正在读取文件内容，请稍等...")
+      : (webSearchEnabled ? "上下文已整理，正在准备联网检索，请稍等..." : "上下文已整理，正在请求 AI 处理，请稍等..."));
   timers.push(window.setTimeout(() => {
     updateAiPendingMessage(pendingMessage, nextStageText);
   }, AI_PENDING_CONTEXT_DELAY_MS));
   timers.push(window.setTimeout(() => {
     if (!state.aiDrawer.messages.includes(pendingMessage) || !pendingMessage.pending) return;
-    const slowText = mode === "item"
-      ? "AI 仍在处理当前文件，可能是内容较多，请稍等..."
-      : "AI 仍在整理当前范围，可能是资料较多，请稍等...";
+    const slowText = mode === "multi"
+      ? "对比文档内容较丰富，AI 正在深度整理对比表格与结论，请稍等..."
+      : (mode === "item"
+        ? "AI 仍在处理当前文件，可能是内容较多，请稍等..."
+        : "AI 仍在整理当前范围，可能是资料较多，请稍等...");
     updateAiPendingMessage(pendingMessage, slowText);
   }, AI_PENDING_LONG_DELAY_MS));
   pendingMessage.pendingStageTimers = timers;
@@ -980,6 +1031,8 @@ function aiDrawerSnapshot() {
   return {
     mode: state.aiDrawer.mode,
     item: state.aiDrawer.item,
+    multiItems: normalizeAiMultiItems(state.aiDrawer.multiItems),
+    parentScopePath: state.aiDrawer.parentScopePath || "",
     key: state.aiDrawer.key,
   };
 }
@@ -1024,11 +1077,20 @@ function readLocalAiSessionsForOwner(ownerId) {
 function writeLocalAiSessionsForOwner(ownerId, sessions) {
   const key = getAiSessionsStorageKey(ownerId);
   if (!key) return;
+  const fullList = Array.isArray(sessions) ? sessions : [];
   try {
-    const trimmed = Array.isArray(sessions) ? sessions.slice(0, 50) : [];
-    localStorage.setItem(key, JSON.stringify(trimmed));
+    localStorage.setItem(key, JSON.stringify(fullList));
   } catch (err) {
-    console.warn("Failed to save AI sessions to localStorage:", err);
+    // 若浏览器 localStorage 触及 5MB 配额，仅对本地镜像降级缓存；服务端永久保留全部完整记录，绝不自动删除！
+    try {
+      localStorage.setItem(key, JSON.stringify(fullList.slice(0, 30)));
+    } catch {
+      try {
+        localStorage.setItem(key, JSON.stringify(fullList.slice(0, 10)));
+      } catch {
+        console.warn("Failed to cache AI sessions mirror in localStorage:", err);
+      }
+    }
   }
 }
 
@@ -1038,6 +1100,7 @@ function loadStoredAiSessions() {
   if (state.aiSessionsOwnerId === ownerId && Array.isArray(state.aiSessionsCache)) {
     return state.aiSessionsCache.map((s) => ({
       ...s,
+      multiItems: Array.isArray(s.multiItems) ? s.multiItems.map((mi) => ({ ...mi })) : [],
       messages: Array.isArray(s.messages) ? cloneAiMessages(s.messages) : [],
     }));
   }
@@ -1046,6 +1109,7 @@ function loadStoredAiSessions() {
   state.aiSessionsCache = localList;
   return localList.map((s) => ({
     ...s,
+    multiItems: Array.isArray(s.multiItems) ? s.multiItems.map((mi) => ({ ...mi })) : [],
     messages: Array.isArray(s.messages) ? cloneAiMessages(s.messages) : [],
   }));
 }
@@ -1053,7 +1117,8 @@ function loadStoredAiSessions() {
 function syncAiSessionsToServer(ownerId, sessions, { immediate = false } = {}) {
   if (!ownerId || !sessionToken()) return;
   const epochAtSchedule = aiAccountEpoch;
-  const payload = Array.isArray(sessions) ? sessions.slice(0, 50) : [];
+  // 完整同步全部会话至服务端持久化文件（严禁截断或自动删除任何历史记录）
+  const payload = Array.isArray(sessions) ? sessions : [];
   const runPut = () => {
     if (epochAtSchedule !== aiAccountEpoch || getAiSessionOwnerId() !== ownerId) return;
     api("/api/ai/sessions", {
@@ -1080,11 +1145,11 @@ function syncAiSessionsToServer(ownerId, sessions, { immediate = false } = {}) {
 function saveStoredAiSessions(sessions, { immediate = false } = {}) {
   const ownerId = getAiSessionOwnerId();
   if (!ownerId) return;
-  const trimmed = Array.isArray(sessions) ? sessions.slice(0, 50) : [];
+  const fullList = Array.isArray(sessions) ? sessions : [];
   state.aiSessionsOwnerId = ownerId;
-  state.aiSessionsCache = trimmed;
-  writeLocalAiSessionsForOwner(ownerId, trimmed);
-  syncAiSessionsToServer(ownerId, trimmed, { immediate });
+  state.aiSessionsCache = fullList;
+  writeLocalAiSessionsForOwner(ownerId, fullList);
+  syncAiSessionsToServer(ownerId, fullList, { immediate });
 }
 
 async function hydrateUserAiSessionsFromServer() {
@@ -1096,10 +1161,23 @@ async function hydrateUserAiSessionsFromServer() {
     if (reqEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== ownerId) return;
     if (data?.ownerId && String(data.ownerId).toLowerCase() !== ownerId) return;
     const serverSessions = Array.isArray(data?.sessions) ? data.sessions : [];
+    // 若在拉取完成前内存中已产生新会话，按 id 合并并优先保留服务端完整历史，避免任何覆盖丢失
+    const mergedMap = new Map();
+    for (const s of serverSessions) {
+      if (s?.id) mergedMap.set(s.id, s);
+    }
+    if (state.aiSessionsOwnerId === ownerId && Array.isArray(state.aiSessionsCache)) {
+      for (const localSess of state.aiSessionsCache) {
+        if (localSess?.id && !mergedMap.has(localSess.id)) {
+          mergedMap.set(localSess.id, localSess);
+        }
+      }
+    }
+    const merged = Array.from(mergedMap.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     state.aiSessionsOwnerId = ownerId;
-    state.aiSessionsCache = serverSessions;
+    state.aiSessionsCache = merged;
     state.aiSessionsLoaded = true;
-    writeLocalAiSessionsForOwner(ownerId, serverSessions);
+    writeLocalAiSessionsForOwner(ownerId, merged);
     if (aiHistoryPanel && !aiHistoryPanel.classList.contains("hidden")) {
       renderAiHistoryPanel();
     }
@@ -1149,6 +1227,8 @@ function resetAllAiStateForAccountSwitch({ skipArchive = false, clearLocalOwner 
   state.aiDrawer = {
     mode: "global",
     item: null,
+    multiItems: [],
+    parentScopePath: "",
     messages: [],
     model: state.aiDrawer?.model || "reasoner",
     key: "",
@@ -1194,12 +1274,34 @@ function formatAiSessionTime(ts) {
 function getSessionScopeKey(session) {
   if (!session) return "global";
   if (session.scopeKey) return session.scopeKey;
+  if (session.scopeType === "multi" || session.mode === "multi") {
+    return buildAiMultiScopeKey(session.multiItems || []);
+  }
   if (session.mode === "item") return `item:${session.itemPath || session.targetLabel}`;
   if (session.mode === "folder") return `folder:${session.itemPath || session.targetLabel}`;
   return "global";
 }
 
 function getCurrentAiScope() {
+  if (state.aiDrawer.mode === "multi") {
+    const multiItems = normalizeAiMultiItems(state.aiDrawer.multiItems);
+    const parentPath = String(state.aiDrawer.parentScopePath || "").trim();
+    const parentScopeKey = parentPath ? `folder:${parentPath}` : "global";
+    const firstLabel = multiItems[0] ? (multiItems[0].displayName || multiItems[0].name) : "";
+    const label = multiItems.length
+      ? `${firstLabel} 等 ${multiItems.length} 份文档`
+      : "多文件对比";
+    return {
+      type: "multi",
+      key: buildAiMultiScopeKey(multiItems),
+      label,
+      itemPath: parentPath,
+      parentScopeKey,
+      parentScopePath: parentPath,
+      multiItems,
+    };
+  }
+
   const isItem = state.aiDrawer.mode === "item" && Boolean(state.aiDrawer.item);
   if (isItem) {
     const item = state.aiDrawer.item;
@@ -1241,14 +1343,61 @@ function getCurrentAiScope() {
   };
 }
 
+function doesSessionBelongToHistoryView(session, currentScope) {
+  if (!session || !currentScope) return false;
+  const sessionKey = getSessionScopeKey(session);
+  const isMultiSess = session.scopeType === "multi" || session.mode === "multi";
+  if (currentScope.type === "multi") {
+    if (sessionKey === currentScope.key) return true;
+    if (isMultiSess) {
+      const targetParent = currentScope.parentScopeKey || "global";
+      const sessParent = session.parentScopeKey || (session.parentScopePath ? `folder:${session.parentScopePath}` : "global");
+      return sessParent === targetParent;
+    }
+    return false;
+  }
+  if (currentScope.type === "item") {
+    return sessionKey === currentScope.key;
+  }
+  if (currentScope.type === "folder") {
+    if (sessionKey === currentScope.key) return true;
+    if (isMultiSess) {
+      const sessParent = session.parentScopeKey || (session.parentScopePath ? `folder:${session.parentScopePath}` : "global");
+      return sessParent === currentScope.key || (currentScope.itemPath && session.parentScopePath === currentScope.itemPath);
+    }
+    return false;
+  }
+  // global root view: include global sessions + multi-file sessions initiated at root/global
+  if (sessionKey === "global") return true;
+  if (isMultiSess) {
+    const sessParent = session.parentScopeKey || (session.parentScopePath ? `folder:${session.parentScopePath}` : "global");
+    return sessParent === "global";
+  }
+  return false;
+}
+
 function syncCurrentAiSessionScope() {
   const currentScope = getCurrentAiScope();
   const sessions = loadStoredAiSessions();
+  const loadedUserMsgs = (state.aiDrawer.messages || []).filter((m) => m.role === "user" && m.text && !m.pending);
+  if (!loadedUserMsgs.length) {
+    // 空白新会话（例如刷新后首次打开）绝不绑定到旧历史 ID，避免新提问覆盖历史记录
+    state.currentAiSessionId = null;
+    return;
+  }
+  const firstLoadedText = loadedUserMsgs[0].text.trim();
   const activeSess = sessions.find((s) => s.id === state.currentAiSessionId);
   const activeScopeKey = activeSess ? getSessionScopeKey(activeSess) : null;
-  if (activeScopeKey !== currentScope.key) {
-    const latestForScope = sessions.find((s) => getSessionScopeKey(s) === currentScope.key);
-    state.currentAiSessionId = latestForScope ? latestForScope.id : null;
+  const activeFirstUser = activeSess
+    ? (activeSess.messages || []).find((m) => m.role === "user" && m.text)?.text?.trim() || ""
+    : "";
+  if (activeScopeKey !== currentScope.key || activeFirstUser !== firstLoadedText) {
+    const matched = sessions.find((s) => {
+      if (getSessionScopeKey(s) !== currentScope.key) return false;
+      const firstUser = (s.messages || []).find((m) => m.role === "user" && m.text)?.text?.trim() || "";
+      return firstUser === firstLoadedText;
+    });
+    state.currentAiSessionId = matched ? matched.id : null;
   }
 }
 
@@ -1283,10 +1432,14 @@ function archiveCurrentAiSession({ immediate = false } = {}) {
   if (existingIdx >= 0) {
     sessions[existingIdx].messages = validMessages;
     sessions[existingIdx].updatedAt = now;
+    sessions[existingIdx].mode = scope.type;
     sessions[existingIdx].scopeKey = scope.key;
     sessions[existingIdx].scopeType = scope.type;
+    sessions[existingIdx].parentScopeKey = scope.parentScopeKey || "";
+    sessions[existingIdx].parentScopePath = scope.parentScopePath || "";
     sessions[existingIdx].targetLabel = scope.label;
     sessions[existingIdx].itemPath = scope.itemPath;
+    sessions[existingIdx].multiItems = scope.type === "multi" ? normalizeAiMultiItems(scope.multiItems) : [];
     if (!sessions[existingIdx].customTitle && (!sessions[existingIdx].title || sessions[existingIdx].title === "新对话")) {
       sessions[existingIdx].title = sessionTitle;
     }
@@ -1301,8 +1454,11 @@ function archiveCurrentAiSession({ immediate = false } = {}) {
       mode: scope.type,
       scopeType: scope.type,
       scopeKey: scope.key,
+      parentScopeKey: scope.parentScopeKey || "",
+      parentScopePath: scope.parentScopePath || "",
       targetLabel: scope.label,
       itemPath: scope.itemPath,
+      multiItems: scope.type === "multi" ? normalizeAiMultiItems(scope.multiItems) : [],
       messages: validMessages,
     });
   }
@@ -1355,11 +1511,13 @@ function renderAiHistoryPanel() {
   const currentScope = getCurrentAiScope();
   const allSessions = loadStoredAiSessions();
 
-  // STRICT ISOLATION: Only show sessions belonging to the CURRENT scope!
-  const sessions = allSessions.filter((s) => getSessionScopeKey(s) === currentScope.key);
+  // STRICT ISOLATION: Show sessions matching current scope (plus multi-file comparisons launched under this folder/global)
+  const sessions = allSessions.filter((s) => doesSessionBelongToHistoryView(s, currentScope));
 
   if (aiHistoryTitleText) {
-    if (currentScope.type === "item") {
+    if (currentScope.type === "multi") {
+      aiHistoryTitleText.textContent = "多文件对比历史";
+    } else if (currentScope.type === "item") {
       aiHistoryTitleText.textContent = `文件历史 (${currentScope.label})`;
     } else if (currentScope.type === "folder") {
       aiHistoryTitleText.textContent = `文件夹历史 (${currentScope.label})`;
@@ -1370,7 +1528,9 @@ function renderAiHistoryPanel() {
   }
 
   if (aiClearAllHistoryBtn) {
-    if (currentScope.type === "item") {
+    if (currentScope.type === "multi") {
+      aiClearAllHistoryBtn.textContent = "清空本组对比记录";
+    } else if (currentScope.type === "item") {
       aiClearAllHistoryBtn.textContent = "清空本文件记录";
     } else if (currentScope.type === "folder") {
       aiClearAllHistoryBtn.textContent = "清空本文件夹记录";
@@ -1384,12 +1544,14 @@ function renderAiHistoryPanel() {
   }
 
   if (!sessions.length) {
-    const typeLabel = currentScope.type === "item" ? "文件" : (currentScope.type === "folder" ? "文件夹" : "全库问答");
+    const typeLabel = currentScope.type === "multi"
+      ? "多文件对比"
+      : (currentScope.type === "item" ? "文件" : (currentScope.type === "folder" ? "文件夹" : "全库问答"));
     aiHistoryList.innerHTML = `
       <div class="ai-history-empty">
         <div class="ai-history-empty-icon">💬</div>
         <div class="ai-history-empty-text">当前${typeLabel}暂无历史记录</div>
-        <p class="ai-history-empty-hint">发送提问或开启新对话时将自动归档在此</p>
+        <p class="ai-history-empty-hint">发送提问或开启新对话时将自动归档在此，记录永久保留直至您手动删除</p>
       </div>
     `;
     return;
@@ -1398,9 +1560,16 @@ function renderAiHistoryPanel() {
   aiHistoryList.innerHTML = "";
   sessions.forEach((session) => {
     const isCurrent = session.id === state.currentAiSessionId;
+    const isMultiSession = session.scopeType === "multi" || session.mode === "multi";
+    const multiDocCount = Array.isArray(session.multiItems) ? session.multiItems.length : 0;
+    const multiFileNamesTitle = isMultiSession && multiDocCount
+      ? session.multiItems.map((mi, idx) => `[${idx + 1}] ${mi.displayName || mi.name}`).join("、")
+      : "";
     const timeStr = formatAiSessionTime(session.updatedAt);
     const turnCount = (session.messages || []).filter((m) => m.role === "user").length;
-    const scopeBadgeLabel = session.targetLabel || (currentScope.type === "item" ? currentScope.label : (currentScope.type === "folder" ? `文件夹: ${currentScope.label}` : "全局资料库"));
+    const scopeBadgeLabel = isMultiSession
+      ? (multiFileNamesTitle || session.targetLabel || "多文件对比")
+      : (session.targetLabel || (currentScope.type === "item" ? currentScope.label : (currentScope.type === "folder" ? `文件夹: ${currentScope.label}` : "全局资料库")));
 
     const card = document.createElement("div");
     card.className = `ai-history-card${isCurrent ? " active" : ""}`;
@@ -1410,6 +1579,7 @@ function renderAiHistoryPanel() {
       <div class="ai-history-card-header">
         <div class="ai-history-card-title-row">
           <strong class="ai-history-card-title" title="${escapeHtml(session.title)} (双击或点击铅笔可修改名称)">${escapeHtml(session.title)}</strong>
+          ${isMultiSession ? `<span class="ai-history-card-badge multi" title="${escapeHtml(multiFileNamesTitle)}">多文件对比${multiDocCount ? ` · ${multiDocCount} 份` : ""}</span>` : ""}
           ${isCurrent ? '<span class="ai-history-card-badge current">当前</span>' : ""}
         </div>
         <div class="ai-history-card-actions">
@@ -1427,7 +1597,7 @@ function renderAiHistoryPanel() {
       </div>
       <div class="ai-history-card-meta">
         <span class="ai-history-card-time">${escapeHtml(timeStr)}</span>
-        <span class="ai-history-card-scope">${escapeHtml(scopeBadgeLabel)}</span>
+        <span class="ai-history-card-scope" title="${escapeHtml(scopeBadgeLabel)}">${escapeHtml(scopeBadgeLabel)}</span>
         <span class="ai-history-card-turns">${turnCount} 轮问答</span>
       </div>
     `;
@@ -1507,6 +1677,25 @@ function switchAiSession(sessionId) {
   const target = sessions.find((s) => s.id === sessionId);
   if (!target) return;
 
+  const isMultiTarget = target.scopeType === "multi" || target.mode === "multi";
+  if (isMultiTarget) {
+    const restoredItems = normalizeAiMultiItems(target.multiItems || []);
+    const parentPath = String(target.parentScopePath || target.itemPath || "").trim();
+    state.aiDrawer.mode = "multi";
+    state.aiDrawer.item = null;
+    state.aiDrawer.multiItems = restoredItems;
+    state.aiDrawer.parentScopePath = parentPath;
+    state.aiDrawer.forceGlobal = false;
+    state.aiDrawer.key = aiConversationKey("multi", null, parentPath, restoredItems);
+  } else if (state.aiDrawer.mode === "multi") {
+    // 从多文件对比切回同一目录/全库的普通历史会话
+    state.aiDrawer.mode = "global";
+    state.aiDrawer.item = null;
+    state.aiDrawer.multiItems = [];
+    state.aiDrawer.forceGlobal = getSessionScopeKey(target) === "global" && Boolean(state.path);
+    state.aiDrawer.key = aiConversationKey("global", null, state.path);
+  }
+
   state.currentAiSessionId = target.id;
   state.aiDrawer.messages = cloneAiMessages(target.messages || []);
   saveAiConversation();
@@ -1545,21 +1734,26 @@ async function deleteAiSession(sessionId) {
 async function clearAllAiSessions() {
   const currentScope = getCurrentAiScope();
   let allSessions = loadStoredAiSessions();
-  const targetSessions = allSessions.filter((s) => getSessionScopeKey(s) === currentScope.key);
+  const targetSessions = allSessions.filter((s) => doesSessionBelongToHistoryView(s, currentScope));
 
   if (!targetSessions.length) {
     setStatus("当前范围暂无历史记录可清空");
     return;
   }
 
+  const isMulti = currentScope.type === "multi";
   const isItem = currentScope.type === "item";
   const isFolder = currentScope.type === "folder";
-  const title = isItem ? "清空本文件历史记录" : (isFolder ? "清空本文件夹历史记录" : "清空全库历史会话");
-  const description = isItem
-    ? `确定要清空关于“${currentScope.label}”的 ${targetSessions.length} 条历史会话吗？（其他文件、文件夹与全库历史不受影响）`
-    : (isFolder
-      ? `确定要清空关于“${currentScope.label}”文件夹的 ${targetSessions.length} 条历史会话吗？（其他文件夹、文件与全库历史不受影响）`
-      : `确定要清空全库问答的 ${targetSessions.length} 条历史会话吗？（各文件与各文件夹的历史会话不受影响）`);
+  const title = isMulti
+    ? "清空本组多文件对比历史"
+    : (isItem ? "清空本文件历史记录" : (isFolder ? "清空本文件夹历史记录" : "清空全库历史会话"));
+  const description = isMulti
+    ? `确定要清空当前范围内的 ${targetSessions.length} 条多文件对比历史会话吗？（其他文件夹、单文件与全库历史不受影响）`
+    : (isItem
+      ? `确定要清空关于“${currentScope.label}”的 ${targetSessions.length} 条历史会话吗？（其他文件、文件夹与全库历史不受影响）`
+      : (isFolder
+        ? `确定要清空关于“${currentScope.label}”文件夹的 ${targetSessions.length} 条历史会话吗？（含该目录内的多文件对比记录；其他目录与单文件历史不受影响）`
+        : `确定要清空全库问答的 ${targetSessions.length} 条历史会话吗？（各文件与各文件夹的历史会话不受影响）`));
 
   const confirmed = await openDialog({
     eyebrow: "会话管理",
@@ -1570,17 +1764,18 @@ async function clearAllAiSessions() {
   });
   if (!confirmed) return;
 
-  // STRICT ISOLATION: Only delete sessions matching current scope! Keep all others untouched!
-  allSessions = allSessions.filter((s) => getSessionScopeKey(s) !== currentScope.key);
+  // STRICT ISOLATION: Only delete sessions explicitly shown in current scope view! Keep all others untouched!
+  const targetIdSet = new Set(targetSessions.map((s) => s.id));
+  allSessions = allSessions.filter((s) => !targetIdSet.has(s.id));
 
-  saveStoredAiSessions(allSessions);
+  saveStoredAiSessions(allSessions, { immediate: true });
   state.currentAiSessionId = null;
   state.aiDrawer.messages = aiInitialMessages(state.aiDrawer.mode, state.aiDrawer.item);
   renderAiDrawer();
   renderAiHistoryPanel();
-  const statusMsg = isItem
-    ? "已清空本文件的历史会话记录"
-    : (isFolder ? "已清空本文件夹的历史会话记录" : "已清空全库问答历史记录");
+  const statusMsg = isMulti
+    ? "已清空当前多文件对比历史记录"
+    : (isItem ? "已清空本文件的历史会话记录" : (isFolder ? "已清空本文件夹的历史会话记录" : "已清空全库问答历史记录"));
   setStatus(statusMsg);
 }
 
@@ -1874,6 +2069,7 @@ function getAiDrawerRenderSignature() {
     state.path || "",
     state.aiDrawer.forceGlobal ? "1" : "0",
     state.aiDrawer.item?.path || "",
+    (state.aiDrawer.multiItems || []).map((it) => it.path).join(","),
     state.aiDrawer.returnTo?.key || "",
     msgs.length,
     last?.id || "",
@@ -1897,17 +2093,30 @@ function openAiDrawer(mode = "global", item = null, options = {}) {
   const wasHidden = !aiDrawer || aiDrawer.classList.contains("hidden") || aiDrawer.classList.contains("ai-drawer-preopen");
   const wasClosing = Boolean(aiDrawer?.classList.contains("closing"));
   const previous = options.returnToCurrent ? aiDrawerSnapshot() : null;
-  state.aiDrawer.mode = mode === "item" ? "item" : "global";
-  state.aiDrawer.item = state.aiDrawer.mode === "item" ? item : null;
-  if (!options.preserveForceGlobal) {
-    state.aiDrawer.forceGlobal = false;
+  const resolvedMode = mode === "item" ? "item" : (mode === "multi" ? "multi" : "global");
+  if (!wasHidden && state.aiDrawer.messages?.length) {
+    archiveCurrentAiSession();
+    saveAiConversation();
   }
-  state.aiDrawer.key = aiConversationKey(state.aiDrawer.mode, state.aiDrawer.item, state.path);
-
-  // Synchronize state.currentAiSessionId to match the new scope
-  syncCurrentAiSessionScope();
-
+  state.aiDrawer.mode = resolvedMode;
+  state.aiDrawer.item = resolvedMode === "item" ? item : null;
+  if (resolvedMode === "multi") {
+    state.aiDrawer.multiItems = normalizeAiMultiItems(options.multiItems || state.aiDrawer.multiItems || []);
+    state.aiDrawer.parentScopePath = typeof options.parentScopePath === "string"
+      ? options.parentScopePath
+      : (state.searchActive || state.starredMode || state.categoryMode ? "" : (state.path || ""));
+    state.aiDrawer.forceGlobal = false;
+  } else {
+    state.aiDrawer.multiItems = [];
+    if (!options.preserveForceGlobal) {
+      state.aiDrawer.forceGlobal = false;
+    }
+  }
+  state.aiDrawer.key = aiConversationKey(state.aiDrawer.mode, state.aiDrawer.item, state.path, state.aiDrawer.multiItems);
   state.aiDrawer.messages = loadAiConversation(state.aiDrawer.mode, state.aiDrawer.item, state.aiDrawer.key);
+
+  // Synchronize state.currentAiSessionId AFTER loading messages so a blank fresh chat never overwrites an older session
+  syncCurrentAiSessionScope();
   state.aiDrawer.returnTo = previous?.mode === "global" ? previous : null;
   const nextSig = getAiDrawerRenderSignature();
   if (nextSig !== lastRenderedAiDrawerSig || !aiMessages?.childElementCount) {
@@ -2033,6 +2242,17 @@ function returnToAiGlobalDrawer() {
 }
 
 function handleAiDrawerBackOrSwitch() {
+  if (state.aiDrawer.mode === "multi") {
+    closeAiHistoryPanel();
+    archiveCurrentAiSession();
+    saveAiConversation();
+    if (state.aiDrawer.returnTo) {
+      returnToAiGlobalDrawer();
+    } else {
+      openAiDrawer("global");
+    }
+    return;
+  }
   if (state.aiDrawer.mode === "item" && state.aiDrawer.returnTo) {
     returnToAiGlobalDrawer();
     return;
@@ -2043,8 +2263,8 @@ function handleAiDrawerBackOrSwitch() {
     saveAiConversation();
     state.aiDrawer.forceGlobal = !state.aiDrawer.forceGlobal;
     state.aiDrawer.key = aiConversationKey("global", null, state.path);
-    syncCurrentAiSessionScope();
     state.aiDrawer.messages = loadAiConversation("global", null, state.aiDrawer.key);
+    syncCurrentAiSessionScope();
     renderAiDrawer();
     syncAiPromptSendState();
     const currentScope = getCurrentAiScope();
@@ -2270,6 +2490,70 @@ function openItemFromAi(item) {
 function renderAiContextCard() {
   if (!aiContextCard) return;
   aiContextCard.replaceChildren();
+  if (state.aiDrawer.mode === "multi") {
+    const items = normalizeAiMultiItems(state.aiDrawer.multiItems);
+    if (!items.length) {
+      aiContextCard.classList.add("is-hidden-global");
+      aiContextCard.dataset.mode = "multi";
+      return;
+    }
+    aiContextCard.classList.remove("is-hidden-global");
+    aiContextCard.dataset.mode = "multi";
+    const head = document.createElement("div");
+    head.className = "ai-multi-ctx-head";
+    const headTitle = document.createElement("span");
+    headTitle.className = "ai-multi-ctx-title";
+    headTitle.textContent = `已关联 ${items.length} 份对比文档`;
+    const headHint = document.createElement("span");
+    headHint.className = "ai-multi-ctx-hint";
+    headHint.textContent = `并发精读 · 上限 ${AI_MULTI_MAX_FILES} 份`;
+    head.append(headTitle, headHint);
+
+    const chips = document.createElement("div");
+    chips.className = "ai-multi-chips";
+    items.forEach((doc, idx) => {
+      const chip = document.createElement("span");
+      chip.className = "ai-multi-chip";
+      chip.title = `${doc.displayName || doc.name} (${formatSize(doc.size)})`;
+
+      const num = document.createElement("span");
+      num.className = "ai-multi-chip-idx";
+      num.textContent = String(idx + 1);
+
+      const label = document.createElement("span");
+      label.className = "ai-multi-chip-name";
+      label.textContent = doc.displayName || doc.name;
+
+      chip.append(num, label);
+
+      if (items.length > AI_MULTI_MIN_FILES) {
+        const removeBtn = document.createElement("button");
+        removeBtn.type = "button";
+        removeBtn.className = "ai-multi-chip-remove";
+        removeBtn.setAttribute("aria-label", `移出 ${doc.displayName || doc.name}`);
+        removeBtn.title = "从本次对比中移出此文件";
+        removeBtn.textContent = "×";
+        removeBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (isAiGenerating) return;
+          archiveCurrentAiSession();
+          saveAiConversation();
+          state.aiDrawer.multiItems = items.filter((it) => it.path !== doc.path);
+          state.aiDrawer.key = aiConversationKey("multi", null, state.aiDrawer.parentScopePath, state.aiDrawer.multiItems);
+          state.aiDrawer.messages = loadAiConversation("multi", null, state.aiDrawer.key);
+          syncCurrentAiSessionScope();
+          renderAiDrawer();
+          setStatus(`已移出「${doc.displayName || doc.name}」，当前对比 ${state.aiDrawer.multiItems.length} 份文档`);
+        });
+        chip.append(removeBtn);
+      }
+
+      chips.append(chip);
+    });
+
+    aiContextCard.append(head, chips);
+    return;
+  }
   if (state.aiDrawer.mode === "global") {
     const isFolder = Boolean(state.path) && !state.aiDrawer?.forceGlobal;
     if (!isFolder) {
@@ -2930,6 +3214,36 @@ function createAiMessageBubble(message, index, total, lastCompletedAssistantInde
     meta.innerHTML = `<span class="meta-icon">${metaIcon}</span> ${escapeHtml(message.modelLabel || message.model || aiModelDisplayName())} · ${modeLabel}`;
     bubble.append(meta);
   }
+  if (message.role === "assistant" && Array.isArray(message.multiDocs) && message.multiDocs.length) {
+    const docs = message.multiDocs;
+    const readableCount = docs.filter((d) => d.status === "full" || d.status === "sampled").length;
+    const hasWarning = docs.some((d) => d.status !== "full");
+    const receipt = document.createElement("div");
+    receipt.className = `ai-read-receipt${hasWarning ? " has-warning" : ""}`;
+    const head = document.createElement("div");
+    head.className = "ai-read-receipt-head";
+    head.textContent = `${hasWarning ? "ℹ" : "✓"} 已并发读取 ${readableCount}/${docs.length} 份文档`;
+    const list = document.createElement("div");
+    list.className = "ai-read-receipt-list";
+    docs.forEach((doc, idx) => {
+      const pill = document.createElement("span");
+      const statusCls = doc.status || "full";
+      const statusText = statusCls === "full"
+        ? "全文"
+        : (statusCls === "sampled" ? "智能节选" : (statusCls === "ocr_timeout" ? "OCR超时" : "未提取正文"));
+      pill.className = `ai-read-receipt-pill status-${statusCls}`;
+      pill.title = `[文档 ${doc.index || idx + 1}] ${doc.name} · ${doc.note || statusText}`;
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "ai-read-receipt-pill-name";
+      nameSpan.textContent = `[${doc.index || idx + 1}] ${doc.name}`;
+      const stSpan = document.createElement("span");
+      stSpan.textContent = `· ${statusText}`;
+      pill.append(nameSpan, stSpan);
+      list.append(pill);
+    });
+    receipt.append(head, list);
+    bubble.append(receipt);
+  }
   bubble.append(renderAiMarkdown(message.text, message.reasoning));
   if (message.role === "assistant" && message.webSearch?.sources?.length) {
     bubble.append(renderAiWebSources(message.webSearch.sources));
@@ -2964,19 +3278,24 @@ function getAiVisibleMessages() {
 }
 
 function buildAiEmptyHeroElement() {
+  const isMultiMode = state.aiDrawer.mode === "multi";
   const isItemMode = state.aiDrawer.mode === "item";
   const item = state.aiDrawer.item;
   const currentScope = getCurrentAiScope();
-  const modeKind = isItemMode
-    ? (item?.type === "folder" ? "folder" : "file")
-    : (currentScope.type === "folder" ? "folder" : "global");
+  const modeKind = isMultiMode
+    ? "multi"
+    : (isItemMode
+      ? (item?.type === "folder" ? "folder" : "file")
+      : (currentScope.type === "folder" ? "folder" : "global"));
 
   const hero = document.createElement("div");
   hero.className = "ai-empty-hero";
 
   const emblem = document.createElement("div");
-  emblem.className = `ai-empty-emblem ${modeKind === "folder" ? "folder-mode" : (modeKind === "file" ? "file-mode" : "global-mode")}`;
-  if (modeKind === "folder") {
+  emblem.className = `ai-empty-emblem ${modeKind === "multi" ? "multi-mode" : (modeKind === "folder" ? "folder-mode" : (modeKind === "file" ? "file-mode" : "global-mode"))}`;
+  if (modeKind === "multi") {
+    emblem.innerHTML = '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="11" height="14" rx="2"/><path d="M10 8h9a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-2"/><path d="M7 9h3M7 13h2"/></svg>';
+  } else if (modeKind === "folder") {
     emblem.innerHTML = '<svg viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>';
   } else if (modeKind === "file") {
     emblem.innerHTML = '<svg viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>';
@@ -2989,7 +3308,11 @@ function buildAiEmptyHeroElement() {
   const sub = document.createElement("p");
   sub.className = "ai-empty-sub";
 
-  if (modeKind === "folder") {
+  if (modeKind === "multi") {
+    const count = (state.aiDrawer.multiItems || []).length;
+    title.textContent = `已载入 ${count} 份文档，准备横向对比`;
+    sub.textContent = "服务端并发解析多份正文并公平分配上下文预算，回答严格标注 [文档编号] 来源";
+  } else if (modeKind === "folder") {
     const folderName = isItemMode && item ? itemName(item) : (displayFolder(state.path || "") || "当前文件夹");
     title.textContent = `围绕「${folderName}」提问`;
     sub.textContent = "仅检索该文件夹及子目录内容，精准汇总与对比资料";
@@ -3195,6 +3518,14 @@ function aiSuggestionCategory(item) {
 }
 
 function buildAiSuggestionItems() {
+  if (state.aiDrawer.mode === "multi") {
+    const count = (state.aiDrawer.multiItems || []).length;
+    return [
+      ["生成横向对比矩阵", `请将选中的 ${count} 份文档按核心主题、关键数据、结论与差异制作一张清晰的 Markdown 横向对比表，并逐项标注来源文档编号。`],
+      ["排查矛盾与版本差异", `请逐一比对这 ${count} 份文档中的数值、日期、条款或观点，找出所有不一致、冲突或变化之处，并给出核查建议。`],
+      ["提炼融合总结报告", `请综合这 ${count} 份文档的核心内容，去重整合后输出一份结构化的综合要点总结与行动建议，每条结论注明对应文档出处。`],
+    ];
+  }
   const activeItem = state.aiDrawer.item;
   if (state.aiDrawer.mode === "item" && activeItem) {
     const targetName = itemName(activeItem);
@@ -3387,12 +3718,15 @@ function renderAiSuggestionsDynamic() {
 }
 
 function renderAiDrawer() {
+  const isMultiMode = state.aiDrawer.mode === "multi";
   const isItemMode = state.aiDrawer.mode === "item";
   const item = state.aiDrawer.item;
   const currentScope = getCurrentAiScope();
   if (aiDrawerTitle) {
     let titleText = "";
-    if (isItemMode) {
+    if (isMultiMode) {
+      titleText = "AI多文件对比";
+    } else if (isItemMode) {
       titleText = item?.type === "folder" ? "AI文件夹对话" : "AI文件对话";
     } else {
       titleText = currentScope.type === "folder" ? "AI文件夹对话" : "AI全库问答";
@@ -3408,7 +3742,12 @@ function renderAiDrawer() {
   syncAiModelSwitcherUi();
   const drawerHeader = aiDrawer?.querySelector(".ai-drawer-header");
   if (aiDrawerBackBtn) {
-    if (isItemMode && state.aiDrawer.returnTo) {
+    if (isMultiMode) {
+      aiDrawerBackBtn.classList.remove("hidden");
+      aiDrawerBackBtn.textContent = state.aiDrawer.parentScopePath ? "返回文件夹" : "返回全库问答";
+      aiDrawerBackBtn.title = "返回目录或全库对话";
+      drawerHeader?.classList.add("has-back-btn");
+    } else if (isItemMode && state.aiDrawer.returnTo) {
       aiDrawerBackBtn.classList.remove("hidden");
       aiDrawerBackBtn.textContent = state.aiDrawer.returnTo.mode === "global" && state.path ? "返回文件夹" : "返回全库问答";
       aiDrawerBackBtn.title = "返回上一个对话";
@@ -3429,13 +3768,18 @@ function renderAiDrawer() {
     }
   }
   if (aiScopeBtn) {
-    const isGlobalRoot = !isItemMode && currentScope.type !== "folder";
+    const isGlobalRoot = !isMultiMode && !isItemMode && currentScope.type !== "folder";
     aiScopeBtn.classList.toggle("hidden", !isGlobalRoot);
     let scopeIcon = "📁";
     let scopeText = "全部文件";
     let scopeFull = "全部文件";
 
-    if (isItemMode && item) {
+    if (isMultiMode) {
+      const count = (state.aiDrawer.multiItems || []).length;
+      scopeIcon = "📑";
+      scopeText = `对比 ${count} 份文档`;
+      scopeFull = (state.aiDrawer.multiItems || []).map((mi) => mi.displayName || mi.name).join("、");
+    } else if (isItemMode && item) {
       if (item.type === "folder") {
         scopeIcon = "📂";
         scopeText = `文件夹：${itemName(item)}`;
@@ -3461,14 +3805,18 @@ function renderAiDrawer() {
     aiScopeBtn.title = `范围：${scopeFull}`;
   }
   if (aiPromptHint) {
-    aiPromptHint.textContent = isItemMode
-      ? (item?.type === "folder" ? "围绕当前文件夹提问" : "围绕当前文件提问")
-      : (currentScope.type === "folder" ? "围绕当前文件夹提问" : "问问整个网盘");
+    aiPromptHint.textContent = isMultiMode
+      ? `围绕选中的 ${(state.aiDrawer.multiItems || []).length} 份文档横向对比提问`
+      : (isItemMode
+        ? (item?.type === "folder" ? "围绕当前文件夹提问" : "围绕当前文件提问")
+        : (currentScope.type === "folder" ? "围绕当前文件夹提问" : "问问整个网盘"));
   }
   if (aiPromptInput) {
-    aiPromptInput.placeholder = isItemMode
-      ? (item?.type === "folder" ? "例如：梳理包含哪些资料、查找核心文档..." : "例如：总结重点、提炼核心结论、寻找数据...")
-      : (currentScope.type === "folder" ? "例如：梳理当前文件夹资料、按类型总结..." : "例如：帮我找毕业设计相关资料");
+    aiPromptInput.placeholder = isMultiMode
+      ? "例如：做一张核心差异对比表、找出数值或条款冲突、汇总各版改动..."
+      : (isItemMode
+        ? (item?.type === "folder" ? "例如：梳理包含哪些资料、查找核心文档..." : "例如：总结重点、提炼核心结论、寻找数据...")
+        : (currentScope.type === "folder" ? "例如：梳理当前文件夹资料、按类型总结..." : "例如：帮我找毕业设计相关资料"));
   }
   renderAiContextCard();
   renderAiSuggestionsDynamic();
@@ -3478,6 +3826,9 @@ function renderAiDrawer() {
 
 async function requestAiAssistant({ mode, item, prompt, signal }) {
   const path = mode === "item" ? item?.path || "" : (state.aiDrawer?.forceGlobal ? "" : state.path || "");
+  const paths = mode === "multi"
+    ? normalizeAiMultiItems(state.aiDrawer.multiItems).map((it) => it.path)
+    : undefined;
   const messages = state.aiDrawer.messages
     .slice(-10)
     .filter((message) => !message.pending)
@@ -3490,6 +3841,7 @@ async function requestAiAssistant({ mode, item, prompt, signal }) {
       mode,
       model: getActiveAiModelEntry().id,
       path,
+      ...(paths ? { paths } : {}),
       prompt,
       webSearchEnabled: state.aiWebSearchEnabled,
       thinkingEnabled: state.aiThinkingEnabled !== false,
@@ -3552,6 +3904,7 @@ async function executeAiChatTurn(prompt) {
       text: response.text,
       reasoning: response.reasoning || "",
       results: response.results || [],
+      multiDocs: Array.isArray(response.multiDocs) ? response.multiDocs : null,
       model: response.model || aiModelDisplayName(),
       modelLabel: response.modelLabel || "",
       thinking: Boolean(response.thinking || response.reasoning),
@@ -6961,6 +7314,48 @@ function clearSelection() {
   if (!state.trashMode && !state.starredMode && !state.categoryMode) void flushPendingRealtimeRefresh();
 }
 
+function getSelectedAiCompareSummary() {
+  const pool = state.searchActive && state.searchRawItems.length ? state.searchRawItems : state.items;
+  const itemByPath = new Map(pool.map((it) => [it.path, it]));
+  const files = [];
+  let folderCount = 0;
+  for (const selectedPath of state.selectedPaths) {
+    const found = itemByPath.get(selectedPath);
+    if (!found) continue;
+    if (found.type === "folder") {
+      folderCount += 1;
+    } else {
+      files.push(found);
+    }
+  }
+  return { files, folderCount };
+}
+
+function bulkAiCompareSelected() {
+  const { files, folderCount } = getSelectedAiCompareSummary();
+  if (files.length < AI_MULTI_MIN_FILES) {
+    setStatus(`请至少勾选 ${AI_MULTI_MIN_FILES} 个文件后再发起 AI 横向对比分析`);
+    return;
+  }
+  if (files.length > AI_MULTI_MAX_FILES) {
+    setStatus(`单次最多支持同时对比 ${AI_MULTI_MAX_FILES} 个文件（当前已选 ${files.length} 个），请适当精简`);
+    return;
+  }
+  const parentScopePath = (state.searchActive || state.starredMode || state.categoryMode)
+    ? ""
+    : (state.path || "");
+  openAiDrawer("multi", null, {
+    multiItems: files,
+    parentScopePath,
+    returnToCurrent: true,
+  });
+  if (folderCount > 0) {
+    setStatus(`已自动忽略 ${folderCount} 个文件夹，正在对选中的 ${files.length} 个文件开启 AI 横向对比分析`);
+  } else {
+    setStatus(`已为选中的 ${files.length} 个文件开启 AI 横向对比分析`);
+  }
+}
+
 function updateSelectionUi() {
   const count = state.selectedPaths.size;
   document.body.classList.toggle("selection-active", state.selectionMode);
@@ -6975,6 +7370,24 @@ function updateSelectionUi() {
   } else {
     if (normalSelectionActions) normalSelectionActions.classList.remove("hidden");
     if (trashSelectionActions) trashSelectionActions.classList.add("hidden");
+    if (bulkAiCompareBtn) {
+      const { files, folderCount } = getSelectedAiCompareSummary();
+      const canCompare = files.length >= AI_MULTI_MIN_FILES && files.length <= AI_MULTI_MAX_FILES;
+      bulkAiCompareBtn.disabled = !canCompare;
+      const textEl = bulkAiCompareBtn.querySelector(".btn-text");
+      const label = canCompare ? `AI 对比分析 (${files.length})` : "AI 对比分析";
+      if (textEl) textEl.textContent = label;
+      else bulkAiCompareBtn.textContent = label;
+      if (files.length > AI_MULTI_MAX_FILES) {
+        bulkAiCompareBtn.title = `单次最多支持对比 ${AI_MULTI_MAX_FILES} 个文件（当前已选 ${files.length} 个文件）`;
+      } else if (canCompare) {
+        bulkAiCompareBtn.title = folderCount > 0
+          ? `对选中的 ${files.length} 个文件进行 AI 横向对比分析（将自动忽略 ${folderCount} 个文件夹）`
+          : `对选中的 ${files.length} 个文件进行 AI 横向深度对比分析`;
+      } else {
+        bulkAiCompareBtn.title = `勾选 ${AI_MULTI_MIN_FILES}~${AI_MULTI_MAX_FILES} 个文件即可发起 AI 横向对比分析`;
+      }
+    }
     if (bulkStarBtn) {
       bulkStarBtn.disabled = count === 0;
       if (count > 0) {
@@ -13738,6 +14151,7 @@ starredNavBtn?.addEventListener("click", () => {
     loadStarred();
   }
 });
+bulkAiCompareBtn?.addEventListener("click", bulkAiCompareSelected);
 bulkStarBtn?.addEventListener("click", bulkStarSelected);
 recycleBinBtn?.addEventListener("click", loadTrash);
 trashSelectAllBtn?.addEventListener("click", toggleAllSelection);
