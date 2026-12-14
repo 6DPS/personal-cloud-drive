@@ -15283,6 +15283,28 @@ html[data-theme="dark"] .changelog-ver-badge {
   line-height: 1.55;
 }
 
+/* v1.4.21 多模态视觉直读标识 */
+.ai-vision-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 8px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: rgba(14, 165, 233, 0.12);
+  border: 1px solid rgba(14, 165, 233, 0.24);
+  color: #0369a1;
+  font-size: 11px;
+  font-weight: 700;
+  vertical-align: middle;
+}
+
+.ai-read-receipt-pill.status-vision {
+  border-color: rgba(14, 165, 233, 0.3);
+  color: #0369a1;
+  background: rgba(240, 249, 255, 0.92);
+}
+
 /* 多文件对比空态图标 */
 .ai-empty-emblem.multi-mode {
   background: linear-gradient(135deg, #2563eb 0%, #0ea5e9 55%, #06b6d4 100%);

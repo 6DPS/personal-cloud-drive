@@ -2706,6 +2706,18 @@ html[data-theme="dark"] .ai-viz-source pre {
   color: #e2e8f0 !important;
 }
 
+html[data-theme="dark"] .ai-vision-badge {
+  background: rgba(56, 189, 248, 0.18) !important;
+  border-color: rgba(56, 189, 248, 0.34) !important;
+  color: #7dd3fc !important;
+}
+
+html[data-theme="dark"] .ai-read-receipt-pill.status-vision {
+  background: rgba(12, 74, 110, 0.35) !important;
+  border-color: rgba(56, 189, 248, 0.34) !important;
+  color: #bae6fd !important;
+}
+
 html[data-theme="dark"] .ai-read-receipt {
   background: rgba(6, 78, 59, 0.28) !important;
   border-color: rgba(52, 211, 153, 0.3) !important;

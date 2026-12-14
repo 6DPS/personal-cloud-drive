@@ -925,6 +925,15 @@ function sanitizeAiSessionsPayload(rawList) {
               : [],
           }
         : null;
+      const vision = m.vision && typeof m.vision === "object" && m.vision.enabled
+        ? {
+            enabled: true,
+            imageCount: Number(m.vision.imageCount || 1),
+            autoSwitched: Boolean(m.vision.autoSwitched),
+            fromModelLabel: String(m.vision.fromModelLabel || "").slice(0, 120),
+            modelLabel: String(m.vision.modelLabel || "").slice(0, 120),
+          }
+        : null;
       messages.push({
         role,
         isInitial: Boolean(m.isInitial),
@@ -932,6 +941,7 @@ function sanitizeAiSessionsPayload(rawList) {
         reasoning,
         results,
         multiDocs,
+        vision,
         model: m.model ? String(m.model).slice(0, 120) : "",
         modelLabel: m.modelLabel ? String(m.modelLabel).slice(0, 120) : "",
         thinking: Boolean(m.thinking),
@@ -4250,7 +4260,56 @@ async function buildAiGlobalContext(req, prompt, scopePath) {
   return { context: lines.join("\n"), results: mergeAiResultCards(candidateItems) };
 }
 
-async function buildAiItemContext(req, itemPath, prompt) {
+const AI_VISION_MAX_IMAGE_BYTES = Number(process.env.AI_VISION_MAX_IMAGE_BYTES || 10 * 1024 * 1024);
+const AI_VISION_MAX_TOTAL_BYTES = Number(process.env.AI_VISION_MAX_TOTAL_BYTES || 24 * 1024 * 1024);
+const AI_VISION_EXT_MIME = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".bmp": "image/bmp",
+};
+
+function isVisionImageFile(filePath = "") {
+  const ext = path.extname(String(filePath || "")).toLowerCase();
+  return Object.prototype.hasOwnProperty.call(AI_VISION_EXT_MIME, ext);
+}
+
+function detectImageMimeFromMagic(buf, fallbackMime = "image/png") {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return fallbackMime;
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return "image/png";
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
+  if (buf.length >= 12 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP") return "image/webp";
+  if (buf.toString("ascii", 0, 3) === "GIF") return "image/gif";
+  if (buf[0] === 0x42 && buf[1] === 0x4d) return "image/bmp";
+  return fallbackMime;
+}
+
+async function readImageForAiVision(target, stat, displayName, index = 1) {
+  if (!isVisionImageFile(target)) return null;
+  if (!stat || !stat.isFile() || stat.size <= 0 || stat.size > AI_VISION_MAX_IMAGE_BYTES) return null;
+  try {
+    const ext = path.extname(target).toLowerCase();
+    const buf = await fsp.readFile(target);
+    if (!buf.length || buf.length > AI_VISION_MAX_IMAGE_BYTES) return null;
+    const mimeType = detectImageMimeFromMagic(buf, AI_VISION_EXT_MIME[ext] || "image/png");
+    const base64 = buf.toString("base64");
+    return {
+      index,
+      name: displayName || path.basename(target),
+      mimeType,
+      base64,
+      dataUrl: `data:${mimeType};base64,${base64}`,
+      bytes: buf.length,
+    };
+  } catch (err) {
+    console.warn("读取多模态视觉图片失败：", target, err.message);
+    return null;
+  }
+}
+
+async function buildAiItemContext(req, itemPath, prompt, requestedModelId = "") {
   const rel = normalizeRelative(itemPath || "");
   if (!rel) throw Object.assign(new Error("请选择要对话的文件或文件夹"), { status: 400 });
   rejectHiddenDrivePath(rel);
@@ -4281,7 +4340,22 @@ async function buildAiItemContext(req, itemPath, prompt) {
         lines.push(`${formatAiItemLine(result)}，匹配原因：${result.matchReason || "相关"}${snippet}`);
       }
     }
-    return { context: lines.join("\n"), results: searchResults, item };
+    return { context: lines.join("\n"), results: searchResults, item, images: [] };
+  }
+
+  // 原生多模态视觉看图（方案 A：支持视觉的模型直接看原图；火山方舟纯文本模型自动借用 Doubao-2.1-pro 视觉看图）
+  if (isVisionImageFile(target)) {
+    const visionChoice = aiProvider.resolveVisionModelChoice(AI_CONFIG, requestedModelId);
+    if (visionChoice.supported) {
+      const visionImg = await readImageForAiVision(target, stat, item.displayName || item.name, 1);
+      if (visionImg) {
+        const lines = [
+          `对话对象：图片文件 ${item.displayName}，路径 ${item.path}，格式 ${visionImg.mimeType}，大小 ${stat.size} bytes，修改时间 ${stat.mtime.toISOString()}`,
+          "该图片的原始画面已直接传入本轮对话。请直接观察并分析这张图片的真实视觉内容（包括主体物体、场景构图、图表曲线、数据数值、界面细节、手写体、公式与文字等），回答用户问题。",
+        ];
+        return { context: lines.join("\n"), results: [], item, images: [visionImg] };
+      }
+    }
   }
 
   const content = await extractSearchableContent(target, stat);
@@ -4292,7 +4366,7 @@ async function buildAiItemContext(req, itemPath, prompt) {
       ? `可读取的文件内容节选：\n${readableContent}`
       : "当前文件暂时无法提取正文内容，只能基于文件名、路径、大小和修改时间回答。",
   ];
-  return { context: lines.join("\n"), results: [], item };
+  return { context: lines.join("\n"), results: [], item, images: [] };
 }
 
 const AI_MULTI_MIN_FILES = 2;
@@ -4501,13 +4575,24 @@ async function buildAiMultiContext(req, rawPaths, prompt, requestedModelId = "")
     });
   }
 
+  const visionChoice = aiProvider.resolveVisionModelChoice(AI_CONFIG, requestedModelId);
+  let visionBytesUsed = 0;
+  const visionImages = [];
+
   const extractedList = await runWithConcurrency(validatedEntries, AI_MULTI_CONCURRENCY, async (entry) => {
     try {
+      if (visionChoice.supported && isVisionImageFile(entry.target) && entry.stat.size <= AI_VISION_MAX_IMAGE_BYTES) {
+        const visionImg = await readImageForAiVision(entry.target, entry.stat, entry.item.displayName || entry.item.name, entry.index);
+        if (visionImg && visionBytesUsed + visionImg.bytes <= AI_VISION_MAX_TOTAL_BYTES) {
+          visionBytesUsed += visionImg.bytes;
+          return { ...entry, rawText: "", ocrTimeout: false, visionImg };
+        }
+      }
       const extracted = await extractSingleMultiDocContent(entry.target, entry.stat);
-      return { ...entry, rawText: extracted.text, ocrTimeout: extracted.ocrTimeout };
+      return { ...entry, rawText: extracted.text, ocrTimeout: extracted.ocrTimeout, visionImg: null };
     } catch (err) {
       console.warn("多文件对比内容提取失败：", entry.rel, err.message);
-      return { ...entry, rawText: "", ocrTimeout: false };
+      return { ...entry, rawText: "", ocrTimeout: false, visionImg: null };
     }
   });
 
@@ -4538,7 +4623,14 @@ async function buildAiMultiContext(req, rawPaths, prompt, requestedModelId = "")
     let note = "";
     let finalText = "";
 
-    if (entry.ocrTimeout) {
+    if (entry.visionImg) {
+      visionImages.push(entry.visionImg);
+      const imgOrder = visionImages.length;
+      readableCount += 1;
+      status = "vision";
+      note = `原图直传视觉解析（第 ${imgOrder} 张附图，${sizeKb}）`;
+      finalText = `（该文件为原始图像，已按顺序作为第 ${imgOrder} 张附图直接传入，请直接结合第 ${imgOrder} 张原图画面进行对比分析，引用时请标注 [文档 ${entry.index}: ${entry.item.displayName || entry.item.name}]。）`;
+    } else if (entry.ocrTimeout) {
       status = "ocr_timeout";
       note = "图片 OCR 识别超时，已跳过正文提取";
     } else if (!totalChars) {
@@ -4574,7 +4666,7 @@ async function buildAiMultiContext(req, rawPaths, prompt, requestedModelId = "")
   }
 
   const overviewLines = [
-    `本次多文件横向对比共选中 ${multiDocs.length} 份文件，成功提取正文 ${readableCount} 份：`,
+    `本次多文件横向对比共选中 ${multiDocs.length} 份文件，成功读取 ${readableCount} 份${visionImages.length ? `（其中 ${visionImages.length} 张图片以原图视觉直传）` : ""}：`,
     ...multiDocs.map((d) => `- [文档 ${d.index}] ${d.name}（${d.note}）`),
     "",
     ...docBlocks,
@@ -4584,6 +4676,7 @@ async function buildAiMultiContext(req, rawPaths, prompt, requestedModelId = "")
     context: overviewLines.join("\n"),
     results: validatedEntries.map((e) => e.item),
     multiDocs,
+    images: visionImages,
   };
 }
 
@@ -4905,13 +4998,14 @@ async function callDeepSeekOfficialWebSearch({ mode, context, messages }) {
   }
 }
 
-async function callDeepSeek({ mode, context, messages, webSearchEnabled = false, thinkingEnabled = true, modelId = "" }) {
+async function callDeepSeek({ mode, context, messages, images = [], webSearchEnabled = false, thinkingEnabled = true, modelId = "" }) {
   return aiProvider.callAiChat({
     config: AI_CONFIG,
     modelId,
     mode,
     context,
     messages,
+    images,
     webSearchEnabled,
     thinkingEnabled,
     timeoutMs: AI_TIMEOUT_MS,
@@ -5835,7 +5929,7 @@ app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
     const targetPath = req.body.path || "";
     const contextStartedAt = Date.now();
     const contextData = mode === "item"
-      ? await buildAiItemContext(req, targetPath, prompt)
+      ? await buildAiItemContext(req, targetPath, prompt, req.body.model || "")
       : (mode === "multi"
         ? await buildAiMultiContext(req, req.body.paths, prompt, req.body.model || "")
         : await buildAiGlobalContext(req, prompt, targetPath));
@@ -5852,6 +5946,7 @@ app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
         mode,
         context: contextData.context,
         messages,
+        images: Array.isArray(contextData.images) ? contextData.images : [],
         webSearchEnabled,
         thinkingEnabled,
         modelId: req.body.model || "",
@@ -5886,6 +5981,7 @@ app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
       reasoning: aiResponse.reasoning || "",
       results,
       ...(Array.isArray(contextData.multiDocs) ? { multiDocs: contextData.multiDocs } : {}),
+      ...(aiResponse.vision ? { vision: aiResponse.vision } : {}),
       model: aiResponse.model || AI_CONFIG.model,
       modelLabel: aiResponse.modelLabel || AI_CONFIG.modelLabel,
       provider: aiResponse.provider || AI_CONFIG.provider,
@@ -7915,8 +8011,30 @@ async function prepareDocForAiSummary(target, stat, sendSse) {
     return { systemPrompt, userPrompt, typeDesc: "多维表格数据与指标趋势" };
   }
 
-  // 2. 图像素材类文件 (jpg, jpeg, png, webp, bmp, tif, tiff)
-  if (isImageOcrFile(target)) {
+  // 2. 图像素材类文件 (png, jpg, jpeg, webp, gif, bmp, tif, tiff)
+  if (isVisionImageFile(target) || isImageOcrFile(target)) {
+    const visionChoice = aiProvider.resolveVisionModelChoice(AI_CONFIG, "");
+    if (visionChoice.supported && isVisionImageFile(target)) {
+      sendSse?.({ type: "status", message: "正在装载原图并接入多模态视觉模型深度解析..." });
+      const visionImg = await readImageForAiVision(target, stat, docName, 1);
+      if (visionImg) {
+        const systemPrompt = [
+          "你是一位专业资深的视觉图像分析专家，正在使用多模态视觉大模型直接查看用户上传的原始图片并进行高保真解读与总结。",
+          "请输出结构清晰、排版优美的 Markdown 分析报告，包含以下模块：",
+          "1. 【画面核心内容与主题】：准确描述图片的真实主体、场景、类型（如实验曲线/统计图、架构流程图、界面截图、文档/公式照片、摄影/设计素材等）；",
+          "2. 【关键细节与信息提取】：精准提取画面中的重要元素、文字/数字/坐标趋势、布局结构或显著特征（若有数据表格或公式，用规范 Markdown/LaTeX 呈现）；",
+          "3. 【深度解读与实用建议】：给出专业洞察、潜在问题提示或后续分析/归档建议。",
+          "严禁编造画面中不存在的内容，也不得声称无法查看图片。",
+        ].join("\n");
+        const userPrompt = `图像文件：《${docName}》\n图像格式：${visionImg.mimeType}\n文件大小：${sizeReadable}\n最近修改：${mtimeReadable}\n请直接观察附图并生成完整深入的视觉分析总结。`;
+        return {
+          systemPrompt,
+          userPrompt,
+          images: [visionImg],
+          typeDesc: "原图多模态视觉内容",
+        };
+      }
+    }
     sendSse?.({ type: "status", message: "正在对图片进行 OCR 智能图文识别提取..." });
     let ocrText = "";
     try {
@@ -8033,14 +8151,22 @@ app.post("/api/ai/summarize-doc", requireAuth, async (req, res, next) => {
 
     const docName = path.basename(target);
     const requestedSummaryModel = String(req.body.model || "").trim();
-    const summaryEntry = requestedSummaryModel
-      ? aiProvider.resolveModelEntry(AI_CONFIG, requestedSummaryModel)
-      : { id: AI_CONFIG.summaryModel || AI_CONFIG.model, label: AI_CONFIG.summaryModelLabel || AI_CONFIG.modelLabel || AI_CONFIG.model };
+    const isTargetVisionImg = isVisionImageFile(target);
+    const visionSummaryChoice = isTargetVisionImg
+      ? aiProvider.resolveVisionModelChoice(AI_CONFIG, requestedSummaryModel || AI_CONFIG.summaryModel || AI_CONFIG.model)
+      : null;
+    const summaryEntry = (visionSummaryChoice && visionSummaryChoice.supported)
+      ? visionSummaryChoice.entry
+      : (requestedSummaryModel
+        ? aiProvider.resolveModelEntry(AI_CONFIG, requestedSummaryModel)
+        : { id: AI_CONFIG.summaryModel || AI_CONFIG.model, label: AI_CONFIG.summaryModelLabel || AI_CONFIG.modelLabel || AI_CONFIG.model });
     const summaryModel = summaryEntry.id;
-    const summaryModelLabel = summaryEntry.label || summaryModel;
+    const summaryModelLabel = (visionSummaryChoice && visionSummaryChoice.supported)
+      ? `${summaryEntry.label || summaryModel} · 视觉`
+      : (summaryEntry.label || summaryModel);
     const providerLabel = AI_CONFIG.providerLabel || "AI";
     const forceFresh = Boolean(req.body.force || req.body.retry);
-    const cacheKey = `${target}:${stat.size}:${Math.round(stat.mtimeMs || 0)}:${AI_CONFIG.provider}:${summaryModel}`;
+    const cacheKey = `${target}:${stat.size}:${Math.round(stat.mtimeMs || 0)}:${AI_CONFIG.provider}:${summaryModel}${visionSummaryChoice?.supported ? ":vision" : ""}`;
 
     // 1. 命中已生成的本地总结缓存（瞬间秒开 0 毫秒出字，不消耗额度）
     if (!forceFresh) {
@@ -8109,7 +8235,7 @@ app.post("/api/ai/summarize-doc", requireAuth, async (req, res, next) => {
       return res.status(400).json({ error: prepErr.message || "未能提取到有效内容进行分析" });
     }
 
-    const { systemPrompt, userPrompt, typeDesc } = docContext;
+    const { systemPrompt, userPrompt, typeDesc, images: summaryImages = [] } = docContext;
 
     // 默认关闭冗长深度思考（thinking: disabled），支持该参数的通道可 1 秒内首字即时流式打印，其余通道自动纯净调用
     const thinkingOption = req.body.thinking || { type: "disabled" };
@@ -8132,6 +8258,7 @@ app.post("/api/ai/summarize-doc", requireAuth, async (req, res, next) => {
           modelId: summaryModel,
           systemPrompt,
           userPrompt,
+          images: summaryImages,
           thinkingOption,
           signal: controller.signal,
           onChunk: (content) => sendSse({ type: "chunk", content }),
@@ -8176,6 +8303,7 @@ app.post("/api/ai/summarize-doc", requireAuth, async (req, res, next) => {
           modelId: summaryModel,
           systemPrompt,
           userPrompt,
+          images: summaryImages,
           thinkingOption,
           timeoutMs: AI_TIMEOUT_MS,
         });

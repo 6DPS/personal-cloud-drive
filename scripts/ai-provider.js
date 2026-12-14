@@ -890,7 +890,7 @@ function parseAnthropicResponse(data = {}) {
   };
 }
 
-function buildSystemPrompt({ modelLabel, providerLabel, mode, webSearchEnabled, webSearchSupported, context, isAnthropicOrGemini = false }) {
+function buildSystemPrompt({ modelLabel, providerLabel, mode, webSearchEnabled, webSearchSupported, context, isAnthropicOrGemini = false, imageCount = 0 }) {
   const lines = [
     `你是个人云网盘里的智能 AI 助手（当前模型：${modelLabel}，通道：${providerLabel}）。`,
     "用户只是问候、询问你能做什么或询问使用方式时，可以直接自然回复。",
@@ -900,6 +900,11 @@ function buildSystemPrompt({ modelLabel, providerLabel, mode, webSearchEnabled, 
     "输出请使用清晰优雅的 Markdown：短标题、分点列表、必要的小结；根据问题复杂度自行决定详略。",
     "如果需要数学公式，请使用标准 LaTeX：行内公式用 \\(...\\) 或 $...$，独立公式用 \\[...\\] 或 $$...$$。",
     "前端已原生支持离线渲染 ECharts 统计图与 Mermaid 结构图：当且仅当用户要求画图，或文件内容包含清晰的数值对比/趋势/占比/多维指标、技术路线/系统架构/业务流程/思维导图且用图表更直观时，可自主嵌入可视化代码块（普通纯文字问答无需强行画图，图表数据必须严格来自已读取的真实文件，严禁编造）：\n- 统计图使用 ```echarts 代码块，内部必须是严格合法的纯 JSON（所有键和字符串使用双引号，严禁注释、尾逗号或 JS 函数），可包含 title、tooltip、legend、xAxis、yAxis、radar、series 等标准配置；\n- 流程图/架构图/时序图/思维导图/甘特图使用 ```mermaid 代码块，含括号或特殊符号的节点标签请用双引号包裹，例如 A[\"节点名称 (说明)\"]。",
+    ...(imageCount > 0
+      ? [
+          `服务端已将用户网盘中的 ${imageCount} 张原始图片直接传入本轮对话。请直接基于你看到的真实画面（物体、场景、构图、色彩、实验曲线、数据数值、界面细节、公式、手写体及文字等）进行客观精准的深度分析；严禁声称无法查看图片。`,
+        ]
+      : []),
     "列文件用途或资料清单时，优先用项目符号列表，并明确指出文件名或路径。",
     "思考阶段请深入分析，回答请完整详实呈现，保证所有内容结构化完整输出。",
     `当前日期时间：${new Date().toLocaleString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" })}。`,
@@ -923,6 +928,147 @@ function buildSystemPrompt({ modelLabel, providerLabel, mode, webSearchEnabled, 
     lines.push(`以下是服务端刚刚重新读取的最新网盘上下文；如果它和历史对话冲突，必须以这里为准：\n${context}`);
   }
   return lines.join("\n");
+}
+
+function isVisionCapableModel(config, modelId = "") {
+  const provider = String(config?.provider || "").toLowerCase();
+  const id = String(modelId || config?.model || "").trim().toLowerCase();
+  if (!id) return false;
+  // DeepSeek official / Ark DeepSeek text reasoning series do not accept raw image_url
+  if (provider === "deepseek") return false;
+  if (/deepseek/i.test(id) && !/vl|vision/i.test(id)) return false;
+
+  if (provider === "ark") {
+    return /doubao-seed-2|doubao.*vision|kimi-k3|glm-5|glm-4v|vl|vision/i.test(id);
+  }
+  if (provider === "moonshot") {
+    return /kimi-k3|vision/i.test(id);
+  }
+  if (provider === "anthropic") {
+    return /claude-(?:3|4|sonnet|opus|haiku)/i.test(id);
+  }
+  if (provider === "gemini") {
+    return /gemini/i.test(id);
+  }
+  if (provider === "openai") {
+    return /gpt-4o|gpt-4\.1|gpt-5|^o[134](-|$)|vision/i.test(id);
+  }
+  if (provider === "zhipu") {
+    return /glm-4v|glm-4\.5v|glm-5|vision/i.test(id);
+  }
+  if (provider === "qwen") {
+    return /qwen.*vl|qvq|qwen-omni|vision/i.test(id);
+  }
+  return /vision|vl|llava|minicpm-v|doubao-seed-2|kimi-k3|glm-5|glm-4v|gpt-4o|gpt-5|claude|gemini/i.test(id);
+}
+
+function resolveVisionModelChoice(config, requestedModelId = "") {
+  const chosen = resolveModelEntry(config, requestedModelId);
+  if (isVisionCapableModel(config, chosen.id)) {
+    return {
+      supported: true,
+      autoSwitched: false,
+      entry: chosen,
+      originalLabel: chosen.label || chosen.id,
+    };
+  }
+  // Plan A: On Volcengine Ark, seamlessly route image turns to Doubao-2.1-pro (or first vision model)
+  if (String(config?.provider || "").toLowerCase() === "ark") {
+    const models = Array.isArray(config.models) && config.models.length ? config.models : DEFAULT_ARK_MODELS;
+    const preferred =
+      models.find((m) => /doubao-seed-2-1-pro/i.test(m.id)) ||
+      models.find((m) => isVisionCapableModel(config, m.id));
+    if (preferred) {
+      return {
+        supported: true,
+        autoSwitched: true,
+        entry: preferred,
+        originalLabel: chosen.label || chosen.id,
+      };
+    }
+  }
+  return {
+    supported: false,
+    autoSwitched: false,
+    entry: chosen,
+    originalLabel: chosen.label || chosen.id,
+  };
+}
+
+function attachImagesToOpenAiMessages(apiMessages, images = []) {
+  if (!Array.isArray(images) || !images.length) return apiMessages;
+  const cloned = apiMessages.map((m) => ({ ...m }));
+  let lastUserIdx = -1;
+  for (let i = cloned.length - 1; i >= 0; i--) {
+    if (cloned[i]?.role === "user") {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  if (lastUserIdx === -1) return cloned;
+  const textPart = String(cloned[lastUserIdx].content || "");
+  cloned[lastUserIdx] = {
+    role: "user",
+    content: [
+      { type: "text", text: textPart },
+      ...images.map((img) => ({
+        type: "image_url",
+        image_url: { url: img.dataUrl },
+      })),
+    ],
+  };
+  return cloned;
+}
+
+function attachImagesToAnthropicMessages(normalizedMessages, images = []) {
+  if (!Array.isArray(images) || !images.length) return normalizedMessages;
+  const cloned = normalizedMessages.map((m) => ({ ...m }));
+  let lastUserIdx = -1;
+  for (let i = cloned.length - 1; i >= 0; i--) {
+    if (cloned[i]?.role === "user") {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  if (lastUserIdx === -1) return cloned;
+  const textPart = String(cloned[lastUserIdx].content || "");
+  cloned[lastUserIdx] = {
+    role: "user",
+    content: [
+      ...images.map((img) => ({
+        type: "image",
+        source: {
+          type: "base64",
+          media_type: img.mimeType || "image/png",
+          data: img.base64,
+        },
+      })),
+      { type: "text", text: textPart },
+    ],
+  };
+  return cloned;
+}
+
+function attachImagesToGeminiContents(contents, images = []) {
+  if (!Array.isArray(images) || !images.length) return contents;
+  const cloned = contents.map((c) => ({ ...c, parts: Array.isArray(c.parts) ? [...c.parts] : [] }));
+  let lastUserIdx = -1;
+  for (let i = cloned.length - 1; i >= 0; i--) {
+    if (cloned[i]?.role === "user") {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  if (lastUserIdx === -1) return cloned;
+  for (const img of images) {
+    cloned[lastUserIdx].parts.push({
+      inlineData: {
+        mimeType: img.mimeType || "image/png",
+        data: img.base64,
+      },
+    });
+  }
+  return cloned;
 }
 
 function isOpenAiReasoningModel(modelId = "") {
@@ -1247,18 +1393,30 @@ function parseArkResponsesOutput(data = {}) {
   };
 }
 
-async function fetchArkResponsesWebSearch({ config, modelId, systemPrompt, messages, thinkingEnabled = true, timeoutMs, onIssue }) {
+async function fetchArkResponsesWebSearch({ config, modelId, systemPrompt, messages, images = [], thinkingEnabled = true, timeoutMs, onIssue }) {
   const endpoint = `${config.baseUrl}/responses`;
   const headers = openAiHeaders(config);
-  const inputMessages = messages.map((m) => ({
-    role: m.role === "assistant" ? "assistant" : "user",
-    content: [
+  const inputMessages = messages.map((m, idx) => {
+    const isLastUser = m.role !== "assistant" && idx === messages.length - 1;
+    const content = [
       {
         type: m.role === "assistant" ? "output_text" : "input_text",
         text: String(m.content || ""),
       },
-    ],
-  }));
+    ];
+    if (isLastUser && Array.isArray(images) && images.length) {
+      for (const img of images) {
+        content.push({
+          type: "input_image",
+          image_url: img.dataUrl,
+        });
+      }
+    }
+    return {
+      role: m.role === "assistant" ? "assistant" : "user",
+      content,
+    };
+  });
 
   const attemptResponses = async (includeThinking = true) => {
     const controller = new AbortController();
@@ -1543,7 +1701,7 @@ async function fetchMoonshotWebSearch({ config, modelId, apiMessages, thinkingEn
   }
 }
 
-async function fetchAnthropicChat({ config, modelId, systemPrompt, messages, webSearchEnabled, thinkingEnabled = true, timeoutMs, reasoningEffort, anthropicMaxTokens, onIssue }) {
+async function fetchAnthropicChat({ config, modelId, systemPrompt, messages, images = [], webSearchEnabled, thinkingEnabled = true, timeoutMs, reasoningEffort, anthropicMaxTokens, onIssue }) {
   const base = config.provider === "deepseek" ? config.anthropicBaseUrl : config.baseUrl;
   const endpoint = base.endsWith("/v1/messages")
     ? base
@@ -1551,7 +1709,7 @@ async function fetchAnthropicChat({ config, modelId, systemPrompt, messages, web
       ? `${base}/messages`
       : `${base}/v1/messages`;
 
-  const normalizedMessages = normalizeAlternatingMessages(messages);
+  const normalizedMessages = attachImagesToAnthropicMessages(normalizeAlternatingMessages(messages), images);
   const maxTokens = Math.max(2048, Number(anthropicMaxTokens || 8192));
   const shouldAttemptAnthropicThinking =
     thinkingEnabled !== false &&
@@ -1651,7 +1809,7 @@ async function fetchAnthropicChat({ config, modelId, systemPrompt, messages, web
   }
 }
 
-async function fetchGeminiChat({ config, modelId, systemPrompt, messages, webSearchEnabled, thinkingEnabled = true, timeoutMs, onIssue }) {
+async function fetchGeminiChat({ config, modelId, systemPrompt, messages, images = [], webSearchEnabled, thinkingEnabled = true, timeoutMs, onIssue }) {
   const endpoint = `${config.baseUrl}/models/${encodeURIComponent(modelId)}:generateContent`;
   const normalizedMessages = normalizeAlternatingMessages(messages);
 
@@ -1666,12 +1824,16 @@ async function fetchGeminiChat({ config, modelId, systemPrompt, messages, webSea
             ? { thinkingBudget: 0 }
             : { includeThoughts: true };
       }
-      const body = {
-        systemInstruction: { parts: [{ text: systemPrompt }] },
-        contents: normalizedMessages.map((m) => ({
+      const contents = attachImagesToGeminiContents(
+        normalizedMessages.map((m) => ({
           role: m.role === "assistant" ? "model" : "user",
           parts: [{ text: String(m.content || "") }],
         })),
+        images
+      );
+      const body = {
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents,
         generationConfig,
       };
       if (webSearchEnabled) {
@@ -1774,6 +1936,7 @@ async function callAiChat({
   mode,
   context,
   messages,
+  images = [],
   webSearchEnabled = false,
   thinkingEnabled = true,
   timeoutMs = 75000,
@@ -1788,11 +1951,30 @@ async function callAiChat({
     );
   }
 
-  const chosen = resolveModelEntry(config, modelId);
+  const incomingImages = Array.isArray(images) ? images.filter((img) => img && img.dataUrl && img.base64) : [];
+  let chosen = resolveModelEntry(config, modelId);
+  let activeImages = [];
+  let visionMeta = null;
+
+  if (incomingImages.length > 0) {
+    const visionChoice = resolveVisionModelChoice(config, modelId);
+    if (visionChoice.supported) {
+      chosen = visionChoice.entry;
+      activeImages = incomingImages;
+      visionMeta = {
+        enabled: true,
+        imageCount: incomingImages.length,
+        autoSwitched: Boolean(visionChoice.autoSwitched),
+        fromModelLabel: visionChoice.autoSwitched ? visionChoice.originalLabel : "",
+        modelLabel: chosen.label || chosen.id,
+      };
+    }
+  }
+
   const useDeepSeekAnthropicWeb = Boolean(webSearchEnabled && config.provider === "deepseek");
   const useArkResponsesWeb = Boolean(webSearchEnabled && config.provider === "ark");
-  const useOpenAiResponsesWeb = Boolean(webSearchEnabled && config.provider === "openai");
-  const useMoonshotWeb = Boolean(webSearchEnabled && config.provider === "moonshot");
+  const useOpenAiResponsesWeb = Boolean(webSearchEnabled && config.provider === "openai" && !activeImages.length);
+  const useMoonshotWeb = Boolean(webSearchEnabled && config.provider === "moonshot" && !activeImages.length);
   const activeProtocol = useDeepSeekAnthropicWeb ? "anthropic" : config.protocol;
   const activeModelId = useDeepSeekAnthropicWeb ? config.webModel || chosen.id : chosen.id;
 
@@ -1803,6 +1985,7 @@ async function callAiChat({
     webSearchEnabled,
     webSearchSupported: config.supportsWebSearch,
     context,
+    imageCount: activeImages.length,
     isAnthropicOrGemini:
       activeProtocol === "anthropic" ||
       activeProtocol === "gemini" ||
@@ -1811,11 +1994,12 @@ async function callAiChat({
   });
 
   const latestContext = `以下是服务端刚刚重新读取的最新网盘上下文；如果它和历史对话冲突，必须以这里为准：\n${context}`;
-  const apiMessages = [
+  const baseTextApiMessages = [
     { role: "system", content: systemPrompt },
     { role: "system", content: latestContext },
     ...messages,
   ];
+  const apiMessages = attachImagesToOpenAiMessages(baseTextApiMessages, activeImages);
 
   let lastError = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -1827,6 +2011,7 @@ async function callAiChat({
           modelId: activeModelId,
           systemPrompt,
           messages,
+          images: activeImages,
           thinkingEnabled,
           timeoutMs,
           onIssue,
@@ -1839,16 +2024,21 @@ async function callAiChat({
             webSearchEnabled: false,
             webSearchSupported: false,
             context,
+            imageCount: activeImages.length,
             isAnthropicOrGemini: false,
           });
-          result = await fetchOpenAiChat({
-            config,
-            modelId: activeModelId,
-            apiMessages: [
+          const fallbackApiMessages = attachImagesToOpenAiMessages(
+            [
               { role: "system", content: fallbackPrompt },
               { role: "system", content: latestContext },
               ...messages,
             ],
+            activeImages
+          );
+          result = await fetchOpenAiChat({
+            config,
+            modelId: activeModelId,
+            apiMessages: fallbackApiMessages,
             webSearchEnabled: false,
             thinkingEnabled,
             timeoutMs,
@@ -1965,6 +2155,7 @@ async function callAiChat({
           modelId: activeModelId,
           systemPrompt,
           messages,
+          images: activeImages,
           webSearchEnabled,
           thinkingEnabled,
           timeoutMs,
@@ -1978,22 +2169,42 @@ async function callAiChat({
           modelId: activeModelId,
           systemPrompt,
           messages,
+          images: activeImages,
           webSearchEnabled,
           thinkingEnabled,
           timeoutMs,
           onIssue,
         });
       } else {
-        result = await fetchOpenAiChat({
-          config,
-          modelId: activeModelId,
-          apiMessages,
-          webSearchEnabled,
-          thinkingEnabled,
-          timeoutMs,
-          reasoningEffort,
-          onIssue,
-        });
+        try {
+          result = await fetchOpenAiChat({
+            config,
+            modelId: activeModelId,
+            apiMessages,
+            webSearchEnabled,
+            thinkingEnabled,
+            timeoutMs,
+            reasoningEffort,
+            onIssue,
+          });
+        } catch (visionErr) {
+          // Graceful safety fallback: if an OpenAI-compatible proxy rejects image_url with 400, retry once as text
+          if (activeImages.length > 0 && (visionErr?.status === 400 || visionErr?.code === "AI_BAD_REQUEST")) {
+            visionMeta = null;
+            result = await fetchOpenAiChat({
+              config,
+              modelId: activeModelId,
+              apiMessages: baseTextApiMessages,
+              webSearchEnabled,
+              thinkingEnabled,
+              timeoutMs,
+              reasoningEffort,
+              onIssue,
+            });
+          } else {
+            throw visionErr;
+          }
+        }
       }
       return {
         ...result,
@@ -2002,6 +2213,7 @@ async function callAiChat({
         modelLabel: chosen.label || chosen.id,
         provider: config.provider,
         providerLabel: config.providerLabel,
+        ...(visionMeta ? { vision: visionMeta } : {}),
       };
     } catch (error) {
       lastError = error;
@@ -2020,6 +2232,7 @@ async function streamAiSummary({
   modelId,
   systemPrompt,
   userPrompt,
+  images = [],
   thinkingOption = { type: "disabled" },
   signal,
   onChunk,
@@ -2033,6 +2246,7 @@ async function streamAiSummary({
   }
 
   const targetModel = String(modelId || config.summaryModel || config.model).trim();
+  const validImages = Array.isArray(images) ? images.filter((img) => img && img.dataUrl && img.base64) : [];
   let fullSummary = "";
   let fullReasoning = "";
   const emitText = (txt) => {
@@ -2053,6 +2267,7 @@ async function streamAiSummary({
       : config.baseUrl.endsWith("/v1")
         ? `${config.baseUrl}/messages`
         : `${config.baseUrl}/v1/messages`;
+    const anthropicMessages = attachImagesToAnthropicMessages([{ role: "user", content: userPrompt }], validImages);
     const response = await fetch(endpoint, {
       method: "POST",
       headers: {
@@ -2064,7 +2279,7 @@ async function streamAiSummary({
         model: targetModel,
         max_tokens: 8192,
         system: systemPrompt,
-        messages: [{ role: "user", content: userPrompt }],
+        messages: anthropicMessages,
         stream: true,
       }),
       signal,
@@ -2112,7 +2327,7 @@ async function streamAiSummary({
       },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: systemPrompt }] },
-        contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+        contents: attachImagesToGeminiContents([{ role: "user", parts: [{ text: userPrompt }] }], validImages),
         generationConfig: { maxOutputTokens: 8192 },
       }),
       signal,
@@ -2155,10 +2370,13 @@ async function streamAiSummary({
   // OpenAI-compatible SSE stream (with automatic 400 minimal fallback)
   const endpoint = `${config.baseUrl}/chat/completions`;
   const headers = openAiHeaders(config);
-  const apiMessages = [
-    { role: "system", content: systemPrompt },
-    { role: "user", content: userPrompt },
-  ];
+  const apiMessages = attachImagesToOpenAiMessages(
+    [
+      { role: "system", content: systemPrompt },
+      { role: "user", content: userPrompt },
+    ],
+    validImages
+  );
 
   const doStreamFetch = (minimal = false, forceMaxCompletion = false) => {
     const body = buildOpenAiChatBody({
@@ -2244,6 +2462,7 @@ async function callAiSummaryOnce({
   modelId,
   systemPrompt,
   userPrompt,
+  images = [],
   thinkingOption = { type: "disabled" },
   timeoutMs = 75000,
 }) {
@@ -2254,6 +2473,7 @@ async function callAiSummaryOnce({
     );
   }
   const targetModel = String(modelId || config.summaryModel || config.model).trim();
+  const validImages = Array.isArray(images) ? images.filter((img) => img && img.dataUrl && img.base64) : [];
 
   if (config.protocol === "anthropic") {
     const out = await fetchAnthropicChat({
@@ -2261,6 +2481,7 @@ async function callAiSummaryOnce({
       modelId: targetModel,
       systemPrompt,
       messages: [{ role: "user", content: userPrompt }],
+      images: validImages,
       webSearchEnabled: false,
       thinkingEnabled: false,
       timeoutMs,
@@ -2275,6 +2496,7 @@ async function callAiSummaryOnce({
       modelId: targetModel,
       systemPrompt,
       messages: [{ role: "user", content: userPrompt }],
+      images: validImages,
       webSearchEnabled: false,
       thinkingEnabled: false,
       timeoutMs,
@@ -2284,10 +2506,13 @@ async function callAiSummaryOnce({
 
   const endpoint = `${config.baseUrl}/chat/completions`;
   const headers = openAiHeaders(config);
-  const apiMessages = [
-    { role: "system", content: systemPrompt },
-    { role: "user", content: userPrompt },
-  ];
+  const apiMessages = attachImagesToOpenAiMessages(
+    [
+      { role: "system", content: systemPrompt },
+      { role: "user", content: userPrompt },
+    ],
+    validImages
+  );
 
   const attemptOnce = async (minimal = false, forceMaxCompletion = false) => {
     const controller = new AbortController();
@@ -2352,6 +2577,8 @@ module.exports = {
   resolveAiConfig,
   getPublicAiConfig,
   resolveModelEntry,
+  isVisionCapableModel,
+  resolveVisionModelChoice,
   stripAiToolCallMarkup,
   extractTextAndReasoning,
   createThinkTagStreamSplitter,

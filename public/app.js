@@ -734,6 +734,7 @@ function cloneAiMessages(messages = []) {
       reasoning: message.reasoning || "",
       results: Array.isArray(message.results) ? message.results.map((item) => ({ ...item })) : [],
       multiDocs: Array.isArray(message.multiDocs) ? message.multiDocs.map((doc) => ({ ...doc })) : null,
+      vision: message.vision && typeof message.vision === "object" ? { ...message.vision } : null,
       model: message.model,
       modelLabel: message.modelLabel || "",
       thinking: message.thinking,
@@ -966,6 +967,9 @@ function aiPendingText(prompt, mode, webSearchEnabled = false) {
     return `正在并发读取选中的 ${count || "多"} 份文档并分配上下文预算，请稍等...`;
   }
   if (mode === "item") {
+    if (state.aiDrawer?.item && aiSuggestionCategory(state.aiDrawer.item) === "images") {
+      return "正在装载原图并交由多模态视觉模型深度分析，请稍等...";
+    }
     if (/总结|摘要|概括|重点|提纲/.test(text)) return "正在读取文件并提炼重点，请稍等...";
     if (/分析|原因|对比|建议|评价/.test(text)) return "正在结合文件内容分析，请稍等...";
     if (/公式|计算|证明|推导/.test(text)) return "正在检查文件里的公式和逻辑，请稍等...";
@@ -3257,13 +3261,16 @@ function createAiMessageBubble(message, index, total, lastCompletedAssistantInde
     meta.className = "ai-message-meta";
     const modeLabel = message.thinking === false ? "直答" : "思考";
     const metaIcon = message.thinking === false ? "⚡" : "💡";
-    meta.innerHTML = `<span class="meta-icon">${metaIcon}</span> ${escapeHtml(message.modelLabel || message.model || aiModelDisplayName())} · ${modeLabel}`;
+    const visionBadgeHtml = message.vision?.enabled
+      ? `<span class="ai-vision-badge" title="${escapeHtml(message.vision.autoSwitched ? `当前所选 ${message.vision.fromModelLabel || "纯文本模型"} 不支持直接看图，已自动调用 ${message.vision.modelLabel || message.modelLabel || "视觉模型"} 直读原图` : `已直接传入 ${message.vision.imageCount || 1} 张原图进行多模态视觉解析`)}">👁 视觉直读${message.vision.autoSwitched ? " · 自动路由" : ""}</span>`
+      : "";
+    meta.innerHTML = `<span class="meta-icon">${metaIcon}</span> ${escapeHtml(message.modelLabel || message.model || aiModelDisplayName())} · ${modeLabel}${visionBadgeHtml}`;
     bubble.append(meta);
   }
   if (message.role === "assistant" && Array.isArray(message.multiDocs) && message.multiDocs.length) {
     const docs = message.multiDocs;
-    const readableCount = docs.filter((d) => d.status === "full" || d.status === "sampled").length;
-    const hasWarning = docs.some((d) => d.status !== "full");
+    const readableCount = docs.filter((d) => d.status === "full" || d.status === "sampled" || d.status === "vision").length;
+    const hasWarning = docs.some((d) => d.status !== "full" && d.status !== "vision");
     const receipt = document.createElement("div");
     receipt.className = `ai-read-receipt${hasWarning ? " has-warning" : ""}`;
     const head = document.createElement("div");
@@ -3274,9 +3281,11 @@ function createAiMessageBubble(message, index, total, lastCompletedAssistantInde
     docs.forEach((doc, idx) => {
       const pill = document.createElement("span");
       const statusCls = doc.status || "full";
-      const statusText = statusCls === "full"
-        ? "全文"
-        : (statusCls === "sampled" ? "智能节选" : (statusCls === "ocr_timeout" ? "OCR超时" : "未提取正文"));
+      const statusText = statusCls === "vision"
+        ? "原图直读"
+        : (statusCls === "full"
+          ? "全文"
+          : (statusCls === "sampled" ? "智能节选" : (statusCls === "ocr_timeout" ? "OCR超时" : "未提取正文")));
       pill.className = `ai-read-receipt-pill status-${statusCls}`;
       pill.title = `[文档 ${doc.index || idx + 1}] ${doc.name} · ${doc.note || statusText}`;
       const nameSpan = document.createElement("span");
@@ -3363,8 +3372,11 @@ function buildAiEmptyHeroElement() {
     title.textContent = `围绕「${folderName}」提问`;
     sub.textContent = "仅检索该文件夹及子目录内容，精准汇总与对比资料";
   } else if (modeKind === "file") {
-    title.textContent = "关于这份文档，想了解什么？";
-    sub.textContent = "已关联文档内容 · 支持深度解读、要点提炼与汇报大纲生成";
+    const isImageFile = Boolean(item && aiSuggestionCategory(item) === "images");
+    title.textContent = isImageFile ? "关于这张图片，想分析什么？" : "关于这份文档，想了解什么？";
+    sub.textContent = isImageFile
+      ? "已启用原生多模态视觉看图 · 支持画面解读、图表数据提取、手写公式与深度分析"
+      : "已关联文档内容 · 支持深度解读、要点提炼与汇报大纲生成";
   } else {
     title.textContent = "想查网盘里的什么资料？";
     sub.textContent = "当前范围：全部文件 · 可结合文件名、路径与全库结构智能检索";
@@ -3587,9 +3599,9 @@ function buildAiSuggestionItems() {
     if (category === "video") return [];
     if (category === "images") {
       return [
-        ["描述图片", `描述“${targetName}”这张图片的主要内容。`],
-        ["提取信息", `从“${targetName}”里提取可见的关键信息。`],
-        ["生成说明", `根据“${targetName}”生成一段图片说明。`],
+        ["深度解析画面内容", `请详细分析“${targetName}”这张图片呈现的核心主体、场景细节与视觉信息。`],
+        ["提取图内数据与文字", `请精准识别“${targetName}”中的文字、数值、公式或图表数据，并整理成结构化表格或清单。`],
+        ["专业点评与建议", `请从专业视角分析“${targetName}”的亮点与潜在问题，并给出针对性建议。`],
       ];
     }
     if (category === "slides") {
@@ -3956,6 +3968,7 @@ async function executeAiChatTurn(prompt) {
       reasoning: response.reasoning || "",
       results: response.results || [],
       multiDocs: Array.isArray(response.multiDocs) ? response.multiDocs : null,
+      vision: response.vision && typeof response.vision === "object" ? response.vision : null,
       model: response.model || aiModelDisplayName(),
       modelLabel: response.modelLabel || "",
       thinking: Boolean(response.thinking || response.reasoning),
