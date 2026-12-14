@@ -900,13 +900,25 @@ function sanitizeAiSessionsPayload(rawList) {
       const multiDocs = Array.isArray(m.multiDocs)
         ? m.multiDocs.slice(0, 8).map((d, idx) => (d && typeof d === "object" ? {
             index: Number.isFinite(Number(d.index)) ? Number(d.index) : idx + 1,
+            type: d.type === "folder" ? "folder" : "file",
             name: String(d.name || "").slice(0, 260),
             path: String(d.path || "").slice(0, 500),
             size: Number.isFinite(Number(d.size)) ? Number(d.size) : 0,
             status: String(d.status || "full").slice(0, 32),
             charsRead: Number.isFinite(Number(d.charsRead)) ? Number(d.charsRead) : 0,
             totalChars: Number.isFinite(Number(d.totalChars)) ? Number(d.totalChars) : 0,
-            note: String(d.note || "").slice(0, 200),
+            scannedCount: Number.isFinite(Number(d.scannedCount)) ? Number(d.scannedCount) : 0,
+            subfolderCount: Number.isFinite(Number(d.subfolderCount)) ? Number(d.subfolderCount) : 0,
+            truncatedScan: Boolean(d.truncatedScan),
+            lockedSubfolders: Number.isFinite(Number(d.lockedSubfolders)) ? Number(d.lockedSubfolders) : 0,
+            readFiles: Array.isArray(d.readFiles)
+              ? d.readFiles.slice(0, 12).map((rf) => (rf && typeof rf === "object" ? {
+                  relPath: String(rf.relPath || "").slice(0, 300),
+                  status: String(rf.status || "full").slice(0, 32),
+                  note: String(rf.note || "").slice(0, 200),
+                } : null)).filter(Boolean)
+              : [],
+            note: String(d.note || "").slice(0, 260),
           } : null)).filter(Boolean)
         : null;
       const webSearch = m.webSearch && typeof m.webSearch === "object"
@@ -954,7 +966,7 @@ function sanitizeAiSessionsPayload(rawList) {
           name: String(mi.name || "").slice(0, 260),
           displayName: String(mi.displayName || mi.name || "").slice(0, 260),
           size: Number.isFinite(Number(mi.size)) ? Number(mi.size) : 0,
-          type: "file",
+          type: mi.type === "folder" ? "folder" : "file",
         } : null)).filter(Boolean)
       : [];
     cleaned.push({
@@ -4524,9 +4536,200 @@ async function extractSingleMultiDocContent(target, stat) {
   return { text: normalizeMultiDocText(content || ""), ocrTimeout: false };
 }
 
+const AI_MULTI_MAX_FOLDERS = 6;
+const AI_MULTI_FOLDER_MAX_DEPTH = 4;
+const AI_MULTI_FOLDER_MAX_ENTRIES = 200;
+const AI_MULTI_FOLDER_MAX_READ_DOCS = 12;
+const AI_MULTI_MAX_VISION_IMAGES = 6;
+const AI_MULTI_TREE_BUDGET_CHARS = 12000;
+const AI_MULTI_NOISE_DIRS = new Set(["node_modules", ".git", "__pycache__", ".venv", "venv", ".idea", ".vscode"]);
+const AI_MULTI_HIGH_VALUE_EXTS = new Set([".docx", ".doc", ".pdf", ".xlsx", ".xls", ".csv", ".tsv", ".pptx", ".ppt", ".md", ".txt", ".rtf"]);
+const AI_MULTI_CODE_EXTS = new Set([".js", ".ts", ".py", ".java", ".c", ".cpp", ".h", ".go", ".rs", ".json", ".yaml", ".yml", ".xml", ".html", ".css", ".sql", ".sh", ".ps1"]);
+const AI_MULTI_LOW_VALUE_EXTS = new Set([".mp4", ".mov", ".mkv", ".avi", ".webm", ".flv", ".mp3", ".wav", ".flac", ".m4a", ".exe", ".dll", ".iso", ".bkp", ".tmp", ".bin"]);
+
+function isChildPathOf(candidateRel, parentRel) {
+  if (!candidateRel || !parentRel || candidateRel === parentRel) return false;
+  return candidateRel.startsWith(`${parentRel}/`);
+}
+
+async function scanFolderForMultiCompare(req, userId, folderRel, folderTarget) {
+  const queue = [{ rel: folderRel, abs: folderTarget, subRel: "", depth: 0 }];
+  const files = [];
+  const subfolders = [];
+  const lockedSubfolders = [];
+  const treeLines = [];
+  let scannedCount = 0;
+  let truncatedScan = false;
+
+  while (queue.length > 0) {
+    if (scannedCount >= AI_MULTI_FOLDER_MAX_ENTRIES) {
+      truncatedScan = true;
+      break;
+    }
+    const current = queue.shift();
+    let entries;
+    try {
+      entries = await fsp.readdir(current.abs, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    entries.sort((a, b) => {
+      const aDir = a.isDirectory() ? 0 : 1;
+      const bDir = b.isDirectory() ? 0 : 1;
+      if (aDir !== bDir) return aDir - bDir;
+      return a.name.localeCompare(b.name, "zh-Hans-CN");
+    });
+
+    for (const entry of entries) {
+      if (scannedCount >= AI_MULTI_FOLDER_MAX_ENTRIES) {
+        truncatedScan = true;
+        break;
+      }
+      if (isSkippedDriveEntry(entry)) continue;
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory() && AI_MULTI_NOISE_DIRS.has(entry.name.toLowerCase())) continue;
+
+      const childRel = webPath(current.rel, entry.name);
+      const childSubRel = current.subRel ? `${current.subRel}/${entry.name}` : entry.name;
+      const childAbs = path.join(current.abs, entry.name);
+      const indent = "  ".repeat(current.depth);
+      scannedCount += 1;
+
+      if (entry.isDirectory()) {
+        let unlocked = true;
+        try {
+          ensureFolderAccess(req, childRel, true);
+        } catch {
+          unlocked = false;
+        }
+        if (!unlocked) {
+          lockedSubfolders.push(childSubRel);
+          treeLines.push(`${indent}- 🔒 ${childSubRel}/（已加密未解锁，已跳过）`);
+          continue;
+        }
+        subfolders.push({ rel: childRel, subRel: childSubRel, depth: current.depth + 1 });
+        treeLines.push(`${indent}- 📁 ${childSubRel}/`);
+        if (current.depth + 1 < AI_MULTI_FOLDER_MAX_DEPTH) {
+          queue.push({ rel: childRel, abs: childAbs, subRel: childSubRel, depth: current.depth + 1 });
+        }
+      } else if (entry.isFile()) {
+        let st;
+        try {
+          st = await fsp.lstat(childAbs);
+        } catch {
+          continue;
+        }
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        const ext = path.extname(entry.name).toLowerCase();
+        const sizeLabel = st.size >= 1024 * 1024
+          ? `${(st.size / (1024 * 1024)).toFixed(1)} MB`
+          : (st.size >= 1024 ? `${(st.size / 1024).toFixed(1)} KB` : `${st.size} B`);
+        treeLines.push(`${indent}- 📄 ${childSubRel} (${sizeLabel})`);
+        files.push({
+          rel: childRel,
+          subRel: childSubRel,
+          abs: childAbs,
+          name: entry.name,
+          ext,
+          size: st.size,
+          mtimeMs: st.mtimeMs || 0,
+          stat: st,
+          depth: current.depth + 1,
+        });
+      }
+    }
+  }
+
+  return {
+    files,
+    subfolders,
+    lockedSubfolders,
+    treeLines,
+    scannedCount,
+    truncatedScan,
+  };
+}
+
+function scoreFolderCandidateFile(file, promptTerms, isCommon, visionSupported) {
+  let score = 0;
+  const hayPath = String(file.subRel || "").toLowerCase();
+  const hayName = String(file.name || "").toLowerCase();
+
+  for (const rawTerm of promptTerms) {
+    const term = String(rawTerm || "").trim().toLowerCase();
+    if (term.length < 2) continue;
+    if (hayName.includes(term)) score += 50;
+    else if (hayPath.includes(term)) score += 42;
+  }
+
+  if (isCommon) score += 22;
+
+  if (AI_MULTI_HIGH_VALUE_EXTS.has(file.ext)) score += 24;
+  else if (AI_MULTI_CODE_EXTS.has(file.ext)) score += 16;
+  else if (isVisionImageFile(file.abs)) score += visionSupported ? 15 : 6;
+  else if (file.ext === ".zip") score += 4;
+  else if (AI_MULTI_LOW_VALUE_EXTS.has(file.ext)) score -= 20;
+
+  // Shallow files get slight priority; very tiny empty files penalized
+  score += Math.max(0, 5 - file.depth) * 3;
+  if (file.size === 0) score -= 25;
+  return score;
+}
+
+function buildCrossFolderDiffOverview(folderEntries) {
+  if (folderEntries.length < 2) return "";
+  const subRelMap = new Map();
+  const nameMap = new Map();
+  for (const fe of folderEntries) {
+    const seenSub = new Set();
+    const seenName = new Set();
+    for (const f of fe.scan.files) {
+      const sk = f.subRel.toLowerCase();
+      if (!seenSub.has(sk)) {
+        seenSub.add(sk);
+        if (!subRelMap.has(sk)) subRelMap.set(sk, { display: f.subRel, folders: [] });
+        subRelMap.get(sk).folders.push(fe.index);
+      }
+      const nk = f.name.toLowerCase();
+      if (!seenName.has(nk)) {
+        seenName.add(nk);
+        if (!nameMap.has(nk)) nameMap.set(nk, { display: f.name, folders: [] });
+        nameMap.get(nk).folders.push(fe.index);
+      }
+    }
+  }
+
+  const commonItems = [];
+  for (const val of subRelMap.values()) {
+    if (val.folders.length >= 2) commonItems.push(`${val.display}（见目录 ${val.folders.join("/")}）`);
+  }
+  if (!commonItems.length) {
+    for (const val of nameMap.values()) {
+      if (val.folders.length >= 2) commonItems.push(`${val.display}（见目录 ${val.folders.join("/")}）`);
+    }
+  }
+
+  const lines = ["【跨目录文件结构差异概览】"];
+  if (commonItems.length) {
+    lines.push(`- 跨目录共有/同名对照文件（${commonItems.length} 项）：${commonItems.slice(0, 20).join("、")}${commonItems.length > 20 ? " 等" : ""}`);
+  } else {
+    lines.push("- 跨目录共有/同名文件：无完全同名文件（请结合下方各目录树按语义主题对照）");
+  }
+  for (const fe of folderEntries) {
+    const uniqueFiles = fe.scan.files
+      .filter((f) => (nameMap.get(f.name.toLowerCase())?.folders.length || 0) <= 1)
+      .slice(0, 12)
+      .map((f) => f.subRel);
+    if (uniqueFiles.length) {
+      lines.push(`- 仅 [目录 ${fe.index}: ${fe.displayName}] 独有文件示例：${uniqueFiles.join("、")}${fe.scan.files.length > uniqueFiles.length ? " 等" : ""}`);
+    }
+  }
+  return lines.join("\n");
+}
+
 async function buildAiMultiContext(req, rawPaths, prompt, requestedModelId = "") {
   if (!Array.isArray(rawPaths)) {
-    throw Object.assign(new Error("请选择要进行横向对比分析的多个文件"), { status: 400 });
+    throw Object.assign(new Error("请选择要进行横向对比分析的文件或文件夹"), { status: 400 });
   }
   const seen = new Set();
   const normalizedPaths = [];
@@ -4537,16 +4740,15 @@ async function buildAiMultiContext(req, rawPaths, prompt, requestedModelId = "")
     normalizedPaths.push(rel);
   }
   if (normalizedPaths.length < AI_MULTI_MIN_FILES) {
-    throw Object.assign(new Error(`请至少选择 ${AI_MULTI_MIN_FILES} 个文件进行多文件横向对比分析`), { status: 400 });
+    throw Object.assign(new Error(`请至少选择 ${AI_MULTI_MIN_FILES} 个文件或文件夹进行横向对比分析`), { status: 400 });
   }
   if (normalizedPaths.length > AI_MULTI_MAX_FILES) {
-    throw Object.assign(new Error(`单次最多支持同时对比 ${AI_MULTI_MAX_FILES} 个文件，请适当精简选中文件`), { status: 400 });
+    throw Object.assign(new Error(`单次最多支持同时对比 ${AI_MULTI_MAX_FILES} 项，请适当精简选中项`), { status: 400 });
   }
 
   const userId = req.user?.id || currentUserId();
-  const validatedEntries = [];
-  for (let i = 0; i < normalizedPaths.length; i++) {
-    const rel = normalizedPaths[i];
+  const rawValidated = [];
+  for (const rel of normalizedPaths) {
     rejectHiddenDrivePath(rel);
     ensureFolderAccess(req, parentWebPath(rel), true);
     const target = resolveDrivePathForUser(userId, rel);
@@ -4556,120 +4758,428 @@ async function buildAiMultiContext(req, rawPaths, prompt, requestedModelId = "")
       lstat = await fsp.lstat(target);
     } catch (err) {
       if (err?.code === "ENOENT") {
-        throw Object.assign(new Error(`选中的文件不存在或已被移除：${path.basename(rel)}`), { status: 404 });
+        throw Object.assign(new Error(`选中的项目不存在或已被移除：${path.basename(rel)}`), { status: 404 });
       }
       throw err;
     }
     if (lstat.isSymbolicLink()) {
-      throw Object.assign(new Error(`出于安全限制，不支持读取符号链接文件：${path.basename(rel)}`), { status: 403 });
+      throw Object.assign(new Error(`出于安全限制，不支持读取符号链接：${path.basename(rel)}`), { status: 403 });
     }
     if (lstat.isDirectory()) {
-      throw Object.assign(new Error("多文件对比分析仅支持勾选文件，请取消勾选文件夹后重试"), { status: 400 });
+      ensureFolderAccess(req, rel, true);
     }
-    validatedEntries.push({
-      index: i + 1,
+    rawValidated.push({
       rel,
       target,
       stat: lstat,
+      isDir: lstat.isDirectory(),
       item: aiItemForPath(rel, lstat),
     });
   }
 
+  // Deduplicate parent/child overlapping selections (keep parent folder if both parent and its descendant were selected)
+  const selectedDirRels = rawValidated.filter((e) => e.isDir).map((e) => e.rel);
+  const validatedEntries = [];
+  for (const entry of rawValidated) {
+    const coveredByParent = selectedDirRels.some((dirRel) => isChildPathOf(entry.rel, dirRel));
+    if (coveredByParent) continue;
+    validatedEntries.push({
+      ...entry,
+      index: validatedEntries.length + 1,
+      displayName: entry.item.displayName || entry.item.name,
+    });
+  }
+
+  if (validatedEntries.length < AI_MULTI_MIN_FILES) {
+    throw Object.assign(new Error(`去除父子重叠目录后不足 ${AI_MULTI_MIN_FILES} 项，请至少选择 ${AI_MULTI_MIN_FILES} 个独立文件或文件夹`), { status: 400 });
+  }
+  const folderEntries = validatedEntries.filter((e) => e.isDir);
+  if (folderEntries.length > AI_MULTI_MAX_FOLDERS) {
+    throw Object.assign(new Error(`单次最多支持同时对比 ${AI_MULTI_MAX_FOLDERS} 个文件夹（总计最多 ${AI_MULTI_MAX_FILES} 项），请适当精简`), { status: 400 });
+  }
+
   const visionChoice = aiProvider.resolveVisionModelChoice(AI_CONFIG, requestedModelId);
-  let visionBytesUsed = 0;
-  const visionImages = [];
-
-  const extractedList = await runWithConcurrency(validatedEntries, AI_MULTI_CONCURRENCY, async (entry) => {
-    try {
-      if (visionChoice.supported && isVisionImageFile(entry.target) && entry.stat.size <= AI_VISION_MAX_IMAGE_BYTES) {
-        const visionImg = await readImageForAiVision(entry.target, entry.stat, entry.item.displayName || entry.item.name, entry.index);
-        if (visionImg && visionBytesUsed + visionImg.bytes <= AI_VISION_MAX_TOTAL_BYTES) {
-          visionBytesUsed += visionImg.bytes;
-          return { ...entry, rawText: "", ocrTimeout: false, visionImg };
-        }
-      }
-      const extracted = await extractSingleMultiDocContent(entry.target, entry.stat);
-      return { ...entry, rawText: extracted.text, ocrTimeout: extracted.ocrTimeout, visionImg: null };
-    } catch (err) {
-      console.warn("多文件对比内容提取失败：", entry.rel, err.message);
-      return { ...entry, rawText: "", ocrTimeout: false, visionImg: null };
-    }
-  });
-
   const totalBudget = isLongContextAiModel(requestedModelId)
     ? AI_MULTI_LONG_CONTEXT_BUDGET
     : AI_MULTI_STD_CONTEXT_BUDGET;
-  const budgets = allocateMultiFileBudgets(
-    extractedList.map((e) => e.rawText.length),
-    totalBudget
-  );
   const promptKeywords = [
     ...aiPromptSearchTerms(prompt),
     ...aiPromptContentTerms(prompt),
   ];
 
-  const multiDocs = [];
-  const docBlocks = [];
-  let readableCount = 0;
+  // Fast Path 1: Pure multi-file comparison (100% compatible with existing behavior)
+  if (folderEntries.length === 0) {
+    let visionBytesUsed = 0;
+    let visionCountUsed = 0;
+    const visionImages = [];
 
-  for (let i = 0; i < extractedList.length; i++) {
-    const entry = extractedList[i];
-    const totalChars = entry.rawText.length;
-    const budget = budgets[i] || 0;
-    const sizeKb = entry.stat.size >= 1024
-      ? `${(entry.stat.size / 1024).toFixed(1)} KB`
-      : `${entry.stat.size} B`;
+    const extractedList = await runWithConcurrency(validatedEntries, AI_MULTI_CONCURRENCY, async (entry) => {
+      try {
+        if (
+          visionChoice.supported &&
+          visionCountUsed < AI_MULTI_MAX_VISION_IMAGES &&
+          isVisionImageFile(entry.target) &&
+          entry.stat.size <= AI_VISION_MAX_IMAGE_BYTES
+        ) {
+          const visionImg = await readImageForAiVision(entry.target, entry.stat, entry.displayName, entry.index);
+          if (visionImg && visionCountUsed < AI_MULTI_MAX_VISION_IMAGES && visionBytesUsed + visionImg.bytes <= AI_VISION_MAX_TOTAL_BYTES) {
+            visionBytesUsed += visionImg.bytes;
+            visionCountUsed += 1;
+            return { ...entry, rawText: "", ocrTimeout: false, visionImg };
+          }
+        }
+        const extracted = await extractSingleMultiDocContent(entry.target, entry.stat);
+        return { ...entry, rawText: extracted.text, ocrTimeout: extracted.ocrTimeout, visionImg: null };
+      } catch (err) {
+        console.warn("多文件对比内容提取失败：", entry.rel, err.message);
+        return { ...entry, rawText: "", ocrTimeout: false, visionImg: null };
+      }
+    });
+
+    const budgets = allocateMultiFileBudgets(
+      extractedList.map((e) => e.rawText.length),
+      totalBudget
+    );
+
+    const multiDocs = [];
+    const docBlocks = [];
+    let readableCount = 0;
+
+    for (let i = 0; i < extractedList.length; i++) {
+      const entry = extractedList[i];
+      const totalChars = entry.rawText.length;
+      const budget = budgets[i] || 0;
+      const sizeKb = entry.stat.size >= 1024
+        ? `${(entry.stat.size / 1024).toFixed(1)} KB`
+        : `${entry.stat.size} B`;
+      let status = "full";
+      let note = "";
+      let finalText = "";
+
+      if (entry.visionImg) {
+        visionImages.push(entry.visionImg);
+        const imgOrder = visionImages.length;
+        readableCount += 1;
+        status = "vision";
+        note = `原图直传视觉解析（第 ${imgOrder} 张附图，${sizeKb}）`;
+        finalText = `（该文件为原始图像，已按顺序作为第 ${imgOrder} 张附图直接传入，请直接结合第 ${imgOrder} 张原图画面进行对比分析，引用时请标注 [文档 ${entry.index}: ${entry.displayName}]。）`;
+      } else if (entry.ocrTimeout) {
+        status = "ocr_timeout";
+        note = "图片 OCR 识别超时，已跳过正文提取";
+      } else if (!totalChars) {
+        status = "unreadable";
+        note = "暂无法提取正文（可能为扫描件、音视频或二进制文件）";
+      } else {
+        readableCount += 1;
+        const sampledResult = sampleMultiDocToBudget(entry.rawText, budget, promptKeywords);
+        finalText = sampledResult.text;
+        if (sampledResult.sampled) {
+          status = "sampled";
+          note = `全文共 ${totalChars} 字，已按预算智能节选约 ${finalText.length} 字（含首部/相关段落/尾部）`;
+        } else {
+          status = "full";
+          note = `全文完整读取（共 ${totalChars} 字）`;
+        }
+      }
+
+      multiDocs.push({
+        index: entry.index,
+        type: "file",
+        name: entry.displayName,
+        path: entry.item.path,
+        size: entry.stat.size,
+        status,
+        charsRead: finalText.length,
+        totalChars,
+        note,
+      });
+
+      const header = `=== [文档 ${entry.index}] ${entry.displayName}（路径：${entry.item.path} | 大小：${sizeKb} | 修改时间：${entry.stat.mtime.toISOString()} | 读取状态：${note}）===`;
+      const body = finalText || `（该文档${note}，请勿编造其正文内容，仅可参考文件名与基础属性。）`;
+      docBlocks.push(`${header}\n${body}\n=== [文档 ${entry.index} 结束] ===`);
+    }
+
+    const overviewLines = [
+      `本次多文件横向对比共选中 ${multiDocs.length} 份文件，成功读取 ${readableCount} 份${visionImages.length ? `（其中 ${visionImages.length} 张图片以原图视觉直传）` : ""}：`,
+      ...multiDocs.map((d) => `- [文档 ${d.index}] ${d.name}（${d.note}）`),
+      "",
+      ...docBlocks,
+    ];
+
+    return {
+      context: overviewLines.join("\n"),
+      results: validatedEntries.map((e) => e.item),
+      multiDocs,
+      images: visionImages,
+    };
+  }
+
+  // Path 2: Multi-folder or Folder + File mixed comparison
+  const fileEntries = validatedEntries.filter((e) => !e.isDir);
+
+  // 1. Concurrent BFS scan of every selected folder (max depth 4, max 200 entries each)
+  await runWithConcurrency(folderEntries, AI_MULTI_CONCURRENCY, async (fe) => {
+    fe.scan = await scanFolderForMultiCompare(req, userId, fe.rel, fe.target);
+  });
+
+  // 2. Cross-folder common file detection for scoring & overview
+  const crossNameCounts = new Map();
+  for (const fe of folderEntries) {
+    const localNames = new Set(fe.scan.files.map((f) => f.name.toLowerCase()));
+    for (const nk of localNames) {
+      crossNameCounts.set(nk, (crossNameCounts.get(nk) || 0) + 1);
+    }
+  }
+
+  // 3. Score candidate files inside each folder by user prompt relevance + overlap + value
+  const promptTerms = [
+    ...promptKeywords,
+    ...String(prompt || "")
+      .split(/[\s,，。；;、：:！？!?()（）【】[\]《》"'/\\]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 2),
+  ];
+  const uniquePromptTerms = [...new Set(promptTerms)].slice(0, 24);
+
+  for (const fe of folderEntries) {
+    fe.rankedFiles = [...fe.scan.files]
+      .map((f) => ({
+        ...f,
+        _score: scoreFolderCandidateFile(
+          f,
+          uniquePromptTerms,
+          (crossNameCounts.get(f.name.toLowerCase()) || 0) >= 2,
+          visionChoice.supported
+        ),
+      }))
+      .sort((a, b) => {
+        if (b._score !== a._score) return b._score - a._score;
+        return (b.mtimeMs || 0) - (a.mtimeMs || 0);
+      });
+  }
+
+  // 4. Water-filling fair read quota allocation: direct files 100% guaranteed, remaining slots split fairly across folders
+  const remainingReadSlots = Math.max(0, AI_MULTI_FOLDER_MAX_READ_DOCS - fileEntries.length);
+  const folderQuotas = allocateMultiFileBudgets(
+    folderEntries.map((fe) => fe.rankedFiles.length),
+    remainingReadSlots
+  );
+
+  // Build unified extraction task list
+  const readTasks = [];
+  for (const fe of fileEntries) {
+    readTasks.push({
+      ownerEntry: fe,
+      isDirectFile: true,
+      rel: fe.rel,
+      subRel: fe.displayName,
+      abs: fe.target,
+      stat: fe.stat,
+      name: fe.displayName,
+    });
+  }
+  folderEntries.forEach((fe, idx) => {
+    const quota = folderQuotas[idx] || 0;
+    const chosenFiles = fe.rankedFiles.slice(0, quota);
+    for (const cf of chosenFiles) {
+      readTasks.push({
+        ownerEntry: fe,
+        isDirectFile: false,
+        rel: cf.rel,
+        subRel: cf.subRel,
+        abs: cf.abs,
+        stat: cf.stat,
+        name: cf.name,
+      });
+    }
+  });
+
+  // 5. Concurrent extraction (3 workers) with vision cap (<=6 images, <=24MB)
+  let visionBytesUsed = 0;
+  let visionCountUsed = 0;
+  const visionImages = [];
+
+  const extractedTasks = await runWithConcurrency(readTasks, AI_MULTI_CONCURRENCY, async (task) => {
+    try {
+      if (
+        visionChoice.supported &&
+        visionCountUsed < AI_MULTI_MAX_VISION_IMAGES &&
+        isVisionImageFile(task.abs) &&
+        task.stat.size <= AI_VISION_MAX_IMAGE_BYTES
+      ) {
+        const visionImg = await readImageForAiVision(task.abs, task.stat, task.subRel, task.ownerEntry.index);
+        if (visionImg && visionCountUsed < AI_MULTI_MAX_VISION_IMAGES && visionBytesUsed + visionImg.bytes <= AI_VISION_MAX_TOTAL_BYTES) {
+          visionBytesUsed += visionImg.bytes;
+          visionCountUsed += 1;
+          return { ...task, rawText: "", ocrTimeout: false, visionImg };
+        }
+      }
+      const extracted = await extractSingleMultiDocContent(task.abs, task.stat);
+      return { ...task, rawText: extracted.text, ocrTimeout: extracted.ocrTimeout, visionImg: null };
+    } catch (err) {
+      console.warn("多文件夹对比内容提取失败：", task.rel, err.message);
+      return { ...task, rawText: "", ocrTimeout: false, visionImg: null };
+    }
+  });
+
+  // 6. Reserve tree budget & water-fill remaining text budget across all extracted text tasks
+  const perFolderTreeCap = Math.max(1200, Math.floor(AI_MULTI_TREE_BUDGET_CHARS / Math.max(1, folderEntries.length)));
+  let totalTreeCharsUsed = 0;
+  for (const fe of folderEntries) {
+    const rawTree = fe.scan.treeLines.length ? fe.scan.treeLines.join("\n") : "- （空文件夹）";
+    fe.formattedTree = rawTree.length > perFolderTreeCap
+      ? `${rawTree.slice(0, perFolderTreeCap)}\n...（目录树已按预算截断）`
+      : rawTree;
+    totalTreeCharsUsed += fe.formattedTree.length;
+  }
+
+  const textDocBudget = Math.max(16000, totalBudget - Math.min(AI_MULTI_TREE_BUDGET_CHARS, totalTreeCharsUsed));
+  const taskBudgets = allocateMultiFileBudgets(
+    extractedTasks.map((t) => t.rawText.length),
+    textDocBudget
+  );
+
+  // Finalize per-task sampled text & status
+  const taskResultsByOwner = new Map();
+  for (let i = 0; i < extractedTasks.length; i++) {
+    const t = extractedTasks[i];
+    const totalChars = t.rawText.length;
+    const budget = taskBudgets[i] || 0;
+    const sizeKb = t.stat.size >= 1024
+      ? `${(t.stat.size / 1024).toFixed(1)} KB`
+      : `${t.stat.size} B`;
     let status = "full";
     let note = "";
     let finalText = "";
 
-    if (entry.visionImg) {
-      visionImages.push(entry.visionImg);
+    if (t.visionImg) {
+      visionImages.push(t.visionImg);
       const imgOrder = visionImages.length;
-      readableCount += 1;
       status = "vision";
-      note = `原图直传视觉解析（第 ${imgOrder} 张附图，${sizeKb}）`;
-      finalText = `（该文件为原始图像，已按顺序作为第 ${imgOrder} 张附图直接传入，请直接结合第 ${imgOrder} 张原图画面进行对比分析，引用时请标注 [文档 ${entry.index}: ${entry.item.displayName || entry.item.name}]。）`;
-    } else if (entry.ocrTimeout) {
+      note = `原图直读（第 ${imgOrder} 张附图，${sizeKb}）`;
+      const refLabel = t.isDirectFile
+        ? `[文档 ${t.ownerEntry.index}: ${t.ownerEntry.displayName}]`
+        : `[目录 ${t.ownerEntry.index}: ${t.ownerEntry.displayName} / ${t.subRel}]`;
+      finalText = `（该文件为原始图像，已按顺序作为第 ${imgOrder} 张附图直传，请结合第 ${imgOrder} 张原图画面分析并标注 ${refLabel}。）`;
+    } else if (t.ocrTimeout) {
       status = "ocr_timeout";
-      note = "图片 OCR 识别超时，已跳过正文提取";
+      note = "图片 OCR 超时，已跳过正文";
     } else if (!totalChars) {
       status = "unreadable";
-      note = "暂无法提取正文（可能为扫描件、音视频或二进制文件）";
+      note = "暂无法提取正文";
     } else {
-      readableCount += 1;
-      const sampledResult = sampleMultiDocToBudget(entry.rawText, budget, promptKeywords);
-      finalText = sampledResult.text;
-      if (sampledResult.sampled) {
+      const sampled = sampleMultiDocToBudget(t.rawText, budget, promptKeywords);
+      finalText = sampled.text;
+      if (sampled.sampled) {
         status = "sampled";
-        note = `全文共 ${totalChars} 字，已按预算智能节选约 ${finalText.length} 字（含首部/相关段落/尾部）`;
+        note = `共 ${totalChars} 字，已智能节选约 ${finalText.length} 字`;
       } else {
         status = "full";
-        note = `全文完整读取（共 ${totalChars} 字）`;
+        note = `全文读取（${totalChars} 字）`;
       }
     }
 
-    multiDocs.push({
-      index: entry.index,
-      name: entry.item.displayName || entry.item.name,
-      path: entry.item.path,
-      size: entry.stat.size,
-      status,
-      charsRead: finalText.length,
-      totalChars,
-      note,
-    });
-
-    const header = `=== [文档 ${entry.index}] ${entry.item.displayName || entry.item.name}（路径：${entry.item.path} | 大小：${sizeKb} | 修改时间：${entry.stat.mtime.toISOString()} | 读取状态：${note}）===`;
-    const body = finalText || `（该文档${note}，请勿编造其正文内容，仅可参考文件名与基础属性。）`;
-    docBlocks.push(`${header}\n${body}\n=== [文档 ${entry.index} 结束] ===`);
+    const doneTask = { ...t, status, note, finalText, totalChars, sizeKb };
+    if (!taskResultsByOwner.has(t.ownerEntry.index)) {
+      taskResultsByOwner.set(t.ownerEntry.index, []);
+    }
+    taskResultsByOwner.get(t.ownerEntry.index).push(doneTask);
   }
 
+  // 7. Assemble ordered structured context blocks & multiDocs receipt
+  const multiDocs = [];
+  const sectionBlocks = [];
+  let totalReadDocsCount = 0;
+
+  for (const entry of validatedEntries) {
+    const ownedTasks = taskResultsByOwner.get(entry.index) || [];
+    if (!entry.isDir) {
+      const t = ownedTasks[0];
+      const status = t?.status || "unreadable";
+      const note = t?.note || "暂无法提取正文";
+      const finalText = t?.finalText || "";
+      if (status === "full" || status === "sampled" || status === "vision") totalReadDocsCount += 1;
+      multiDocs.push({
+        index: entry.index,
+        type: "file",
+        name: entry.displayName,
+        path: entry.item.path,
+        size: entry.stat.size,
+        status,
+        charsRead: finalText.length,
+        totalChars: t?.totalChars || 0,
+        note,
+      });
+      const sizeKb = t?.sizeKb || `${entry.stat.size} B`;
+      const header = `=== [文档 ${entry.index}] ${entry.displayName}（路径：${entry.item.path} | 大小：${sizeKb} | 读取状态：${note}）===`;
+      const body = finalText || `（该文档${note}，请勿编造内容。）`;
+      sectionBlocks.push(`${header}\n${body}\n=== [文档 ${entry.index} 结束] ===`);
+    } else {
+      const scan = entry.scan;
+      const readFiles = ownedTasks.map((t) => ({
+        relPath: t.subRel,
+        status: t.status,
+        note: t.note,
+      }));
+      const readableHere = ownedTasks.filter((t) => t.status === "full" || t.status === "sampled" || t.status === "vision").length;
+      totalReadDocsCount += readableHere;
+      const lockedCount = scan.lockedSubfolders.length;
+      const noteParts = [
+        `扫描 ${scan.scannedCount} 项${scan.truncatedScan ? "（已达单目录 200 项上限）" : ""}`,
+        `含 ${scan.subfolders.length} 个子目录`,
+        `已精读 ${readableHere}/${ownedTasks.length} 份核心文件`,
+      ];
+      if (lockedCount > 0) noteParts.push(`跳过 ${lockedCount} 个未解锁加密子目录`);
+      const folderNote = noteParts.join(" · ");
+
+      multiDocs.push({
+        index: entry.index,
+        type: "folder",
+        name: entry.displayName,
+        path: entry.item.path,
+        size: 0,
+        status: "folder",
+        charsRead: ownedTasks.reduce((acc, t) => acc + (t.finalText?.length || 0), 0),
+        totalChars: ownedTasks.reduce((acc, t) => acc + (t.totalChars || 0), 0),
+        scannedCount: scan.scannedCount,
+        subfolderCount: scan.subfolders.length,
+        truncatedScan: scan.truncatedScan,
+        lockedSubfolders: lockedCount,
+        readFiles,
+        note: folderNote,
+      });
+
+      const subBlocks = ownedTasks.map((t) => {
+        const subHeader = `--- [目录 ${entry.index}: ${entry.displayName} / ${t.subRel}]（${t.sizeKb} | ${t.note}）---`;
+        return `${subHeader}\n${t.finalText || `（${t.note}）`}`;
+      });
+
+      const folderHeader = `=== [目录 ${entry.index}] ${entry.displayName}（路径：${entry.item.path} | ${folderNote}）===`;
+      const parts = [
+        folderHeader,
+        `【目录结构树（最多展示 ${AI_MULTI_FOLDER_MAX_DEPTH} 层）】\n${entry.formattedTree}`,
+      ];
+      if (subBlocks.length) {
+        parts.push(`【已精选并并发精读的核心文件内容（共 ${subBlocks.length} 份）】\n${subBlocks.join("\n\n")}`);
+      } else {
+        parts.push("【说明】该文件夹内未发现可提取正文的文档文件，仅提供上述目录结构供对比。");
+      }
+      parts.push(`=== [目录 ${entry.index} 结束] ===`);
+      sectionBlocks.push(parts.join("\n\n"));
+    }
+  }
+
+  const diffOverview = buildCrossFolderDiffOverview(folderEntries);
+  const modeSummaryLabel = fileEntries.length > 0
+    ? `多对象混合对比（${folderEntries.length} 个文件夹 + ${fileEntries.length} 个单文件）`
+    : `多文件夹对比（共 ${folderEntries.length} 个文件夹）`;
+
   const overviewLines = [
-    `本次多文件横向对比共选中 ${multiDocs.length} 份文件，成功读取 ${readableCount} 份${visionImages.length ? `（其中 ${visionImages.length} 张图片以原图视觉直传）` : ""}：`,
-    ...multiDocs.map((d) => `- [文档 ${d.index}] ${d.name}（${d.note}）`),
+    `本次${modeSummaryLabel}，共精选并成功精读 ${totalReadDocsCount} 份核心文档${visionImages.length ? `（含 ${visionImages.length} 张原图视觉直传）` : ""}：`,
+    ...multiDocs.map((d) => `- [${d.type === "folder" ? "目录" : "文档"} ${d.index}] ${d.name}（${d.note}）`),
+    ...(diffOverview ? ["", diffOverview] : []),
     "",
-    ...docBlocks,
+    ...sectionBlocks,
   ];
 
   return {

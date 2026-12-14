@@ -15305,6 +15305,23 @@ html[data-theme="dark"] .changelog-ver-badge {
   background: rgba(240, 249, 255, 0.92);
 }
 
+/* v1.4.22 多文件夹 / 混合对比胶囊与回执样式 */
+#aiContextCard[data-mode="multi"] .ai-multi-chip.is-folder {
+  background: linear-gradient(180deg, #fffdf6 0%, #fff8e6 100%) !important;
+  border-color: rgba(245, 158, 11, 0.34) !important;
+}
+
+#aiContextCard[data-mode="multi"] .ai-multi-chip.is-folder .ai-multi-chip-idx {
+  background: linear-gradient(135deg, #d97706, #f59e0b) !important;
+  color: #ffffff !important;
+}
+
+.ai-read-receipt-pill.status-folder {
+  border-color: rgba(245, 158, 11, 0.34);
+  color: #92400e;
+  background: rgba(255, 251, 235, 0.92);
+}
+
 /* 多文件对比空态图标 */
 .ai-empty-emblem.multi-mode {
   background: linear-gradient(135deg, #2563eb 0%, #0ea5e9 55%, #06b6d4 100%);

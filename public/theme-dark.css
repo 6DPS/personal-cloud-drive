@@ -2718,6 +2718,22 @@ html[data-theme="dark"] .ai-read-receipt-pill.status-vision {
   color: #bae6fd !important;
 }
 
+html[data-theme="dark"] #aiContextCard[data-mode="multi"] .ai-multi-chip.is-folder {
+  background: rgba(120, 53, 15, 0.28) !important;
+  border-color: rgba(251, 191, 36, 0.36) !important;
+}
+
+html[data-theme="dark"] #aiContextCard[data-mode="multi"] .ai-multi-chip.is-folder .ai-multi-chip-idx {
+  background: #d97706 !important;
+  color: #ffffff !important;
+}
+
+html[data-theme="dark"] .ai-read-receipt-pill.status-folder {
+  background: rgba(120, 53, 15, 0.3) !important;
+  border-color: rgba(251, 191, 36, 0.36) !important;
+  color: #fde68a !important;
+}
+
 html[data-theme="dark"] .ai-read-receipt {
   background: rgba(6, 78, 59, 0.28) !important;
   border-color: rgba(52, 211, 153, 0.3) !important;

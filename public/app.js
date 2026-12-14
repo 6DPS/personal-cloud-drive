@@ -667,27 +667,75 @@ function openAiGlobalSearchPlaceholder() {
 
 const AI_MULTI_MIN_FILES = 2;
 const AI_MULTI_MAX_FILES = 8;
+const AI_MULTI_MAX_FOLDERS = 6;
 
 function normalizeAiMultiItems(items = []) {
   if (!Array.isArray(items)) return [];
   const seen = new Set();
-  const out = [];
+  const rawList = [];
   for (const raw of items) {
     if (!raw || typeof raw !== "object") continue;
-    if (raw.type === "folder") continue;
-    const p = String(raw.path || "").trim();
+    const p = String(raw.path || "").trim().replace(/^\/+|\/+$/g, "");
     if (!p || seen.has(p)) continue;
     seen.add(p);
-    out.push({
+    rawList.push({
       path: p,
       name: String(raw.name || p.split("/").pop() || ""),
       displayName: String(raw.displayName || raw.name || p.split("/").pop() || ""),
       size: Number.isFinite(Number(raw.size)) ? Number(raw.size) : 0,
-      type: "file",
+      type: raw.type === "folder" ? "folder" : "file",
     });
+  }
+  const folderPaths = rawList.filter((it) => it.type === "folder").map((it) => it.path);
+  const out = [];
+  for (const item of rawList) {
+    const coveredByParent = folderPaths.some((fp) => fp !== item.path && item.path.startsWith(`${fp}/`));
+    if (coveredByParent) continue;
+    out.push(item);
     if (out.length >= AI_MULTI_MAX_FILES) break;
   }
   return out;
+}
+
+function describeAiMultiSelection(items = []) {
+  const list = normalizeAiMultiItems(items);
+  const total = list.length;
+  const folderCount = list.filter((it) => it.type === "folder").length;
+  const fileCount = total - folderCount;
+  if (folderCount > 0 && fileCount === 0) {
+    return {
+      total,
+      folderCount,
+      fileCount,
+      kind: "folders",
+      titleText: "AI 多文件夹对比",
+      badgeText: `${folderCount} 个目录`,
+      unitLabel: `${folderCount} 个文件夹`,
+      historyBadgeText: `多文件夹对比 · ${folderCount} 个目录`,
+    };
+  }
+  if (folderCount > 0 && fileCount > 0) {
+    return {
+      total,
+      folderCount,
+      fileCount,
+      kind: "mixed",
+      titleText: "AI 混合对比",
+      badgeText: `${total} 项`,
+      unitLabel: `${folderCount} 个文件夹 + ${fileCount} 个文件`,
+      historyBadgeText: `混合对比 · ${folderCount}目录+${fileCount}文件`,
+    };
+  }
+  return {
+    total,
+    folderCount,
+    fileCount,
+    kind: "files",
+    titleText: "AI 多文件对比",
+    badgeText: `${total} 份文档`,
+    unitLabel: `${total} 份文档`,
+    historyBadgeText: total ? `多文件对比 · ${total} 份` : "多文件对比",
+  };
 }
 
 function buildAiMultiScopeKey(items = []) {
@@ -700,8 +748,8 @@ function aiInitialMessages(mode, item = null) {
   const currentScope = getCurrentAiScope();
   let targetLabel = "全部文件";
   if (currentScope.type === "multi") {
-    const count = (currentScope.multiItems || []).length;
-    targetLabel = count ? `已选中的 ${count} 份文档进行横向对比分析` : "选中的多份文档进行横向对比分析";
+    const desc = describeAiMultiSelection(currentScope.multiItems || []);
+    targetLabel = desc.total ? `已选中的 ${desc.unitLabel}进行横向对比分析` : "选中的多个对象进行横向对比分析";
   } else if (currentScope.type === "item") {
     targetLabel = `当前文件“${currentScope.label}”`;
   } else if (currentScope.type === "folder") {
@@ -963,8 +1011,11 @@ function aiModelModeLabel() {
 function aiPendingText(prompt, mode, webSearchEnabled = false) {
   const text = String(prompt || "");
   if (mode === "multi") {
-    const count = (state.aiDrawer?.multiItems || []).length;
-    return `正在并发读取选中的 ${count || "多"} 份文档并分配上下文预算，请稍等...`;
+    const desc = describeAiMultiSelection(state.aiDrawer?.multiItems || []);
+    if (desc.folderCount > 0) {
+      return `正在并发扫描 ${desc.unitLabel} 的目录结构并按提示词精选核心文件精读，请稍等...`;
+    }
+    return `正在并发读取选中的 ${desc.total || "多"} 份文档并分配上下文预算，请稍等...`;
   }
   if (mode === "item") {
     if (state.aiDrawer?.item && aiSuggestionCategory(state.aiDrawer.item) === "images") {
@@ -1296,9 +1347,10 @@ function getCurrentAiScope() {
     const parentPath = String(state.aiDrawer.parentScopePath || "").trim();
     const parentScopeKey = parentPath ? `folder:${parentPath}` : "global";
     const firstLabel = multiItems[0] ? (multiItems[0].displayName || multiItems[0].name) : "";
+    const desc = describeAiMultiSelection(multiItems);
     const label = multiItems.length
-      ? `${firstLabel} 等 ${multiItems.length} 份文档`
-      : "多文件对比";
+      ? `${firstLabel} 等 ${desc.unitLabel}`
+      : "多对象对比";
     return {
       type: "multi",
       key: buildAiMultiScopeKey(multiItems),
@@ -1569,14 +1621,14 @@ function renderAiHistoryPanel() {
   sessions.forEach((session) => {
     const isCurrent = session.id === state.currentAiSessionId;
     const isMultiSession = session.scopeType === "multi" || session.mode === "multi";
-    const multiDocCount = Array.isArray(session.multiItems) ? session.multiItems.length : 0;
-    const multiFileNamesTitle = isMultiSession && multiDocCount
-      ? session.multiItems.map((mi, idx) => `[${idx + 1}] ${mi.displayName || mi.name}`).join("、")
+    const multiDesc = isMultiSession ? describeAiMultiSelection(session.multiItems || []) : null;
+    const multiFileNamesTitle = isMultiSession && multiDesc?.total
+      ? (session.multiItems || []).map((mi, idx) => `[${idx + 1}] ${mi.type === "folder" ? "📁 " : ""}${mi.displayName || mi.name}`).join("、")
       : "";
     const timeStr = formatAiSessionTime(session.updatedAt);
     const turnCount = (session.messages || []).filter((m) => m.role === "user").length;
     const scopeBadgeLabel = isMultiSession
-      ? (multiFileNamesTitle || session.targetLabel || "多文件对比")
+      ? (multiFileNamesTitle || session.targetLabel || "横向对比")
       : (session.targetLabel || (currentScope.type === "item" ? currentScope.label : (currentScope.type === "folder" ? `文件夹: ${currentScope.label}` : "全局资料库")));
 
     const card = document.createElement("div");
@@ -1587,7 +1639,7 @@ function renderAiHistoryPanel() {
       <div class="ai-history-card-header">
         <div class="ai-history-card-title-row">
           <strong class="ai-history-card-title" title="${escapeHtml(session.title)} (双击或点击铅笔可修改名称)">${escapeHtml(session.title)}</strong>
-          ${isMultiSession ? `<span class="ai-history-card-badge multi" title="${escapeHtml(multiFileNamesTitle)}">多文件对比${multiDocCount ? ` · ${multiDocCount} 份` : ""}</span>` : ""}
+          ${isMultiSession ? `<span class="ai-history-card-badge multi" title="${escapeHtml(multiFileNamesTitle)}">${escapeHtml(multiDesc?.historyBadgeText || "多文件对比")}</span>` : ""}
           ${isCurrent ? '<span class="ai-history-card-badge current">当前</span>' : ""}
         </div>
         <div class="ai-history-card-actions">
@@ -2515,9 +2567,12 @@ function renderAiContextCard() {
     const chips = document.createElement("div");
     chips.className = "ai-multi-chips";
     items.forEach((doc, idx) => {
+      const isFolderDoc = doc.type === "folder";
       const chip = document.createElement("div");
-      chip.className = "ai-multi-chip";
-      chip.title = `${doc.displayName || doc.name} (${formatSize(doc.size)})`;
+      chip.className = `ai-multi-chip${isFolderDoc ? " is-folder" : ""}`;
+      chip.title = isFolderDoc
+        ? `文件夹：${doc.displayName || doc.name}（${doc.path}）`
+        : `${doc.displayName || doc.name} (${formatSize(doc.size)})`;
 
       const num = document.createElement("em");
       num.className = "ai-multi-chip-idx";
@@ -2525,7 +2580,7 @@ function renderAiContextCard() {
 
       const label = document.createElement("div");
       label.className = "ai-multi-chip-name";
-      label.textContent = doc.displayName || doc.name;
+      label.textContent = isFolderDoc ? `📁 ${doc.displayName || doc.name}` : (doc.displayName || doc.name);
 
       chip.append(num, label);
 
@@ -3269,28 +3324,50 @@ function createAiMessageBubble(message, index, total, lastCompletedAssistantInde
   }
   if (message.role === "assistant" && Array.isArray(message.multiDocs) && message.multiDocs.length) {
     const docs = message.multiDocs;
-    const readableCount = docs.filter((d) => d.status === "full" || d.status === "sampled" || d.status === "vision").length;
-    const hasWarning = docs.some((d) => d.status !== "full" && d.status !== "vision");
+    const hasFolders = docs.some((d) => d.type === "folder" || d.status === "folder");
+    const readableCount = docs.filter((d) => d.status === "folder" || d.status === "full" || d.status === "sampled" || d.status === "vision").length;
+    const hasWarning = docs.some((d) => {
+      if (d.type === "folder" || d.status === "folder") {
+        return Boolean(d.lockedSubfolders > 0 || d.truncatedScan);
+      }
+      return d.status !== "full" && d.status !== "vision";
+    });
     const receipt = document.createElement("div");
     receipt.className = `ai-read-receipt${hasWarning ? " has-warning" : ""}`;
     const head = document.createElement("div");
     head.className = "ai-read-receipt-head";
-    head.textContent = `${hasWarning ? "ℹ" : "✓"} 已并发读取 ${readableCount}/${docs.length} 份文档`;
+    head.textContent = hasFolders
+      ? `${hasWarning ? "ℹ" : "✓"} 已并发扫描并解析 ${readableCount}/${docs.length} 个对比对象`
+      : `${hasWarning ? "ℹ" : "✓"} 已并发读取 ${readableCount}/${docs.length} 份文档`;
     const list = document.createElement("div");
     list.className = "ai-read-receipt-list";
     docs.forEach((doc, idx) => {
+      const isFolderDoc = doc.type === "folder" || doc.status === "folder";
       const pill = document.createElement("span");
-      const statusCls = doc.status || "full";
-      const statusText = statusCls === "vision"
-        ? "原图直读"
-        : (statusCls === "full"
-          ? "全文"
-          : (statusCls === "sampled" ? "智能节选" : (statusCls === "ocr_timeout" ? "OCR超时" : "未提取正文")));
+      const statusCls = isFolderDoc ? "folder" : (doc.status || "full");
+      let statusText = "";
+      let tooltip = "";
+      if (isFolderDoc) {
+        const readList = Array.isArray(doc.readFiles) ? doc.readFiles : [];
+        const scanned = Number(doc.scannedCount || 0);
+        statusText = `扫 ${scanned} 项 / 精读 ${readList.length} 份${doc.lockedSubfolders ? ` · 跳过${doc.lockedSubfolders}加密` : ""}`;
+        const readDetail = readList.length
+          ? `\n已精读：${readList.map((rf) => `${rf.relPath} (${rf.note || rf.status})`).join("；")}`
+          : "";
+        tooltip = `[目录 ${doc.index || idx + 1}] ${doc.name} · ${doc.note || statusText}${readDetail}`;
+      } else {
+        statusText = statusCls === "vision"
+          ? "原图直读"
+          : (statusCls === "full"
+            ? "全文"
+            : (statusCls === "sampled" ? "智能节选" : (statusCls === "ocr_timeout" ? "OCR超时" : "未提取正文")));
+        tooltip = `[文档 ${doc.index || idx + 1}] ${doc.name} · ${doc.note || statusText}`;
+      }
       pill.className = `ai-read-receipt-pill status-${statusCls}`;
-      pill.title = `[文档 ${doc.index || idx + 1}] ${doc.name} · ${doc.note || statusText}`;
+      pill.title = tooltip;
       const nameSpan = document.createElement("span");
       nameSpan.className = "ai-read-receipt-pill-name";
-      nameSpan.textContent = `[${doc.index || idx + 1}] ${doc.name}`;
+      nameSpan.textContent = `[${doc.index || idx + 1}] ${isFolderDoc ? "📁 " : ""}${doc.name}`;
       const stSpan = document.createElement("span");
       stSpan.textContent = `· ${statusText}`;
       pill.append(nameSpan, stSpan);
@@ -3364,9 +3441,17 @@ function buildAiEmptyHeroElement() {
   sub.className = "ai-empty-sub";
 
   if (modeKind === "multi") {
-    const count = (state.aiDrawer.multiItems || []).length;
-    title.textContent = `已载入 ${count} 份文档，准备横向对比`;
-    sub.textContent = "服务端并发解析多份正文并公平分配上下文预算，回答严格标注 [文档编号] 来源";
+    const desc = describeAiMultiSelection(state.aiDrawer.multiItems || []);
+    if (desc.kind === "folders") {
+      title.textContent = `已载入 ${desc.folderCount} 个文件夹，随时按提示词分析`;
+      sub.textContent = "自动递归扫描子目录结构差异，并按您的提示词公平精选核心文件精读，支持追问下钻任意子目录";
+    } else if (desc.kind === "mixed") {
+      title.textContent = `已载入 ${desc.unitLabel}，准备横向对比`;
+      sub.textContent = "单文件 100% 必读，文件夹自动展开目录树并按提示词精选核心子文件，严格标注来源路径";
+    } else {
+      title.textContent = `已载入 ${desc.total} 份文档，准备横向对比`;
+      sub.textContent = "服务端并发解析多份正文并公平分配上下文预算，回答严格标注 [文档编号] 来源";
+    }
   } else if (modeKind === "folder") {
     const folderName = isItemMode && item ? itemName(item) : (displayFolder(state.path || "") || "当前文件夹");
     title.textContent = `围绕「${folderName}」提问`;
@@ -3577,11 +3662,25 @@ function aiSuggestionCategory(item) {
 
 function buildAiSuggestionItems() {
   if (state.aiDrawer.mode === "multi") {
-    const count = (state.aiDrawer.multiItems || []).length;
+    const desc = describeAiMultiSelection(state.aiDrawer.multiItems || []);
+    if (desc.kind === "folders") {
+      return [
+        ["对比目录结构与增删差异", `请全面对比选中的这 ${desc.folderCount} 个文件夹的目录结构、文件数量、共有文档与各自独有项，用 Markdown 表格清晰列出差异。`],
+        ["横向对比核心文档结论", `请按核心主题、关键数据与结论横向对比这 ${desc.folderCount} 个文件夹内的核心文档内容，每条结论严格标注对应目录与子文件路径。`],
+        ["排查版本冲突与遗漏项", `请排查这 ${desc.folderCount} 个文件夹在数据指标、时间节点、文档完整性方面的不一致或缺失项，并给出核查与整理建议。`],
+      ];
+    }
+    if (desc.kind === "mixed") {
+      return [
+        ["跨目录与文件综合对比", `请围绕选中的 ${desc.unitLabel} 做一张结构化横向对比表，梳理各自核心内容、关键数据与主要差异，并严格标注出处。`],
+        ["核对单文件与文件夹一致性", `请比对选中的重点文件与各文件夹内相关资料的内容、口径与数值是否一致，标出冲突与缺漏之处。`],
+        ["输出融合分析总结", `请综合这 ${desc.unitLabel} 的核心资料，去重整合后输出结构化总结报告与后续行动建议。`],
+      ];
+    }
     return [
-      ["生成横向对比矩阵", `请将选中的 ${count} 份文档按核心主题、关键数据、结论与差异制作一张清晰的 Markdown 横向对比表，并逐项标注来源文档编号。`],
-      ["排查矛盾与版本差异", `请逐一比对这 ${count} 份文档中的数值、日期、条款或观点，找出所有不一致、冲突或变化之处，并给出核查建议。`],
-      ["提炼融合总结报告", `请综合这 ${count} 份文档的核心内容，去重整合后输出一份结构化的综合要点总结与行动建议，每条结论注明对应文档出处。`],
+      ["生成横向对比矩阵", `请将选中的 ${desc.total} 份文档按核心主题、关键数据、结论与差异制作一张清晰的 Markdown 横向对比表，并逐项标注来源文档编号。`],
+      ["排查矛盾与版本差异", `请逐一比对这 ${desc.total} 份文档中的数值、日期、条款或观点，找出所有不一致、冲突或变化之处，并给出核查建议。`],
+      ["提炼融合总结报告", `请综合这 ${desc.total} 份文档的核心内容，去重整合后输出一份结构化的综合要点总结与行动建议，每条结论注明对应文档出处。`],
     ];
   }
   const activeItem = state.aiDrawer.item;
@@ -3784,10 +3883,10 @@ function renderAiDrawer() {
     let titleText = "";
     let badgeHtml = "";
     if (isMultiMode) {
-      const multiCount = (state.aiDrawer.multiItems || []).length;
-      titleText = "AI 多文件对比";
-      if (multiCount > 0) {
-        badgeHtml = `<span class="ai-drawer-title-badge">${multiCount} 份文档</span>`;
+      const desc = describeAiMultiSelection(state.aiDrawer.multiItems || []);
+      titleText = desc.titleText;
+      if (desc.total > 0) {
+        badgeHtml = `<span class="ai-drawer-title-badge">${escapeHtml(desc.badgeText)}</span>`;
       }
     } else if (isItemMode) {
       titleText = item?.type === "folder" ? "AI文件夹对话" : "AI文件对话";
@@ -3868,15 +3967,19 @@ function renderAiDrawer() {
     aiScopeBtn.title = `范围：${scopeFull}`;
   }
   if (aiPromptHint) {
+    const multiDesc = isMultiMode ? describeAiMultiSelection(state.aiDrawer.multiItems || []) : null;
     aiPromptHint.textContent = isMultiMode
-      ? `围绕选中的 ${(state.aiDrawer.multiItems || []).length} 份文档横向对比提问`
+      ? `围绕选中的 ${multiDesc.unitLabel} 输入任意提示词对比分析`
       : (isItemMode
         ? (item?.type === "folder" ? "围绕当前文件夹提问" : "围绕当前文件提问")
         : (currentScope.type === "folder" ? "围绕当前文件夹提问" : "问问整个网盘"));
   }
   if (aiPromptInput) {
+    const multiDesc = isMultiMode ? describeAiMultiSelection(state.aiDrawer.multiItems || []) : null;
     aiPromptInput.placeholder = isMultiMode
-      ? "例如：做一张核心差异对比表、找出数值或条款冲突、汇总各版改动..."
+      ? (multiDesc.folderCount > 0
+        ? "输入任意自定义提示词按要求分析（例如：对比目录与核心文档差异、按指标打分、排查缺漏项...）"
+        : "例如：做一张核心差异对比表、找出数值或条款冲突、汇总各版改动...")
       : (isItemMode
         ? (item?.type === "folder" ? "例如：梳理包含哪些资料、查找核心文档..." : "例如：总结重点、提炼核心结论、寻找数据...")
         : (currentScope.type === "folder" ? "例如：梳理当前文件夹资料、按类型总结..." : "例如：帮我找毕业设计相关资料"));
@@ -7381,47 +7484,46 @@ function clearSelection() {
 function getSelectedAiCompareSummary() {
   const pool = state.searchActive && state.searchRawItems.length ? state.searchRawItems : state.items;
   const itemByPath = new Map(pool.map((it) => [it.path, it]));
-  const files = [];
-  let folderCount = 0;
+  const rawItems = [];
   for (const selectedPath of state.selectedPaths) {
     const found = itemByPath.get(selectedPath);
     if (!found) continue;
-    if (found.type === "folder") {
-      folderCount += 1;
-    } else {
-      files.push(found);
-    }
+    rawItems.push(found);
   }
-  return { files, folderCount };
+  const items = normalizeAiMultiItems(rawItems);
+  const folders = items.filter((it) => it.type === "folder");
+  const files = items.filter((it) => it.type !== "folder");
+  return { items, files, folders, folderCount: folders.length, totalCount: items.length };
 }
 
 function bulkAiCompareSelected() {
   if (!state.aiModeEnabled) {
-    setStatus("请先开启「AI模式」开关后再使用 AI 多文件对比分析");
+    setStatus("请先开启「AI模式」开关后再使用 AI 对比分析");
     return;
   }
-  const { files, folderCount } = getSelectedAiCompareSummary();
-  if (files.length < AI_MULTI_MIN_FILES) {
-    setStatus(`请至少勾选 ${AI_MULTI_MIN_FILES} 个文件后再发起 AI 横向对比分析`);
+  const { items, folderCount, totalCount } = getSelectedAiCompareSummary();
+  if (totalCount < AI_MULTI_MIN_FILES) {
+    setStatus(`请至少勾选 ${AI_MULTI_MIN_FILES} 个文件或文件夹后再发起 AI 横向对比分析`);
     return;
   }
-  if (files.length > AI_MULTI_MAX_FILES) {
-    setStatus(`单次最多支持同时对比 ${AI_MULTI_MAX_FILES} 个文件（当前已选 ${files.length} 个），请适当精简`);
+  if (totalCount > AI_MULTI_MAX_FILES) {
+    setStatus(`单次最多支持同时对比 ${AI_MULTI_MAX_FILES} 项（当前已选 ${totalCount} 项），请适当精简`);
+    return;
+  }
+  if (folderCount > AI_MULTI_MAX_FOLDERS) {
+    setStatus(`单次最多支持同时对比 ${AI_MULTI_MAX_FOLDERS} 个文件夹（当前已选 ${folderCount} 个），请适当精简`);
     return;
   }
   const parentScopePath = (state.searchActive || state.starredMode || state.categoryMode)
     ? ""
     : (state.path || "");
+  const desc = describeAiMultiSelection(items);
   openAiDrawer("multi", null, {
-    multiItems: files,
+    multiItems: items,
     parentScopePath,
     returnToCurrent: true,
   });
-  if (folderCount > 0) {
-    setStatus(`已自动忽略 ${folderCount} 个文件夹，正在对选中的 ${files.length} 个文件开启 AI 横向对比分析`);
-  } else {
-    setStatus(`已为选中的 ${files.length} 个文件开启 AI 横向对比分析`);
-  }
+  setStatus(`已为选中的 ${desc.unitLabel}开启 AI 横向对比分析，可直接输入提示词提问`);
 }
 
 function updateSelectionUi() {
@@ -7440,25 +7542,29 @@ function updateSelectionUi() {
     if (trashSelectionActions) trashSelectionActions.classList.add("hidden");
     if (bulkAiCompareBtn) {
       bulkAiCompareBtn.classList.toggle("hidden", !state.aiModeEnabled);
-      const { files, folderCount } = getSelectedAiCompareSummary();
-      const canCompare = files.length >= AI_MULTI_MIN_FILES && files.length <= AI_MULTI_MAX_FILES;
+      const { items, folderCount, totalCount } = getSelectedAiCompareSummary();
+      const canCompare =
+        totalCount >= AI_MULTI_MIN_FILES &&
+        totalCount <= AI_MULTI_MAX_FILES &&
+        folderCount <= AI_MULTI_MAX_FOLDERS;
       bulkAiCompareBtn.disabled = !canCompare;
       const textEl = bulkAiCompareBtn.querySelector(".btn-text");
       const countEl = bulkAiCompareBtn.querySelector(".ai-compare-count");
       if (textEl) textEl.textContent = "AI 对比分析";
-      else bulkAiCompareBtn.textContent = canCompare ? `AI 对比分析 ${files.length}` : "AI 对比分析";
+      else bulkAiCompareBtn.textContent = canCompare ? `AI 对比分析 ${totalCount}` : "AI 对比分析";
       if (countEl) {
-        countEl.textContent = canCompare ? String(files.length) : "";
+        countEl.textContent = canCompare ? String(totalCount) : "";
         countEl.classList.toggle("hidden", !canCompare);
       }
-      if (files.length > AI_MULTI_MAX_FILES) {
-        bulkAiCompareBtn.title = `单次最多支持对比 ${AI_MULTI_MAX_FILES} 个文件（当前已选 ${files.length} 个文件）`;
+      if (folderCount > AI_MULTI_MAX_FOLDERS) {
+        bulkAiCompareBtn.title = `单次最多支持对比 ${AI_MULTI_MAX_FOLDERS} 个文件夹（当前已选 ${folderCount} 个文件夹）`;
+      } else if (totalCount > AI_MULTI_MAX_FILES) {
+        bulkAiCompareBtn.title = `单次最多支持对比 ${AI_MULTI_MAX_FILES} 项（当前已选 ${totalCount} 项）`;
       } else if (canCompare) {
-        bulkAiCompareBtn.title = folderCount > 0
-          ? `对选中的 ${files.length} 个文件进行 AI 横向对比分析（将自动忽略 ${folderCount} 个文件夹）`
-          : `对选中的 ${files.length} 个文件进行 AI 横向深度对比分析`;
+        const desc = describeAiMultiSelection(items);
+        bulkAiCompareBtn.title = `对选中的 ${desc.unitLabel} 进行 AI 横向深度对比分析`;
       } else {
-        bulkAiCompareBtn.title = `勾选 ${AI_MULTI_MIN_FILES}~${AI_MULTI_MAX_FILES} 个文件即可发起 AI 横向对比分析`;
+        bulkAiCompareBtn.title = `勾选 ${AI_MULTI_MIN_FILES}~${AI_MULTI_MAX_FILES} 个文件或文件夹（文件夹最多 ${AI_MULTI_MAX_FOLDERS} 个）即可发起 AI 对比分析`;
       }
     }
     if (bulkStarBtn) {
