@@ -597,6 +597,37 @@ function resolveAiConfig(env = process.env) {
   };
 }
 
+function normalizeReasoningEffort(rawEffort, thinkingEnabled = true) {
+  const s = String(rawEffort || "").trim().toLowerCase();
+  if (s === "off" || s === "none" || s === "disabled" || s === "false") return "off";
+  if (s === "low" || s === "minimal") return "low";
+  if (s === "medium" || s === "mid" || s === "balanced" || s === "on" || s === "true") return "medium";
+  if (s === "high" || s === "max" || s === "xhigh") return "high";
+  return thinkingEnabled === false ? "off" : "medium";
+}
+
+function getModelThinkingLevels(provider, modelId) {
+  const p = String(provider || "").toLowerCase();
+  const id = String(modelId || "").toLowerCase();
+  if (p === "ark") {
+    if (/(doubao-seed-2|deepseek-v4|glm-5|kimi-k3|deepseek-r1)/i.test(id)) {
+      return ["off", "low", "medium", "high"];
+    }
+    return ["off", "on"];
+  }
+  if (p === "deepseek") return ["off", "low", "medium", "high"];
+  if (p === "anthropic") return ["off", "low", "medium", "high"];
+  if (p === "gemini") return ["off", "low", "medium", "high"];
+  if (p === "openai" && isOpenAiReasoningModel(id)) return ["off", "low", "medium", "high"];
+  if (p === "zhipu" || p === "moonshot") return ["off", "low", "medium", "high"];
+  return ["off", "on"];
+}
+
+function isAgentRecommendedModel(provider, modelId) {
+  const id = String(modelId || "").toLowerCase();
+  return /(doubao-seed-2-1-pro|glm-5-4|deepseek-v4-pro|kimi-k3[\.-]1-pro|claude-(?:sonnet|opus)-4|gpt-4o|gpt-5|gemini-2\.5-pro)/i.test(id);
+}
+
 function getPublicAiConfig(config) {
   return {
     configured: Boolean(config.configured),
@@ -615,6 +646,9 @@ function getPublicAiConfig(config) {
       accent: m.accent,
       tag: m.tag,
       desc: m.desc,
+      thinkingLevels: getModelThinkingLevels(config.provider, m.id),
+      agentRecommended: isAgentRecommendedModel(config.provider, m.id),
+      supportsVision: isVisionCapableModel(config.provider, m.id),
     })),
   };
 }
@@ -1108,8 +1142,11 @@ function isAnthropicThinkingCapableModel(modelId = "") {
   return /claude-(?:3-7|sonnet-4|opus-4|haiku-4-5|4)/.test(id);
 }
 
-function applyOpenAiThinkingParams(body, { config, modelId, thinkingEnabled = true, isSummary = false, thinkingOption = null, reasoningEffort = "high" }) {
+function applyOpenAiThinkingParams(body, { config, modelId, thinkingEnabled = true, isSummary = false, thinkingOption = null, reasoningEffort = "medium", includeReasoningEffort = true }) {
   const provider = config?.provider || "";
+  const effort = normalizeReasoningEffort(reasoningEffort, thinkingEnabled);
+  const isEnabled = Boolean(thinkingEnabled) && effort !== "off";
+
   if (isSummary) {
     const disabled = !thinkingOption || thinkingOption.type !== "enabled";
     if (provider === "ark" || provider === "deepseek" || provider === "zhipu" || provider === "moonshot") {
@@ -1125,43 +1162,48 @@ function applyOpenAiThinkingParams(body, { config, modelId, thinkingEnabled = tr
       return true;
     }
     if (provider === "openai" && isOpenAiReasoningModel(modelId)) {
-      body.reasoning_effort = disabled ? "low" : (reasoningEffort || "high");
+      body.reasoning_effort = disabled ? "low" : (effort === "off" ? "low" : effort);
       return true;
     }
     return false;
   }
 
   if (provider === "ark" || provider === "zhipu" || provider === "moonshot") {
-    body.thinking = { type: thinkingEnabled ? "enabled" : "disabled" };
+    body.thinking = { type: isEnabled ? "enabled" : "disabled" };
+    if (isEnabled && includeReasoningEffort && (effort === "low" || effort === "medium" || effort === "high")) {
+      body.reasoning_effort = effort;
+    }
     return true;
   }
   if (provider === "deepseek") {
-    if (!thinkingEnabled) {
+    if (!isEnabled) {
       body.thinking = { type: "disabled" };
     } else if (config.supportsDeepSeekThinking) {
       body.thinking = { type: "enabled" };
-      body.reasoning_effort = reasoningEffort;
+      if (includeReasoningEffort) {
+        body.reasoning_effort = effort === "off" ? "medium" : effort;
+      }
     } else {
       body.thinking = { type: "enabled" };
     }
     return true;
   }
   if (provider === "qwen" || provider === "siliconflow") {
-    body.enable_thinking = Boolean(thinkingEnabled);
+    body.enable_thinking = isEnabled;
     return true;
   }
   if (provider === "ollama") {
-    body.think = Boolean(thinkingEnabled);
+    body.think = isEnabled;
     return true;
   }
   if (provider === "openai" && isOpenAiReasoningModel(modelId)) {
-    body.reasoning_effort = thinkingEnabled ? (reasoningEffort || "high") : "low";
+    body.reasoning_effort = isEnabled ? (effort === "off" ? "low" : effort) : "low";
     return true;
   }
   return false;
 }
 
-function buildOpenAiChatBody({ config, modelId, apiMessages, stream = false, webSearchEnabled = false, thinkingEnabled = true, includeThinking = true, isSummary = false, thinkingOption = null, reasoningEffort = "high", minimal = false }) {
+function buildOpenAiChatBody({ config, modelId, apiMessages, stream = false, webSearchEnabled = false, thinkingEnabled = true, includeThinking = true, includeReasoningEffort = true, isSummary = false, thinkingOption = null, reasoningEffort = "medium", tools = null, minimal = false }) {
   const body = {
     model: modelId,
     messages: apiMessages,
@@ -1174,6 +1216,11 @@ function buildOpenAiChatBody({ config, modelId, apiMessages, stream = false, web
     body.max_tokens = 8192;
   }
 
+  if (Array.isArray(tools) && tools.length > 0) {
+    body.tools = tools;
+    body.tool_choice = "auto";
+  }
+
   if (minimal) return body;
 
   if (includeThinking) {
@@ -1184,6 +1231,7 @@ function buildOpenAiChatBody({ config, modelId, apiMessages, stream = false, web
       isSummary,
       thinkingOption,
       reasoningEffort,
+      includeReasoningEffort,
     });
   }
 
@@ -1191,8 +1239,8 @@ function buildOpenAiChatBody({ config, modelId, apiMessages, stream = false, web
     return body;
   }
 
-  // Native OpenAI-compatible web search parameters for Qwen & Zhipu
-  if (webSearchEnabled) {
+  // Native OpenAI-compatible web search parameters for Qwen & Zhipu (skip if custom tools provided)
+  if (webSearchEnabled && !(Array.isArray(tools) && tools.length > 0)) {
     if (config.provider === "qwen") {
       body.enable_search = true;
       if (!thinkingOption?.skipSearchOptions) {
@@ -1219,7 +1267,7 @@ async function fetchOpenAiChat({ config, modelId, apiMessages, webSearchEnabled,
   const endpoint = `${config.baseUrl}/chat/completions`;
   const headers = openAiHeaders(config);
 
-  const attemptFetch = async ({ minimal = false, includeThinking = true, forceMaxCompletionTokens = false, skipSearchOptions = false } = {}) => {
+  const attemptFetch = async ({ minimal = false, includeThinking = true, includeReasoningEffort = true, forceMaxCompletionTokens = false, skipSearchOptions = false } = {}) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -1231,6 +1279,7 @@ async function fetchOpenAiChat({ config, modelId, apiMessages, webSearchEnabled,
         webSearchEnabled: minimal ? false : webSearchEnabled,
         thinkingEnabled,
         includeThinking: minimal ? false : includeThinking,
+        includeReasoningEffort: minimal ? false : includeReasoningEffort,
         isSummary: false,
         thinkingOption: skipSearchOptions ? { skipSearchOptions: true } : null,
         reasoningEffort,
@@ -1240,11 +1289,12 @@ async function fetchOpenAiChat({ config, modelId, apiMessages, webSearchEnabled,
         body.max_completion_tokens = body.max_tokens;
         delete body.max_tokens;
       }
+      const hadReasoningEffort = Object.prototype.hasOwnProperty.call(body, "reasoning_effort");
       const hadThinkingParam =
         Object.prototype.hasOwnProperty.call(body, "thinking") ||
         Object.prototype.hasOwnProperty.call(body, "enable_thinking") ||
         Object.prototype.hasOwnProperty.call(body, "think") ||
-        Object.prototype.hasOwnProperty.call(body, "reasoning_effort");
+        hadReasoningEffort;
       const response = await fetch(endpoint, {
         method: "POST",
         headers,
@@ -1254,7 +1304,7 @@ async function fetchOpenAiChat({ config, modelId, apiMessages, webSearchEnabled,
       const raw = await response.text();
       let data = null;
       try { data = raw ? JSON.parse(raw) : null; } catch {}
-      return { response, raw, data, hadThinkingParam };
+      return { response, raw, data, hadThinkingParam, hadReasoningEffort };
     } finally {
       clearTimeout(timer);
     }
@@ -1263,12 +1313,17 @@ async function fetchOpenAiChat({ config, modelId, apiMessages, webSearchEnabled,
   try {
     let webSearchDropped = false;
     let skipThinking = false;
-    let { response, raw, data, hadThinkingParam } = await attemptFetch({ minimal: false, includeThinking: true });
+    let { response, raw, data, hadThinkingParam, hadReasoningEffort } = await attemptFetch({ minimal: false, includeThinking: true, includeReasoningEffort: true });
+
+    // Stage 0.5 fallback: drop reasoning_effort first while keeping thinking: { type: "enabled" }
+    if (!response.ok && response.status === 400 && hadReasoningEffort) {
+      ({ response, raw, data } = await attemptFetch({ minimal: false, includeThinking: true, includeReasoningEffort: false }));
+    }
 
     // Stage 1 fallback: drop thinking parameter first (preserves web_search on older/non-thinking models)
     if (!response.ok && response.status === 400 && hadThinkingParam) {
       skipThinking = true;
-      ({ response, raw, data } = await attemptFetch({ minimal: false, includeThinking: false }));
+      ({ response, raw, data } = await attemptFetch({ minimal: false, includeThinking: false, includeReasoningEffort: false }));
     }
 
     // Stage 2 fallback for Qwen: retry enable_search without search_options if 400
@@ -1757,12 +1812,16 @@ async function fetchAnthropicChat({ config, modelId, systemPrompt, messages, ima
         body.tools = [{ type: "web_search_20250305", name: "web_search" }];
       }
       if (includeThinking) {
+        const effort = normalizeReasoningEffort(reasoningEffort, thinkingEnabled);
         if (config.provider === "deepseek") {
           body.thinking = { type: "enabled" };
-          body.output_config = { effort: reasoningEffort || "high" };
+          body.output_config = { effort: effort === "off" ? "medium" : effort };
         } else {
-          const budget = Math.min(4096, Math.max(1024, Math.floor(maxTokens / 2)));
-          body.thinking = { type: "enabled", budget_tokens: budget };
+          const desired = effort === "low" ? 2048 : (effort === "high" ? 12288 : 6144);
+          if (desired >= maxTokens - 1024) {
+            body.max_tokens = desired + 4096;
+          }
+          body.thinking = { type: "enabled", budget_tokens: desired };
         }
       }
       const response = await fetch(endpoint, {
@@ -1836,9 +1895,10 @@ async function fetchAnthropicChat({ config, modelId, systemPrompt, messages, ima
   }
 }
 
-async function fetchGeminiChat({ config, modelId, systemPrompt, messages, images = [], webSearchEnabled, thinkingEnabled = true, timeoutMs, onIssue }) {
+async function fetchGeminiChat({ config, modelId, systemPrompt, messages, images = [], webSearchEnabled, thinkingEnabled = true, reasoningEffort = "medium", timeoutMs, onIssue }) {
   const endpoint = `${config.baseUrl}/models/${encodeURIComponent(modelId)}:generateContent`;
   const normalizedMessages = normalizeAlternatingMessages(messages);
+  const effort = normalizeReasoningEffort(reasoningEffort, thinkingEnabled);
 
   const callGemini = async (includeThinkingConfig) => {
     const controller = new AbortController();
@@ -1846,10 +1906,12 @@ async function fetchGeminiChat({ config, modelId, systemPrompt, messages, images
     try {
       const generationConfig = { maxOutputTokens: 8192 };
       if (includeThinkingConfig) {
-        generationConfig.thinkingConfig =
-          thinkingEnabled === false
-            ? { thinkingBudget: 0 }
-            : { includeThoughts: true };
+        if (thinkingEnabled === false || effort === "off") {
+          generationConfig.thinkingConfig = { thinkingBudget: 0 };
+        } else {
+          const budget = effort === "low" ? 1024 : (effort === "high" ? 12288 : 4096);
+          generationConfig.thinkingConfig = { includeThoughts: true, thinkingBudget: budget };
+        }
       }
       const contents = attachImagesToGeminiContents(
         normalizedMessages.map((m) => ({
@@ -1967,7 +2029,7 @@ async function callAiChat({
   webSearchEnabled = false,
   thinkingEnabled = true,
   timeoutMs = 75000,
-  reasoningEffort = "high",
+  reasoningEffort = "medium",
   anthropicMaxTokens = 8192,
   onIssue = null,
 }) {
@@ -2199,6 +2261,7 @@ async function callAiChat({
           images: activeImages,
           webSearchEnabled,
           thinkingEnabled,
+          reasoningEffort,
           timeoutMs,
           onIssue,
         });
@@ -2233,9 +2296,11 @@ async function callAiChat({
           }
         }
       }
+      const effectiveEffort = normalizeReasoningEffort(reasoningEffort, thinkingEnabled);
       return {
         ...result,
-        thinking: Boolean(thinkingEnabled),
+        thinking: effectiveEffort !== "off",
+        reasoningEffort: effectiveEffort,
         model: chosen.id,
         modelLabel: chosen.label || chosen.id,
         provider: config.provider,
@@ -2597,6 +2662,528 @@ async function callAiSummaryOnce({
   };
 }
 
+function parseSafeToolArgs(rawArgs) {
+  if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+    return rawArgs;
+  }
+  const str = String(rawArgs || "").trim();
+  if (!str) return {};
+  try {
+    const parsed = JSON.parse(str);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function combineAbortSignals(externalSignal, timeoutMs) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, Math.max(5000, Number(timeoutMs) || 90000));
+  const onExtAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timer);
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExtAbort, { once: true });
+    }
+  }
+  return {
+    signal: controller.signal,
+    wasTimedOut: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener("abort", onExtAbort);
+      }
+    },
+  };
+}
+
+function openAiToolsToAnthropic(openAiTools = []) {
+  return (openAiTools || [])
+    .filter((t) => t && t.function && t.function.name)
+    .map((t) => ({
+      name: t.function.name,
+      description: t.function.description || "",
+      input_schema: t.function.parameters || { type: "object", properties: {} },
+    }));
+}
+
+function openAiMessagesToAnthropic(messages = []) {
+  let systemPrompt = "";
+  const out = [];
+  for (const m of messages || []) {
+    if (!m) continue;
+    if (m.role === "system") {
+      systemPrompt += (systemPrompt ? "\n\n" : "") + String(m.content || "");
+      continue;
+    }
+    if (m.role === "assistant") {
+      const blocks = [];
+      if (typeof m.content === "string" && m.content.trim()) {
+        blocks.push({ type: "text", text: m.content });
+      }
+      if (Array.isArray(m.tool_calls)) {
+        for (const tc of m.tool_calls) {
+          blocks.push({
+            type: "tool_use",
+            id: tc.id || `tool_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            name: tc.function?.name || tc.name || "",
+            input: parseSafeToolArgs(tc.function?.arguments ?? tc.arguments),
+          });
+        }
+      }
+      if (blocks.length) out.push({ role: "assistant", content: blocks });
+      continue;
+    }
+    if (m.role === "tool") {
+      const toolResultBlock = {
+        type: "tool_result",
+        tool_use_id: m.tool_call_id || "tool_0",
+        content: typeof m.content === "string" ? m.content : JSON.stringify(m.content || ""),
+      };
+      const prev = out[out.length - 1];
+      if (prev && prev.role === "user" && Array.isArray(prev.content) && prev.content[0]?.type === "tool_result") {
+        prev.content.push(toolResultBlock);
+      } else {
+        out.push({ role: "user", content: [toolResultBlock] });
+      }
+      continue;
+    }
+    out.push({ role: "user", content: typeof m.content === "string" ? m.content : JSON.stringify(m.content || "") });
+  }
+  return { systemPrompt, messages: out };
+}
+
+function openAiToolsToGemini(openAiTools = []) {
+  const decls = (openAiTools || [])
+    .filter((t) => t && t.function && t.function.name)
+    .map((t) => ({
+      name: t.function.name,
+      description: t.function.description || "",
+      parameters: t.function.parameters || { type: "object", properties: {} },
+    }));
+  return decls.length ? [{ functionDeclarations: decls }] : [];
+}
+
+function openAiMessagesToGemini(messages = []) {
+  let systemPrompt = "";
+  const contents = [];
+  for (const m of messages || []) {
+    if (!m) continue;
+    if (m.role === "system") {
+      systemPrompt += (systemPrompt ? "\n\n" : "") + String(m.content || "");
+      continue;
+    }
+    if (m.role === "assistant") {
+      const parts = [];
+      if (typeof m.content === "string" && m.content.trim()) {
+        parts.push({ text: m.content });
+      }
+      if (Array.isArray(m.tool_calls)) {
+        for (const tc of m.tool_calls) {
+          parts.push({
+            functionCall: {
+              name: tc.function?.name || tc.name || "",
+              args: parseSafeToolArgs(tc.function?.arguments ?? tc.arguments),
+            },
+          });
+        }
+      }
+      if (parts.length) contents.push({ role: "model", parts });
+      continue;
+    }
+    if (m.role === "tool") {
+      let parsedResp = null;
+      try {
+        parsedResp = typeof m.content === "string" ? JSON.parse(m.content) : m.content;
+      } catch {
+        parsedResp = { result: String(m.content || "") };
+      }
+      const part = {
+        functionResponse: {
+          name: m.name || "tool",
+          response: parsedResp && typeof parsedResp === "object" && !Array.isArray(parsedResp)
+            ? parsedResp
+            : { result: parsedResp },
+        },
+      };
+      const prev = contents[contents.length - 1];
+      if (prev && prev.role === "user" && Array.isArray(prev.parts) && prev.parts[0]?.functionResponse) {
+        prev.parts.push(part);
+      } else {
+        contents.push({ role: "user", parts: [part] });
+      }
+      continue;
+    }
+    contents.push({
+      role: "user",
+      parts: [{ text: typeof m.content === "string" ? m.content : JSON.stringify(m.content || "") }],
+    });
+  }
+  return { systemPrompt, contents };
+}
+
+async function callAiWithTools({
+  config,
+  modelId,
+  messages = [],
+  tools = [],
+  thinkingEnabled = true,
+  reasoningEffort = "medium",
+  timeoutMs = 90000,
+  signal = null,
+  onIssue = null,
+}) {
+  if (!config.configured) {
+    throw Object.assign(
+      new Error(`AI API Key 尚未配置。请在 .env 文件或系统环境变量中设置 ${config.keyHint}（或 AI_API_KEY）后重启网盘。`),
+      { status: 503, code: "AI_KEY_MISSING" }
+    );
+  }
+
+  const chosen = resolveModelEntry(config, modelId);
+  const activeModelId = chosen.id;
+  const effort = normalizeReasoningEffort(reasoningEffort, thinkingEnabled);
+  const effectiveThinking = Boolean(thinkingEnabled) && effort !== "off";
+
+  // 1. Anthropic protocol
+  if (config.protocol === "anthropic") {
+    const endpoint = `${config.anthropicBaseUrl || config.baseUrl}/v1/messages`;
+    const converted = openAiMessagesToAnthropic(messages);
+    const anthTools = openAiToolsToAnthropic(tools);
+
+    const attempt = async (includeThinking) => {
+      const guard = combineAbortSignals(signal, timeoutMs);
+      try {
+        const body = {
+          model: activeModelId,
+          max_tokens: 8192,
+          system: converted.systemPrompt || undefined,
+          messages: converted.messages,
+        };
+        if (anthTools.length) body.tools = anthTools;
+        if (includeThinking) {
+          const budget = effort === "low" ? 2048 : (effort === "high" ? 12288 : 6144);
+          if (budget >= body.max_tokens - 1024) body.max_tokens = budget + 4096;
+          body.thinking = { type: "enabled", budget_tokens: budget };
+        }
+        const response = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-api-key": config.apiKey,
+            "anthropic-version": "2023-06-01",
+          },
+          body: JSON.stringify(body),
+          signal: guard.signal,
+        });
+        const raw = await response.text();
+        let data = null;
+        try { data = raw ? JSON.parse(raw) : null; } catch {}
+        return { response, raw, data };
+      } catch (err) {
+        if (guard.wasTimedOut()) {
+          throw Object.assign(new Error(`${config.providerLabel} 智能体单步思考超时，已自动中止。`), {
+            status: 504,
+            code: "AI_TIMEOUT",
+          });
+        }
+        if (signal?.aborted) {
+          throw Object.assign(new Error("任务已由用户手动中止"), { status: 499, code: "AGENT_ABORTED" });
+        }
+        throw normalizeProviderError(err, config.providerLabel);
+      } finally {
+        guard.cleanup();
+      }
+    };
+
+    let { response, raw, data } = await attempt(effectiveThinking);
+    if (!response.ok && response.status === 400 && effectiveThinking) {
+      ({ response, raw, data } = await attempt(false));
+    }
+    if (!response.ok) {
+      const detail = data?.error?.message || data?.message || raw || `${config.providerLabel} API 调用失败`;
+      throw classifyHttpError(response.status, detail, config.providerLabel);
+    }
+
+    const contentBlocks = Array.isArray(data?.content) ? data.content : [];
+    const textParts = [];
+    const reasonParts = [];
+    const toolCalls = [];
+    for (const blk of contentBlocks) {
+      if (!blk) continue;
+      if (blk.type === "text" && blk.text) textParts.push(blk.text);
+      else if (blk.type === "thinking" && blk.thinking) reasonParts.push(blk.thinking);
+      else if (blk.type === "tool_use" && blk.name) {
+        toolCalls.push({
+          id: blk.id || `tc_${Date.now()}_${toolCalls.length}`,
+          name: blk.name,
+          arguments: parseSafeToolArgs(blk.input),
+        });
+      }
+    }
+    const text = stripAiToolCallMarkup(textParts.join("\n"));
+    const reasoning = reasonParts.join("\n\n").trim();
+    return {
+      text,
+      reasoning,
+      toolCalls,
+      rawAssistantMessage: {
+        role: "assistant",
+        content: text || null,
+        ...(toolCalls.length
+          ? {
+              tool_calls: toolCalls.map((tc) => ({
+                id: tc.id,
+                type: "function",
+                function: { name: tc.name, arguments: JSON.stringify(tc.arguments || {}) },
+              })),
+            }
+          : {}),
+      },
+      model: activeModelId,
+      modelLabel: chosen.label || activeModelId,
+      reasoningEffort: effort,
+      finishReason: data?.stop_reason || "stop",
+    };
+  }
+
+  // 2. Gemini protocol
+  if (config.protocol === "gemini") {
+    const endpoint = `${config.baseUrl}/models/${encodeURIComponent(activeModelId)}:generateContent`;
+    const converted = openAiMessagesToGemini(messages);
+    const geminiTools = openAiToolsToGemini(tools);
+
+    const attempt = async (includeThinking) => {
+      const guard = combineAbortSignals(signal, timeoutMs);
+      try {
+        const generationConfig = { maxOutputTokens: 8192 };
+        if (includeThinking) {
+          const budget = effort === "low" ? 1024 : (effort === "high" ? 12288 : 4096);
+          generationConfig.thinkingConfig = { includeThoughts: true, thinkingBudget: budget };
+        } else {
+          generationConfig.thinkingConfig = { thinkingBudget: 0 };
+        }
+        const body = {
+          ...(converted.systemPrompt ? { systemInstruction: { parts: [{ text: converted.systemPrompt }] } } : {}),
+          contents: converted.contents,
+          generationConfig,
+          ...(geminiTools.length ? { tools: geminiTools } : {}),
+        };
+        const response = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": config.apiKey,
+          },
+          body: JSON.stringify(body),
+          signal: guard.signal,
+        });
+        const raw = await response.text();
+        let data = null;
+        try { data = raw ? JSON.parse(raw) : null; } catch {}
+        return { response, raw, data };
+      } catch (err) {
+        if (guard.wasTimedOut()) {
+          throw Object.assign(new Error(`${config.providerLabel} 智能体单步思考超时，已自动中止。`), {
+            status: 504,
+            code: "AI_TIMEOUT",
+          });
+        }
+        if (signal?.aborted) {
+          throw Object.assign(new Error("任务已由用户手动中止"), { status: 499, code: "AGENT_ABORTED" });
+        }
+        throw normalizeProviderError(err, config.providerLabel);
+      } finally {
+        guard.cleanup();
+      }
+    };
+
+    let { response, raw, data } = await attempt(effectiveThinking);
+    if (!response.ok && response.status === 400 && effectiveThinking) {
+      ({ response, raw, data } = await attempt(false));
+    }
+    if (!response.ok) {
+      const detail = data?.error?.message || data?.message || raw || `${config.providerLabel} API 调用失败`;
+      throw classifyHttpError(response.status, detail, config.providerLabel);
+    }
+
+    const parts = data?.candidates?.[0]?.content?.parts || [];
+    const textParts = [];
+    const reasonParts = [];
+    const toolCalls = [];
+    for (const part of parts) {
+      if (!part) continue;
+      if (part.thought && part.text) reasonParts.push(part.text);
+      else if (typeof part.text === "string" && part.text) textParts.push(part.text);
+      else if (part.functionCall && part.functionCall.name) {
+        toolCalls.push({
+          id: `gfc_${Date.now()}_${toolCalls.length}`,
+          name: part.functionCall.name,
+          arguments: parseSafeToolArgs(part.functionCall.args),
+        });
+      }
+    }
+    const text = stripAiToolCallMarkup(textParts.join("\n"));
+    const reasoning = reasonParts.join("\n\n").trim();
+    return {
+      text,
+      reasoning,
+      toolCalls,
+      rawAssistantMessage: {
+        role: "assistant",
+        content: text || null,
+        ...(toolCalls.length
+          ? {
+              tool_calls: toolCalls.map((tc) => ({
+                id: tc.id,
+                type: "function",
+                function: { name: tc.name, arguments: JSON.stringify(tc.arguments || {}) },
+              })),
+            }
+          : {}),
+      },
+      model: activeModelId,
+      modelLabel: chosen.label || activeModelId,
+      reasoningEffort: effort,
+      finishReason: data?.candidates?.[0]?.finishReason || "stop",
+    };
+  }
+
+  // 3. OpenAI-compatible protocol (Volcengine Ark, DeepSeek, OpenAI, Zhipu, Moonshot, Qwen, SiliconFlow, OpenRouter, Ollama)
+  const endpoint = `${config.baseUrl}/chat/completions`;
+  const headers = openAiHeaders(config);
+
+  const attempt = async ({ includeThinking = true, includeReasoningEffort = true, minimal = false, forceMaxCompletionTokens = false } = {}) => {
+    const guard = combineAbortSignals(signal, timeoutMs);
+    try {
+      const body = buildOpenAiChatBody({
+        config,
+        modelId: activeModelId,
+        apiMessages: messages,
+        stream: false,
+        webSearchEnabled: false,
+        thinkingEnabled: effectiveThinking,
+        includeThinking: minimal ? false : includeThinking,
+        includeReasoningEffort: minimal ? false : includeReasoningEffort,
+        isSummary: false,
+        reasoningEffort: effort,
+        tools,
+        minimal,
+      });
+      if (forceMaxCompletionTokens && body.max_tokens) {
+        body.max_completion_tokens = body.max_tokens;
+        delete body.max_tokens;
+      }
+      const hadReasoningEffort = Object.prototype.hasOwnProperty.call(body, "reasoning_effort");
+      const hadThinkingParam =
+        Object.prototype.hasOwnProperty.call(body, "thinking") ||
+        Object.prototype.hasOwnProperty.call(body, "enable_thinking") ||
+        Object.prototype.hasOwnProperty.call(body, "think") ||
+        hadReasoningEffort;
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: guard.signal,
+      });
+      const raw = await response.text();
+      let data = null;
+      try { data = raw ? JSON.parse(raw) : null; } catch {}
+      return { response, raw, data, hadThinkingParam, hadReasoningEffort };
+    } catch (err) {
+      if (guard.wasTimedOut()) {
+        throw Object.assign(new Error(`${config.providerLabel} 智能体单步思考超时，已自动中止以保护系统稳定。`), {
+          status: 504,
+          code: "AI_TIMEOUT",
+        });
+      }
+      if (signal?.aborted) {
+        throw Object.assign(new Error("任务已由用户手动中止"), { status: 499, code: "AGENT_ABORTED" });
+      }
+      throw normalizeProviderError(err, config.providerLabel);
+    } finally {
+      guard.cleanup();
+    }
+  };
+
+  let { response, raw, data, hadThinkingParam, hadReasoningEffort } = await attempt({
+    includeThinking: true,
+    includeReasoningEffort: true,
+  });
+
+  if (!response.ok && response.status === 400 && hadReasoningEffort) {
+    ({ response, raw, data } = await attempt({ includeThinking: true, includeReasoningEffort: false }));
+  }
+  if (!response.ok && response.status === 400 && hadThinkingParam) {
+    ({ response, raw, data } = await attempt({ includeThinking: false, includeReasoningEffort: false }));
+  }
+  if (!response.ok && response.status === 400) {
+    const detailText = String(data?.error?.message || data?.message || raw || "");
+    const needsMaxCompletion = /max_completion_tokens/i.test(detailText);
+    if (needsMaxCompletion) {
+      ({ response, raw, data } = await attempt({ minimal: true, forceMaxCompletionTokens: true }));
+    }
+  }
+
+  if (!response.ok) {
+    const detail = data?.error?.message || data?.message || raw || `${config.providerLabel} API 调用失败`;
+    const providerError = classifyHttpError(response.status, detail, config.providerLabel);
+    onIssue?.("agent-tools", {
+      provider: config.provider,
+      status: response.status,
+      code: providerError.code,
+      model: activeModelId,
+      detail,
+    });
+    throw providerError;
+  }
+
+  const choice = data?.choices?.[0] || {};
+  const msg = choice.message || {};
+  const parsed = extractTextAndReasoning(msg.content, msg.reasoning_content || msg.reasoning || "");
+  const rawToolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+  const toolCalls = rawToolCalls
+    .filter((tc) => tc && tc.function && tc.function.name)
+    .map((tc, idx) => ({
+      id: tc.id || `tc_${Date.now()}_${idx}`,
+      name: String(tc.function.name).trim(),
+      arguments: parseSafeToolArgs(tc.function.arguments),
+    }));
+
+  const rawAssistantMessage = {
+    role: "assistant",
+    content: parsed.text || (toolCalls.length ? null : ""),
+  };
+  if (toolCalls.length) {
+    rawAssistantMessage.tool_calls = toolCalls.map((tc) => ({
+      id: tc.id,
+      type: "function",
+      function: {
+        name: tc.name,
+        arguments: JSON.stringify(tc.arguments || {}),
+      },
+    }));
+  }
+
+  return {
+    text: parsed.text,
+    reasoning: parsed.reasoning,
+    toolCalls,
+    rawAssistantMessage,
+    model: data?.model || activeModelId,
+    modelLabel: chosen.label || activeModelId,
+    reasoningEffort: effort,
+    finishReason: choice.finish_reason || "stop",
+  };
+}
+
 module.exports = {
   DEFAULT_ARK_MODELS,
   PROVIDER_PRESETS,
@@ -2604,12 +3191,16 @@ module.exports = {
   resolveAiConfig,
   getPublicAiConfig,
   resolveModelEntry,
+  normalizeReasoningEffort,
+  getModelThinkingLevels,
+  isAgentRecommendedModel,
   isVisionCapableModel,
   resolveVisionModelChoice,
   stripAiToolCallMarkup,
   extractTextAndReasoning,
   createThinkTagStreamSplitter,
   callAiChat,
+  callAiWithTools,
   streamAiSummary,
   callAiSummaryOnce,
 };

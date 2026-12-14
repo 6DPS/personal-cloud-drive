@@ -310,7 +310,9 @@ const currentFolderLabel = $("#currentFolderLabel");
 const searchInput = $("#searchInput");
 const searchScopeLabel = $("#searchScopeLabel");
 const aiModeToggleBtn = $("#aiModeToggleBtn");
+const aiEntryDualCapsule = $("#aiEntryDualCapsule");
 const aiGlobalSearchBtn = $("#aiGlobalSearchBtn");
+const aiAgentEntryBtn = $("#aiAgentEntryBtn");
 const aiDrawer = $("#aiDrawer");
 const aiDrawerBackdrop = $("#aiDrawerBackdrop");
 const aiDrawerResizeHandle = $("#aiDrawerResizeHandle");
@@ -501,17 +503,28 @@ function syncAiGlobalBtnUi() {
   }
 }
 
+function syncAiEntryCapsuleActiveState() {
+  const isOpen = Boolean(aiDrawer && !aiDrawer.classList.contains("hidden") && !aiDrawer.classList.contains("closing"));
+  const isAgent = isOpen && state.aiDrawer.mode === "agent";
+  const isNormalChat = isOpen && state.aiDrawer.mode !== "agent";
+  aiAgentEntryBtn?.classList.toggle("is-active", isAgent);
+  aiGlobalSearchBtn?.classList.toggle("is-active", isNormalChat);
+  aiEntryDualCapsule?.classList.toggle("is-agent-active", isAgent);
+}
+
 function syncAiModeUi(options = {}) {
   if (!aiModeToggleBtn) return;
   aiModeToggleBtn.classList.toggle("active", state.aiModeEnabled);
   aiModeToggleBtn.setAttribute("aria-pressed", state.aiModeEnabled ? "true" : "false");
   aiModeToggleBtn.textContent = state.aiModeEnabled ? "AI模式 开" : "AI模式";
   aiModeToggleBtn.title = state.aiModeEnabled
-    ? "关闭后隐藏所有 AI 对话与多文件对比入口"
-    : "开启后显示全库、文件夹、单文件及多文件对比 AI 对话入口";
+    ? "关闭后隐藏所有 AI 对话、多文件对比与网盘智能体入口"
+    : "开启后显示全库问答、单文件对话、多对象对比与网盘智能体入口";
+  aiEntryDualCapsule?.classList.toggle("hidden", !state.aiModeEnabled);
   aiGlobalSearchBtn?.classList.toggle("hidden", !state.aiModeEnabled);
   bulkAiCompareBtn?.classList.toggle("hidden", !state.aiModeEnabled);
   syncAiGlobalBtnUi();
+  syncAiEntryCapsuleActiveState();
 }
 
 function syncAiButtonsInPlace({ animateAi = false } = {}) {
@@ -603,22 +616,27 @@ function setAiModeEnabled(enabled, { render = true } = {}) {
 }
 
 function syncAiThinkingUi() {
+  if (window.DriveAgentUi) {
+    const eff = window.DriveAgentUi.resolveEffectiveThinkingEffort();
+    state.aiThinkingEnabled = eff !== "off";
+    window.DriveAgentUi.syncThinkingButtonUi();
+    return;
+  }
   if (!aiModelReasonerBtn) return;
   const enabled = state.aiThinkingEnabled !== false;
   aiModelReasonerBtn.classList.toggle("active", enabled);
   aiModelReasonerBtn.setAttribute("aria-pressed", enabled ? "true" : "false");
-  const labelEl = aiModelReasonerBtn.querySelector(".pill-label");
-  if (labelEl) labelEl.textContent = "思考";
-  aiModelReasonerBtn.title = enabled
-    ? "深度思考已开启（模型将先推理再作答）；点击可切换为极速直答"
-    : "深度思考已关闭（极速直答模式）；点击可重新开启深度思考";
 }
 
 function setAiThinkingEnabled(enabled) {
   state.aiThinkingEnabled = Boolean(enabled);
-  try {
-    localStorage.setItem("dpsir_ai_thinking_enabled", state.aiThinkingEnabled ? "1" : "0");
-  } catch {}
+  if (window.DriveAgentUi) {
+    window.DriveAgentUi.setThinkingEffort(state.aiThinkingEnabled ? "medium" : "off");
+  } else {
+    try {
+      localStorage.setItem("dpsir_ai_thinking_enabled", state.aiThinkingEnabled ? "1" : "0");
+    } catch {}
+  }
   syncAiThinkingUi();
   setStatus(state.aiThinkingEnabled ? "已开启深度思考模式" : "已切换为极速直答模式（关闭思考）");
 }
@@ -764,6 +782,9 @@ function aiInitialMessages(mode, item = null) {
 
 function aiConversationKey(mode = state.aiDrawer.mode, item = state.aiDrawer.item, scopePath = state.path, multiItems = state.aiDrawer.multiItems) {
   const ownerId = getAiSessionOwnerId();
+  if (mode === "agent") {
+    return ownerId ? `${ownerId}::agent:drive` : "agent:drive";
+  }
   if (mode === "multi") {
     const multiKey = buildAiMultiScopeKey(multiItems);
     return ownerId ? `${ownerId}::${multiKey}` : multiKey;
@@ -783,9 +804,17 @@ function cloneAiMessages(messages = []) {
       results: Array.isArray(message.results) ? message.results.map((item) => ({ ...item })) : [],
       multiDocs: Array.isArray(message.multiDocs) ? message.multiDocs.map((doc) => ({ ...doc })) : null,
       vision: message.vision && typeof message.vision === "object" ? { ...message.vision } : null,
+      agentMeta: message.agentMeta && typeof message.agentMeta === "object"
+        ? {
+            ...message.agentMeta,
+            createdFiles: Array.isArray(message.agentMeta.createdFiles) ? message.agentMeta.createdFiles.map((f) => ({ ...f })) : [],
+            steps: Array.isArray(message.agentMeta.steps) ? message.agentMeta.steps.map((s) => ({ ...s })) : [],
+          }
+        : null,
       model: message.model,
       modelLabel: message.modelLabel || "",
       thinking: message.thinking,
+      reasoningEffort: message.reasoningEffort || "",
       webSearch: message.webSearch
         ? {
             ...message.webSearch,
@@ -894,10 +923,12 @@ function renderAiModelPopover() {
       <span class="ai-model-popover-provider">${escapeHtml(aiProviderDisplayName())} · ${list.length} 个模型</span>
     </div>
   `;
+  const isAgentMode = state.aiDrawer.mode === "agent";
   const itemsHtml = list
     .map((item) => {
       const isActive = item.id === active.id;
       const vendorChip = item.vendor ? `<span class="ai-model-option-vendor">${escapeHtml(item.vendor)}</span>` : "";
+      const recChip = isAgentMode && item.agentRecommended ? `<span class="ai-model-option-rec">智能体推荐</span>` : "";
       const tagChip = item.tag ? `<span class="ai-model-option-tag">${escapeHtml(item.tag)}</span>` : "";
       const descText = item.desc || item.id;
       return `
@@ -907,6 +938,7 @@ function renderAiModelPopover() {
               <span class="ai-model-option-dot" aria-hidden="true"></span>
               <span class="ai-model-option-name">${escapeHtml(item.label || item.id)}</span>
               ${vendorChip}
+              ${recChip}
               ${tagChip}
             </span>
             <span class="ai-model-option-desc">${escapeHtml(descText)}</span>
@@ -960,6 +992,7 @@ function selectAiModel(modelId) {
     localStorage.setItem(AI_SELECTED_MODEL_KEY, chosen.id);
   } catch {}
   syncAiModelSwitcherUi();
+  syncAiThinkingUi();
   closeAiModelPopover();
   setStatus(`已切换 AI 模型：${chosen.label || chosen.id}`);
 }
@@ -1344,6 +1377,14 @@ function getSessionScopeKey(session) {
 }
 
 function getCurrentAiScope() {
+  if (state.aiDrawer.mode === "agent") {
+    return {
+      type: "agent",
+      key: "agent:drive",
+      label: "网盘智能体（全盘）",
+      itemPath: "",
+    };
+  }
   if (state.aiDrawer.mode === "multi") {
     const multiItems = normalizeAiMultiItems(state.aiDrawer.multiItems);
     const parentPath = String(state.aiDrawer.parentScopePath || "").trim();
@@ -1577,7 +1618,9 @@ function renderAiHistoryPanel() {
   const sessions = allSessions.filter((s) => doesSessionBelongToHistoryView(s, currentScope));
 
   if (aiHistoryTitleText) {
-    if (currentScope.type === "multi") {
+    if (currentScope.type === "agent") {
+      aiHistoryTitleText.textContent = "网盘智能体历史";
+    } else if (currentScope.type === "multi") {
       aiHistoryTitleText.textContent = "多文件对比历史";
     } else if (currentScope.type === "item") {
       aiHistoryTitleText.textContent = `文件历史 (${currentScope.label})`;
@@ -1590,7 +1633,9 @@ function renderAiHistoryPanel() {
   }
 
   if (aiClearAllHistoryBtn) {
-    if (currentScope.type === "multi") {
+    if (currentScope.type === "agent") {
+      aiClearAllHistoryBtn.textContent = "清空智能体记录";
+    } else if (currentScope.type === "multi") {
       aiClearAllHistoryBtn.textContent = "清空本组对比记录";
     } else if (currentScope.type === "item") {
       aiClearAllHistoryBtn.textContent = "清空本文件记录";
@@ -1606,14 +1651,16 @@ function renderAiHistoryPanel() {
   }
 
   if (!sessions.length) {
-    const typeLabel = currentScope.type === "multi"
-      ? "多文件对比"
-      : (currentScope.type === "item" ? "文件" : (currentScope.type === "folder" ? "文件夹" : "全库问答"));
+    const typeLabel = currentScope.type === "agent"
+      ? "网盘智能体"
+      : (currentScope.type === "multi"
+        ? "多文件对比"
+        : (currentScope.type === "item" ? "文件" : (currentScope.type === "folder" ? "文件夹" : "全库问答")));
     aiHistoryList.innerHTML = `
       <div class="ai-history-empty">
-        <div class="ai-history-empty-icon">💬</div>
+        <div class="ai-history-empty-icon">${currentScope.type === "agent" ? "🤖" : "💬"}</div>
         <div class="ai-history-empty-text">当前${typeLabel}暂无历史记录</div>
-        <p class="ai-history-empty-hint">发送提问或开启新对话时将自动归档在此，记录永久保留直至您手动删除</p>
+        <p class="ai-history-empty-hint">下达任务或提问时将自动归档在此，记录永久保留直至您手动删除</p>
       </div>
     `;
     return;
@@ -1622,6 +1669,7 @@ function renderAiHistoryPanel() {
   aiHistoryList.innerHTML = "";
   sessions.forEach((session) => {
     const isCurrent = session.id === state.currentAiSessionId;
+    const isAgentSession = session.scopeType === "agent" || session.mode === "agent";
     const isMultiSession = session.scopeType === "multi" || session.mode === "multi";
     const multiDesc = isMultiSession ? describeAiMultiSelection(session.multiItems || []) : null;
     const multiFileNamesTitle = isMultiSession && multiDesc?.total
@@ -1629,9 +1677,11 @@ function renderAiHistoryPanel() {
       : "";
     const timeStr = formatAiSessionTime(session.updatedAt);
     const turnCount = (session.messages || []).filter((m) => m.role === "user").length;
-    const scopeBadgeLabel = isMultiSession
-      ? (multiFileNamesTitle || session.targetLabel || "横向对比")
-      : (session.targetLabel || (currentScope.type === "item" ? currentScope.label : (currentScope.type === "folder" ? `文件夹: ${currentScope.label}` : "全局资料库")));
+    const scopeBadgeLabel = isAgentSession
+      ? "网盘智能体（全盘）"
+      : (isMultiSession
+        ? (multiFileNamesTitle || session.targetLabel || "横向对比")
+        : (session.targetLabel || (currentScope.type === "item" ? currentScope.label : (currentScope.type === "folder" ? `文件夹: ${currentScope.label}` : "全局资料库"))));
 
     const card = document.createElement("div");
     card.className = `ai-history-card${isCurrent ? " active" : ""}`;
@@ -1641,6 +1691,7 @@ function renderAiHistoryPanel() {
       <div class="ai-history-card-header">
         <div class="ai-history-card-title-row">
           <strong class="ai-history-card-title" title="${escapeHtml(session.title)} (双击或点击铅笔可修改名称)">${escapeHtml(session.title)}</strong>
+          ${isAgentSession ? '<span class="ai-history-card-badge agent">🤖 智能体</span>' : ""}
           ${isMultiSession ? `<span class="ai-history-card-badge multi" title="${escapeHtml(multiFileNamesTitle)}">${escapeHtml(multiDesc?.historyBadgeText || "多文件对比")}</span>` : ""}
           ${isCurrent ? '<span class="ai-history-card-badge current">当前</span>' : ""}
         </div>
@@ -1739,8 +1790,15 @@ function switchAiSession(sessionId) {
   const target = sessions.find((s) => s.id === sessionId);
   if (!target) return;
 
+  const isAgentTarget = target.scopeType === "agent" || target.mode === "agent";
   const isMultiTarget = target.scopeType === "multi" || target.mode === "multi";
-  if (isMultiTarget) {
+  if (isAgentTarget) {
+    state.aiDrawer.mode = "agent";
+    state.aiDrawer.item = null;
+    state.aiDrawer.multiItems = [];
+    state.aiDrawer.forceGlobal = false;
+    state.aiDrawer.key = aiConversationKey("agent", null, "");
+  } else if (isMultiTarget) {
     const restoredItems = normalizeAiMultiItems(target.multiItems || []);
     const parentPath = String(target.parentScopePath || target.itemPath || "").trim();
     state.aiDrawer.mode = "multi";
@@ -2159,7 +2217,7 @@ function openAiDrawer(mode = "global", item = null, options = {}) {
   const wasHidden = !aiDrawer || aiDrawer.classList.contains("hidden") || aiDrawer.classList.contains("ai-drawer-preopen");
   const wasClosing = Boolean(aiDrawer?.classList.contains("closing"));
   const previous = options.returnToCurrent ? aiDrawerSnapshot() : null;
-  const resolvedMode = mode === "item" ? "item" : (mode === "multi" ? "multi" : "global");
+  const resolvedMode = mode === "agent" ? "agent" : (mode === "item" ? "item" : (mode === "multi" ? "multi" : "global"));
   if (!wasHidden && state.aiDrawer.messages?.length) {
     archiveCurrentAiSession();
     saveAiConversation();
@@ -2265,9 +2323,12 @@ function openAiDrawer(mode = "global", item = null, options = {}) {
   }, focusDelay);
 
   const currentScope = getCurrentAiScope();
-  setStatus(state.aiDrawer.mode === "item" && item
-    ? `已打开“${itemName(item)}”的 AI 对话`
-    : (currentScope.type === "folder" ? `已打开“${currentScope.label}”的 AI 文件夹对话` : "已打开 AI 全库问答"));
+  setStatus(state.aiDrawer.mode === "agent"
+    ? "已打开 DPSir 网盘智能体（仅限当前账号网盘安全沙箱）"
+    : (state.aiDrawer.mode === "item" && item
+      ? `已打开“${itemName(item)}”的 AI 对话`
+      : (currentScope.type === "folder" ? `已打开“${currentScope.label}”的 AI 文件夹对话` : "已打开 AI 全库问答")));
+  syncAiEntryCapsuleActiveState();
 
   // Defer session storage persistence until animation completes smoothly
   const openEpoch = aiAccountEpoch;
@@ -2352,17 +2413,22 @@ function handleAiDrawerBackOrSwitch() {
 
 function closeAiDrawer({ skipArchive = false, immediate = false } = {}) {
   cancelAiDrawerPendingTimers();
+  window.DriveAgentUi?.closeAllPopovers?.();
   closeAiHistoryPanel();
   closeRowActionMenus();
   if (immediate || !aiDrawer || aiDrawer.classList.contains("hidden") || aiDrawer.classList.contains("ai-drawer-preopen")) {
     aiDrawer?.classList.add("hidden");
-    aiDrawer?.classList.remove("closing", "ai-drawer-preopen", "ai-drawer-narrow");
+    aiDrawer?.classList.remove("closing", "ai-drawer-preopen", "ai-drawer-narrow", "is-agent-mode");
     aiDrawer?.setAttribute("aria-hidden", "true");
     document.body.classList.remove("ai-drawer-open", "ai-drawer-animating");
     driveView?.classList.remove("ai-drawer-docked", "ai-content-compact", "ai-content-tight");
     unlockFileGridAfterDrawerTransition();
+    syncAiEntryCapsuleActiveState();
     return;
   }
+  aiAgentEntryBtn?.classList.remove("is-active");
+  aiGlobalSearchBtn?.classList.remove("is-active");
+  aiEntryDualCapsule?.classList.remove("is-agent-active");
   const closingEpoch = aiAccountEpoch;
   const closingOwner = getAiSessionOwnerId();
   aiPromptInput?.blur();
@@ -2556,6 +2622,10 @@ function openItemFromAi(item) {
 function renderAiContextCard() {
   if (!aiContextCard) return;
   aiContextCard.replaceChildren();
+  if (state.aiDrawer.mode === "agent" && window.DriveAgentUi) {
+    window.DriveAgentUi.renderAgentContextStrip(aiContextCard);
+    return;
+  }
   if (state.aiDrawer.mode === "multi") {
     const items = normalizeAiMultiItems(state.aiDrawer.multiItems);
     if (!items.length) {
@@ -3316,12 +3386,13 @@ function createAiMessageBubble(message, index, total, lastCompletedAssistantInde
   if (message.role === "assistant" && (message.model || typeof message.thinking === "boolean")) {
     const meta = document.createElement("div");
     meta.className = "ai-message-meta";
-    const modeLabel = message.thinking === false ? "直答" : "思考";
-    const metaIcon = message.thinking === false ? "⚡" : "💡";
+    const tMeta = window.DriveAgentUi
+      ? window.DriveAgentUi.formatThinkingMetaLabel(message.thinking, message.reasoningEffort)
+      : { icon: message.thinking === false ? "⚡" : "💡", label: message.thinking === false ? "直答" : "思考" };
     const visionBadgeHtml = message.vision?.enabled
       ? `<span class="ai-vision-badge" title="${escapeHtml(message.vision.autoSwitched ? `当前所选 ${message.vision.fromModelLabel || "纯文本模型"} 不支持直接看图，已自动调用 ${message.vision.modelLabel || message.modelLabel || "视觉模型"} 直读原图` : `已直接传入 ${message.vision.imageCount || 1} 张原图进行多模态视觉解析`)}">👁 视觉直读${message.vision.autoSwitched ? " · 自动路由" : ""}</span>`
       : "";
-    meta.innerHTML = `<span class="meta-icon">${metaIcon}</span> ${escapeHtml(message.modelLabel || message.model || aiModelDisplayName())} · ${modeLabel}${visionBadgeHtml}`;
+    meta.innerHTML = `<span class="meta-icon">${tMeta.icon}</span> ${escapeHtml(message.modelLabel || message.model || aiModelDisplayName())} · ${tMeta.label}${visionBadgeHtml}`;
     bubble.append(meta);
   }
   if (message.role === "assistant" && Array.isArray(message.multiDocs) && message.multiDocs.length) {
@@ -3378,7 +3449,42 @@ function createAiMessageBubble(message, index, total, lastCompletedAssistantInde
     receipt.append(head, list);
     bubble.append(receipt);
   }
-  bubble.append(renderAiMarkdown(message.text, message.reasoning));
+  if (message.role === "assistant" && window.DriveAgentUi) {
+    const liveSteps = Array.isArray(message.liveSteps) ? message.liveSteps : (Array.isArray(message.agentMeta?.steps) ? message.agentMeta.steps : []);
+    if (liveSteps.length) {
+      const tl = window.DriveAgentUi.renderTimelineElement(liveSteps, {
+        running: Boolean(message.pending && !message.pendingApproval),
+        collapsed: Boolean(!message.pending && !message.pendingApproval && liveSteps.length > 3),
+      });
+      if (tl) bubble.append(tl);
+    }
+    if (message.pendingApproval) {
+      const planCard = window.DriveAgentUi.renderApprovalCard(message.pendingApproval, {
+        onApprove: (planId, selectedIds) => void approveAgentPlanTurn(message, planId, selectedIds, false),
+        onReject: (planId) => void approveAgentPlanTurn(message, planId, [], true),
+      });
+      if (planCard) bubble.append(planCard);
+    }
+  }
+  if (message.text || message.reasoning) {
+    bubble.append(renderAiMarkdown(message.text, message.reasoning));
+  }
+  if (message.role === "assistant" && message.agentMeta && !message.pending && window.DriveAgentUi) {
+    const receiptCard = window.DriveAgentUi.renderAgentReceiptCard(message.agentMeta, {
+      onUndo: async (txId, metaObj) => {
+        const res = await window.DriveAgentUi.undoTransaction(txId);
+        metaObj.undone = true;
+        saveAiConversation();
+        archiveCurrentAiSession();
+        renderAiMessages();
+        setStatus(res?.undoneCount ? `已撤销 ${res.undoneCount} 项网盘操作` : (res?.message || "已完成撤销"));
+      },
+      onPreviewFile: (cf) => {
+        openItemFromAi({ path: cf.path, name: cf.name, type: "file", size: cf.size || 0 });
+      },
+    });
+    if (receiptCard) bubble.append(receiptCard);
+  }
   if (message.role === "assistant" && message.webSearch?.sources?.length) {
     bubble.append(renderAiWebSources(message.webSearch.sources));
   }
@@ -3390,7 +3496,7 @@ function createAiMessageBubble(message, index, total, lastCompletedAssistantInde
     }
     bubble.append(resultList);
   }
-  if (message.role === "assistant" && !message.pending && !isInitialGreeting && message.text) {
+  if (message.role === "assistant" && !message.pending && !message.pendingApproval && !isInitialGreeting && message.text) {
     const isLast = index === lastCompletedAssistantIndex;
     bubble.append(renderAiMessageActions(message, isLast));
   }
@@ -3412,6 +3518,16 @@ function getAiVisibleMessages() {
 }
 
 function buildAiEmptyHeroElement() {
+  if (state.aiDrawer.mode === "agent" && window.DriveAgentUi) {
+    return window.DriveAgentUi.buildAgentEmptyHero((quickPrompt) => {
+      if (aiPromptInput) {
+        aiPromptInput.value = quickPrompt;
+        autoResizeAiPromptInput();
+        syncAiPromptSendState();
+      }
+      void submitAiPrompt();
+    });
+  }
   const isMultiMode = state.aiDrawer.mode === "multi";
   const isItemMode = state.aiDrawer.mode === "item";
   const item = state.aiDrawer.item;
@@ -3877,14 +3993,20 @@ function renderAiSuggestionsDynamic() {
 }
 
 function renderAiDrawer() {
+  const isAgentMode = state.aiDrawer.mode === "agent";
   const isMultiMode = state.aiDrawer.mode === "multi";
   const isItemMode = state.aiDrawer.mode === "item";
   const item = state.aiDrawer.item;
   const currentScope = getCurrentAiScope();
+  aiDrawer?.classList.toggle("is-agent-mode", isAgentMode);
+  syncAiEntryCapsuleActiveState();
   if (aiDrawerTitle) {
     let titleText = "";
     let badgeHtml = "";
-    if (isMultiMode) {
+    if (isAgentMode) {
+      titleText = "网盘智能体";
+      badgeHtml = `<span class="ai-drawer-title-badge agent-badge">全盘工作区</span>`;
+    } else if (isMultiMode) {
       const desc = describeAiMultiSelection(state.aiDrawer.multiItems || []);
       titleText = desc.titleText;
       if (desc.total > 0) {
@@ -3904,9 +4026,14 @@ function renderAiDrawer() {
   state.aiDrawer.model = "reasoner";
   syncAiThinkingUi();
   syncAiModelSwitcherUi();
+  window.DriveAgentUi?.syncPermissionButtonUi?.();
+  aiWebSearchToggleBtn?.classList.toggle("hidden", isAgentMode);
   const drawerHeader = aiDrawer?.querySelector(".ai-drawer-header");
   if (aiDrawerBackBtn) {
-    if (isMultiMode) {
+    if (isAgentMode) {
+      aiDrawerBackBtn.classList.add("hidden");
+      drawerHeader?.classList.remove("has-back-btn");
+    } else if (isMultiMode) {
       aiDrawerBackBtn.classList.remove("hidden");
       aiDrawerBackBtn.textContent = state.aiDrawer.parentScopePath ? "返回文件夹" : "返回全库问答";
       aiDrawerBackBtn.title = "返回目录或全库对话";
@@ -3932,7 +4059,7 @@ function renderAiDrawer() {
     }
   }
   if (aiScopeBtn) {
-    const isGlobalRoot = !isMultiMode && !isItemMode && currentScope.type !== "folder";
+    const isGlobalRoot = !isAgentMode && !isMultiMode && !isItemMode && currentScope.type !== "folder";
     aiScopeBtn.classList.toggle("hidden", !isGlobalRoot);
     let scopeIcon = "📁";
     let scopeText = "全部文件";
@@ -3970,21 +4097,25 @@ function renderAiDrawer() {
   }
   if (aiPromptHint) {
     const multiDesc = isMultiMode ? describeAiMultiSelection(state.aiDrawer.multiItems || []) : null;
-    aiPromptHint.textContent = isMultiMode
-      ? `围绕选中的 ${multiDesc.unitLabel} 输入任意提示词对比分析`
-      : (isItemMode
-        ? (item?.type === "folder" ? "围绕当前文件夹提问" : "围绕当前文件提问")
-        : (currentScope.type === "folder" ? "围绕当前文件夹提问" : "问问整个网盘"));
+    aiPromptHint.textContent = isAgentMode
+      ? "给网盘智能体下达全盘整理、识图制表或生成文档指令"
+      : (isMultiMode
+        ? `围绕选中的 ${multiDesc.unitLabel} 输入任意提示词对比分析`
+        : (isItemMode
+          ? (item?.type === "folder" ? "围绕当前文件夹提问" : "围绕当前文件提问")
+          : (currentScope.type === "folder" ? "围绕当前文件夹提问" : "问问整个网盘")));
   }
   if (aiPromptInput) {
     const multiDesc = isMultiMode ? describeAiMultiSelection(state.aiDrawer.multiItems || []) : null;
-    aiPromptInput.placeholder = isMultiMode
-      ? (multiDesc.folderCount > 0
-        ? "输入任意自定义提示词按要求分析（例如：对比目录与核心文档差异、按指标打分、排查缺漏项...）"
-        : "例如：做一张核心差异对比表、找出数值或条款冲突、汇总各版改动...")
-      : (isItemMode
-        ? (item?.type === "folder" ? "例如：梳理包含哪些资料、查找核心文档..." : "例如：总结重点、提炼核心结论、寻找数据...")
-        : (currentScope.type === "folder" ? "例如：梳理当前文件夹资料、按类型总结..." : "例如：帮我找毕业设计相关资料"));
+    aiPromptInput.placeholder = isAgentMode
+      ? "例如：整理当前目录文件、识别证书照片生成 Excel 台账、全盘查重体检..."
+      : (isMultiMode
+        ? (multiDesc.folderCount > 0
+          ? "输入任意自定义提示词按要求分析（例如：对比目录与核心文档差异、按指标打分、排查缺漏项...）"
+          : "例如：做一张核心差异对比表、找出数值或条款冲突、汇总各版改动...")
+        : (isItemMode
+          ? (item?.type === "folder" ? "例如：梳理包含哪些资料、查找核心文档..." : "例如：总结重点、提炼核心结论、寻找数据...")
+          : (currentScope.type === "folder" ? "例如：梳理当前文件夹资料、按类型总结..." : "例如：帮我找毕业设计相关资料")));
   }
   renderAiContextCard();
   renderAiSuggestionsDynamic();
@@ -4002,6 +4133,7 @@ async function requestAiAssistant({ mode, item, prompt, signal }) {
     .filter((message) => !message.pending)
     .map((message) => ({ role: message.role, text: message.text }))
     .filter((message) => message.text);
+  const effort = window.DriveAgentUi?.resolveEffectiveThinkingEffort?.() || (state.aiThinkingEnabled !== false ? "medium" : "off");
   return api("/api/ai/chat", {
     method: "POST",
     signal,
@@ -4012,7 +4144,8 @@ async function requestAiAssistant({ mode, item, prompt, signal }) {
       ...(paths ? { paths } : {}),
       prompt,
       webSearchEnabled: state.aiWebSearchEnabled,
-      thinkingEnabled: state.aiThinkingEnabled !== false,
+      thinkingEnabled: effort !== "off",
+      reasoningEffort: effort,
       messages,
     }),
   });
@@ -4077,6 +4210,7 @@ async function executeAiChatTurn(prompt) {
       model: response.model || aiModelDisplayName(),
       modelLabel: response.modelLabel || "",
       thinking: Boolean(response.thinking || response.reasoning),
+      reasoningEffort: response.reasoningEffort || "",
       webSearch: response.webSearch || null,
     };
     if (msgIdx !== -1) {
@@ -4161,7 +4295,215 @@ function regenerateLastAiAnswer() {
   setStatus("正在重新生成回答...");
 }
 
+function setAgentGeneratingVisual(active) {
+  isAiGenerating = Boolean(active);
+  if (aiPromptSendBtn) {
+    aiPromptSendBtn.removeAttribute("disabled");
+    aiPromptSendBtn.classList.toggle("is-generating", isAiGenerating);
+    aiPromptSendBtn.setAttribute("aria-label", isAiGenerating ? "停止执行" : "发送指令");
+    aiPromptSendBtn.title = isAiGenerating ? "点击立即中止当前智能体任务" : "发送指令 (Enter 发送，Shift+Enter 换行)";
+    aiPromptSendBtn.innerHTML = isAiGenerating ? AI_STOP_SQUARE_SVG : AI_SEND_ARROW_SVG;
+  }
+  syncAiPromptSendState();
+}
+
+async function executeAgentModeTurn(prompt) {
+  if (!window.DriveAgentUi) return;
+  const turnEpoch = aiAccountEpoch;
+  const turnOwner = getAiSessionOwnerId();
+  if (!turnOwner) return;
+
+  const effort = window.DriveAgentUi.resolveEffectiveThinkingEffort();
+  const permMode = window.DriveAgentUi.getPermissionMode();
+  const history = state.aiDrawer.messages
+    .slice(-11, -1)
+    .filter((m) => !m.pending && m.text)
+    .map((m) => ({ role: m.role, content: m.text }));
+
+  const liveMsg = {
+    role: "assistant",
+    text: "网盘智能体正在连接全盘沙箱并规划步骤...",
+    pending: true,
+    liveSteps: [],
+    liveStatusText: "智能体正在分析任务...",
+    modelLabel: getActiveAiModelEntry().label || aiModelDisplayName(),
+    thinking: effort !== "off",
+    reasoningEffort: effort,
+  };
+  state.aiDrawer.messages.push(liveMsg);
+  renderAiMessages();
+
+  const updateLive = () => {
+    if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+    liveMsg.text = liveMsg.pendingApproval
+      ? (liveMsg.pendingApproval.preface || "已为您拟定以下网盘操作计划，请核对勾选后点击「同意执行」：")
+      : (liveMsg.liveStatusText || "智能体正在执行中...");
+    renderAiMessages();
+  };
+
+  await window.DriveAgentUi.executeAgentStream({
+    url: "/api/agent/run",
+    body: {
+      prompt,
+      history,
+      model: getActiveAiModelEntry().id,
+      permissionMode: permMode,
+      thinkingEnabled: effort !== "off",
+      reasoningEffort: effort,
+      currentBrowsePath: state.searchActive || state.trashMode || state.starredMode ? "" : (state.path || ""),
+    },
+    liveMsg,
+    onLiveUpdate: updateLive,
+    onApproval: (planEv) => {
+      if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+      liveMsg.pending = false;
+      liveMsg.pendingApproval = planEv;
+      liveMsg.modelLabel = planEv.modelLabel || liveMsg.modelLabel;
+      liveMsg.reasoningEffort = planEv.reasoningEffort || effort;
+      liveMsg.reasoning = planEv.reasoning || "";
+      liveMsg.text = planEv.preface || "已为您拟定以下网盘操作计划，可取消勾选不需要的项目，确认无误后点击「同意执行」：";
+      renderAiMessages();
+      setStatus("智能体已拟定操作清单，等待您确认后执行");
+    },
+    onFinish: (doneEv) => {
+      if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+      const idx = state.aiDrawer.messages.indexOf(liveMsg);
+      const completed = {
+        role: "assistant",
+        text: doneEv.text || "智能体任务已完成。",
+        reasoning: doneEv.reasoning || liveMsg.reasoning || "",
+        model: getActiveAiModelEntry().id,
+        modelLabel: doneEv.modelLabel || liveMsg.modelLabel,
+        thinking: (doneEv.reasoningEffort || effort) !== "off",
+        reasoningEffort: doneEv.reasoningEffort || effort,
+        agentMeta: {
+          txId: doneEv.txId || "",
+          undoable: Boolean(doneEv.undoable),
+          undone: false,
+          writeCount: Number(doneEv.writeCount || 0),
+          durationMs: Number(doneEv.durationMs || 0),
+          permissionMode: permMode,
+          createdFiles: Array.isArray(doneEv.createdFiles) ? doneEv.createdFiles : [],
+          steps: Array.isArray(doneEv.steps) ? doneEv.steps : (liveMsg.liveSteps || []),
+        },
+      };
+      if (idx !== -1) state.aiDrawer.messages[idx] = completed;
+      else state.aiDrawer.messages.push(completed);
+      saveAiConversation();
+      archiveCurrentAiSession();
+      renderAiMessages();
+      setStatus(doneEv.aborted ? "已手动中止智能体任务" : "网盘智能体执行完成");
+    },
+    onError: (err) => {
+      if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+      const idx = state.aiDrawer.messages.indexOf(liveMsg);
+      const friendly = friendlyErrorMessage(err, err?.message || "智能体执行失败，请稍后重试");
+      const errMsg = {
+        role: "assistant",
+        text: friendly,
+        model: getActiveAiModelEntry().id,
+        modelLabel: liveMsg.modelLabel,
+        thinking: effort !== "off",
+        reasoningEffort: effort,
+        agentMeta: {
+          txId: "",
+          undoable: false,
+          undone: false,
+          writeCount: 0,
+          steps: liveMsg.liveSteps || [],
+        },
+      };
+      if (idx !== -1) state.aiDrawer.messages[idx] = errMsg;
+      else state.aiDrawer.messages.push(errMsg);
+      saveAiConversation();
+      archiveCurrentAiSession();
+      renderAiMessages();
+      setStatus(friendly);
+    },
+  });
+}
+
+async function approveAgentPlanTurn(liveMsg, planId, selectedActionIds, reject = false) {
+  if (!window.DriveAgentUi) return;
+  const turnEpoch = aiAccountEpoch;
+  const turnOwner = getAiSessionOwnerId();
+  if (!turnOwner) return;
+
+  liveMsg.pendingApproval = null;
+  liveMsg.pending = true;
+  liveMsg.liveStatusText = reject ? "正在取消本次写入计划..." : "已获得授权，正在逐条安全执行网盘操作...";
+  renderAiMessages();
+
+  await window.DriveAgentUi.executeAgentStream({
+    url: "/api/agent/approve",
+    body: { planId, selectedActionIds, reject },
+    liveMsg,
+    onLiveUpdate: () => {
+      if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+      liveMsg.text = liveMsg.liveStatusText || "正在执行网盘操作...";
+      renderAiMessages();
+    },
+    onApproval: (nextPlanEv) => {
+      if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+      liveMsg.pending = false;
+      liveMsg.pendingApproval = nextPlanEv;
+      liveMsg.text = nextPlanEv.preface || "下一步涉及新的写入操作，请再次确认：";
+      renderAiMessages();
+    },
+    onFinish: (doneEv) => {
+      if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+      const idx = state.aiDrawer.messages.indexOf(liveMsg);
+      const completed = {
+        role: "assistant",
+        text: doneEv.text || (reject ? "已取消本次写入操作，未对网盘做任何改动。" : "已完成所有已勾选的网盘操作。"),
+        reasoning: doneEv.reasoning || liveMsg.reasoning || "",
+        model: getActiveAiModelEntry().id,
+        modelLabel: doneEv.modelLabel || liveMsg.modelLabel,
+        thinking: (doneEv.reasoningEffort || liveMsg.reasoningEffort) !== "off",
+        reasoningEffort: doneEv.reasoningEffort || liveMsg.reasoningEffort || "medium",
+        agentMeta: {
+          txId: doneEv.txId || "",
+          undoable: Boolean(doneEv.undoable),
+          undone: false,
+          writeCount: Number(doneEv.writeCount || 0),
+          durationMs: Number(doneEv.durationMs || 0),
+          permissionMode: window.DriveAgentUi.getPermissionMode(),
+          createdFiles: Array.isArray(doneEv.createdFiles) ? doneEv.createdFiles : [],
+          steps: Array.isArray(doneEv.steps) ? doneEv.steps : (liveMsg.liveSteps || []),
+        },
+      };
+      if (idx !== -1) state.aiDrawer.messages[idx] = completed;
+      else state.aiDrawer.messages.push(completed);
+      saveAiConversation();
+      archiveCurrentAiSession();
+      renderAiMessages();
+      setStatus(reject ? "已取消写入操作" : "智能体操作已完成（支持一键撤销）");
+    },
+    onError: (err) => {
+      if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+      const idx = state.aiDrawer.messages.indexOf(liveMsg);
+      const friendly = friendlyErrorMessage(err, err?.message || "审批执行失败");
+      const errMsg = {
+        role: "assistant",
+        text: friendly,
+        modelLabel: liveMsg.modelLabel,
+        agentMeta: { txId: "", undoable: false, undone: false, writeCount: 0, steps: liveMsg.liveSteps || [] },
+      };
+      if (idx !== -1) state.aiDrawer.messages[idx] = errMsg;
+      else state.aiDrawer.messages.push(errMsg);
+      saveAiConversation();
+      archiveCurrentAiSession();
+      renderAiMessages();
+      setStatus(friendly);
+    },
+  });
+}
+
 async function submitAiPrompt() {
+  if (state.aiDrawer.mode === "agent" && window.DriveAgentUi?.isRunning?.()) {
+    await window.DriveAgentUi.stopActiveRun();
+    return;
+  }
   if (isAiGenerating) {
     if (aiChatAbortController) {
       aiChatAbortController.abort();
@@ -4175,6 +4517,7 @@ async function submitAiPrompt() {
     return;
   }
   closeAiHistoryPanel();
+  window.DriveAgentUi?.closeAllPopovers?.();
   state.aiDrawer.messages.push({ role: "user", text: prompt });
   saveAiConversation();
   archiveCurrentAiSession();
@@ -4183,6 +4526,10 @@ async function submitAiPrompt() {
     autoResizeAiPromptInput();
   }
   syncAiPromptSendState();
+  if (state.aiDrawer.mode === "agent") {
+    await executeAgentModeTurn(prompt);
+    return;
+  }
   await executeAiChatTurn(prompt);
 }
 
@@ -11721,6 +12068,13 @@ backBtn.addEventListener("click", () => {
 $("#uploadBtn").addEventListener("click", openUploadModal);
 aiModeToggleBtn?.addEventListener("click", () => setAiModeEnabled(!state.aiModeEnabled));
 aiGlobalSearchBtn?.addEventListener("click", openAiGlobalSearchPlaceholder);
+aiAgentEntryBtn?.addEventListener("click", () => {
+  if (!state.aiModeEnabled) {
+    setStatus("请先开启「AI模式」开关后再使用网盘智能体");
+    return;
+  }
+  openAiDrawer("agent");
+});
 aiHistoryBtn?.addEventListener("click", toggleAiHistoryPanel);
 aiNewChatBtn?.addEventListener("click", startNewAiChat);
 aiCloseHistoryBtn?.addEventListener("click", closeAiHistoryPanel);
@@ -11973,10 +12327,33 @@ aiDrawerBackdrop?.addEventListener("click", () => {
   closeAiDrawer();
 });
 aiDrawerBackBtn?.addEventListener("click", handleAiDrawerBackOrSwitch);
-aiModelReasonerBtn?.addEventListener("click", () => setAiThinkingEnabled(!state.aiThinkingEnabled));
+if (window.DriveAgentUi) {
+  window.DriveAgentUi.bindGlobalUi({
+    api,
+    authHeaders,
+    getOwnerId: () => getAiSessionOwnerId(),
+    getActiveModelEntry: () => getActiveAiModelEntry(),
+    getDrawerMode: () => state.aiDrawer.mode,
+    getCurrentBrowsePath: () => (state.searchActive || state.trashMode || state.starredMode ? "" : (state.path || "")),
+    closeModelPopover: () => closeAiModelPopover(),
+    onThinkingEffortChanged: (eff) => {
+      state.aiThinkingEnabled = eff !== "off";
+    },
+    setGeneratingUi: (active) => setAgentGeneratingVisual(active),
+    refreshDriveSilently: () => {
+      if (!state.trashMode && !driveView?.classList.contains("hidden")) {
+        void refreshCurrentFolder();
+      }
+    },
+    setStatus,
+  });
+} else {
+  aiModelReasonerBtn?.addEventListener("click", () => setAiThinkingEnabled(!state.aiThinkingEnabled));
+}
 aiWebSearchToggleBtn?.addEventListener("click", () => setAiWebSearchEnabled(!state.aiWebSearchEnabled));
 aiModelSwitchBtn?.addEventListener("click", (event) => {
   event.stopPropagation();
+  window.DriveAgentUi?.closeAllPopovers?.();
   toggleAiModelPopover();
 });
 aiModelPopover?.addEventListener("click", (event) => {

@@ -15405,3 +15405,823 @@ html[data-theme="dark"] .changelog-ver-badge {
   white-space: nowrap;
   flex-shrink: 0;
 }
+
+
+/* ============================================================================
+   v2.0.0: 顶栏连体双入口胶囊 + 模型真实思考强度 + 靛紫网盘智能体专属工作台
+   ============================================================================ */
+
+/* 1. 顶栏连体双入口胶囊（方案 1：[ ✨ 全库问答 | 🤖 智能体 ]） */
+.ai-entry-dual-capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  height: 36px;
+  border-radius: 999px;
+  background: rgba(241, 246, 253, 0.96);
+  border: 1px solid rgba(148, 179, 219, 0.48);
+  box-shadow: 0 3px 10px rgba(37, 99, 235, 0.08);
+  flex-shrink: 0;
+  order: 6;
+  transition: border-color 180ms ease, box-shadow 180ms ease, background-color 180ms ease;
+}
+
+.ai-entry-dual-capsule.is-agent-active {
+  border-color: rgba(99, 102, 241, 0.5);
+  box-shadow: 0 4px 14px rgba(91, 76, 245, 0.16);
+}
+
+.ai-entry-dual-capsule .ai-dual-half {
+  order: 0 !important;
+  height: 30px !important;
+  min-height: 30px !important;
+  padding: 0 11px !important;
+  border-radius: 999px !important;
+  border: none !important;
+  box-shadow: none !important;
+  font-size: 12.5px !important;
+  font-weight: 700 !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 5px !important;
+  white-space: nowrap !important;
+  cursor: pointer;
+  background: transparent !important;
+  background-image: none !important;
+  color: #334155 !important;
+  transition: background 180ms ease, color 180ms ease, box-shadow 180ms ease !important;
+}
+
+.ai-entry-dual-capsule .ai-global-search.ai-dual-half::before,
+.ai-entry-dual-capsule .ai-global-search.ai-dual-half::after {
+  display: none !important;
+}
+
+.ai-entry-dual-capsule .ai-global-search.ai-dual-half:hover {
+  background: rgba(14, 165, 233, 0.12) !important;
+  color: #0369a1 !important;
+}
+
+.ai-entry-dual-capsule .ai-global-search.ai-dual-half.is-active {
+  background: linear-gradient(135deg, #0ea5e9 0%, #10b981 100%) !important;
+  color: #ffffff !important;
+  box-shadow: 0 3px 10px rgba(14, 165, 233, 0.28) !important;
+}
+
+.ai-entry-dual-capsule .ai-agent-entry-btn.ai-dual-half:hover {
+  background: rgba(91, 76, 245, 0.12) !important;
+  color: #4338ca !important;
+}
+
+.ai-entry-dual-capsule .ai-agent-entry-btn.ai-dual-half.is-active {
+  background: linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%) !important;
+  color: #ffffff !important;
+  box-shadow: 0 3px 10px rgba(91, 76, 245, 0.34) !important;
+}
+
+.ai-dual-sep {
+  width: 1px;
+  height: 15px;
+  background: rgba(148, 163, 184, 0.38);
+  flex-shrink: 0;
+  order: 0 !important;
+}
+
+html[data-theme="dark"] .ai-entry-dual-capsule {
+  background: rgba(34, 38, 48, 0.96);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+html[data-theme="dark"] .ai-entry-dual-capsule.is-agent-active {
+  border-color: rgba(129, 140, 248, 0.45);
+}
+
+html[data-theme="dark"] .ai-entry-dual-capsule .ai-dual-half,
+html[data-theme="dark"] .ai-entry-dual-capsule .ai-global-search.ai-dual-half:not(.is-active) {
+  background: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
+  color: #cbd5e1 !important;
+}
+
+html[data-theme="dark"] .ai-entry-dual-capsule .ai-global-search.ai-dual-half span {
+  color: inherit !important;
+}
+
+html[data-theme="dark"] .ai-entry-dual-capsule .ai-agent-entry-btn.ai-dual-half:hover {
+  background: rgba(129, 140, 248, 0.18) !important;
+  color: #c7d2fe !important;
+}
+
+/* 2. 靛紫「网盘智能体」专属工作台辨识度（一眼区别普通 AI 对话） */
+.ai-drawer-shell.is-agent-mode .ai-drawer {
+  border-color: rgba(99, 102, 241, 0.36);
+  background: linear-gradient(180deg, #fcfcff 0%, #f5f6ff 100%);
+  box-shadow: -8px 0 28px rgba(91, 76, 245, 0.1);
+}
+
+.ai-drawer-shell.is-agent-mode .ai-drawer::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 20px;
+  bottom: 20px;
+  width: 3px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, #4f46e5 0%, #7c3aed 55%, rgba(124, 58, 237, 0.1) 100%);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.ai-drawer-shell.is-agent-mode .ai-drawer-header {
+  background: linear-gradient(180deg, rgba(245, 243, 255, 0.85) 0%, rgba(255, 255, 255, 0.94) 100%);
+}
+
+.ai-drawer-shell.is-agent-mode .ai-drawer-icon {
+  background: linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%) !important;
+  color: #ffffff !important;
+  box-shadow: 0 6px 16px rgba(91, 76, 245, 0.34);
+}
+
+.ai-drawer-title-badge.agent-badge {
+  background: rgba(91, 76, 245, 0.12) !important;
+  color: #4338ca !important;
+  border: 1px solid rgba(99, 102, 241, 0.28) !important;
+}
+
+.ai-drawer-shell.is-agent-mode .ai-message.user {
+  background: linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%) !important;
+  color: #ffffff !important;
+  box-shadow: 0 6px 18px rgba(79, 70, 229, 0.22);
+}
+
+.ai-drawer-shell.is-agent-mode .ai-prompt-wrap {
+  border-color: rgba(99, 102, 241, 0.34) !important;
+}
+
+.ai-drawer-shell.is-agent-mode .ai-send-btn:not(.is-generating) {
+  background: linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%) !important;
+  box-shadow: 0 4px 12px rgba(91, 76, 245, 0.34) !important;
+}
+
+.ai-drawer-shell.is-agent-mode .ai-send-btn.is-generating {
+  background: linear-gradient(135deg, #ef4444 0%, #dc2626 100%) !important;
+  box-shadow: 0 4px 12px rgba(239, 68, 68, 0.35) !important;
+}
+
+html[data-theme="dark"] .ai-drawer-shell.is-agent-mode .ai-drawer {
+  border-color: rgba(129, 140, 248, 0.32);
+  background: linear-gradient(180deg, #1b1d29 0%, #161822 100%);
+}
+
+html[data-theme="dark"] .ai-drawer-shell.is-agent-mode .ai-drawer-header {
+  background: linear-gradient(180deg, rgba(67, 56, 202, 0.24) 0%, rgba(27, 29, 41, 0.96) 100%);
+}
+
+html[data-theme="dark"] .ai-drawer-title-badge.agent-badge {
+  background: rgba(129, 140, 248, 0.18) !important;
+  color: #c7d2fe !important;
+  border-color: rgba(129, 140, 248, 0.34) !important;
+}
+
+/* 3. 智能体顶部安全沙箱状态条 */
+#aiContextCard[data-mode="agent"] {
+  display: block !important;
+  padding: 8px 14px 6px !important;
+  background: transparent !important;
+  border: none !important;
+}
+
+.ai-drawer-shell.is-agent-mode .ai-messages {
+  padding-top: 12px !important;
+}
+
+.ai-agent-status-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid rgba(99, 102, 241, 0.22);
+  font-size: 11.5px;
+}
+
+.ai-agent-scope-info {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  color: #475569;
+  font-weight: 600;
+}
+
+.ai-agent-scope-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #10b981;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.2);
+  flex-shrink: 0;
+}
+
+.ai-agent-scope-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-agent-sandbox-badge {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 800;
+  color: #4338ca;
+  background: rgba(91, 76, 245, 0.1);
+  border: 1px solid rgba(99, 102, 241, 0.24);
+}
+
+html[data-theme="dark"] .ai-agent-status-strip {
+  background: rgba(27, 30, 42, 0.92);
+  border-color: rgba(129, 140, 248, 0.24);
+}
+
+html[data-theme="dark"] .ai-agent-scope-info {
+  color: #94a3b8;
+}
+
+html[data-theme="dark"] .ai-agent-sandbox-badge {
+  color: #c7d2fe;
+  background: rgba(129, 140, 248, 0.16);
+  border-color: rgba(129, 140, 248, 0.32);
+}
+
+/* 4. 智能体空状态欢迎页 & 快捷任务卡 */
+.ai-agent-empty-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 18px 10px 10px;
+  gap: 8px;
+}
+
+.ai-agent-hero-orb {
+  width: 52px;
+  height: 52px;
+  border-radius: 17px;
+  background: linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%);
+  color: #fff;
+  font-size: 25px;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 10px 24px rgba(91, 76, 245, 0.3);
+}
+
+.ai-empty-hero-title {
+  font-size: 16px;
+  font-weight: 800;
+  color: var(--text, #16263f);
+}
+
+.ai-empty-hero-sub {
+  font-size: 12px;
+  color: var(--muted, #64748b);
+  max-width: 360px;
+  line-height: 1.5;
+}
+
+.ai-agent-quick-grid {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.ai-agent-quick-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.94);
+  border: 1px solid rgba(99, 102, 241, 0.2);
+  cursor: pointer;
+  transition: transform 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.ai-agent-quick-card:hover {
+  transform: translateY(-1px);
+  border-color: rgba(91, 76, 245, 0.48);
+  box-shadow: 0 6px 16px rgba(91, 76, 245, 0.12);
+}
+
+.ai-agent-quick-card .q-ic {
+  font-size: 17px;
+  line-height: 1.2;
+  flex-shrink: 0;
+}
+
+.ai-agent-quick-card .q-tx {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ai-agent-quick-card .q-tx strong {
+  font-size: 12.5px;
+  color: #1e293b;
+}
+
+.ai-agent-quick-card .q-tx small {
+  font-size: 11px;
+  color: #64748b;
+  line-height: 1.4;
+}
+
+html[data-theme="dark"] .ai-agent-quick-card {
+  background: rgba(30, 34, 48, 0.92);
+  border-color: rgba(129, 140, 248, 0.22);
+}
+
+html[data-theme="dark"] .ai-agent-quick-card .q-tx strong {
+  color: #f1f5f9;
+}
+
+html[data-theme="dark"] .ai-agent-quick-card .q-tx small {
+  color: #94a3b8;
+}
+
+/* 5. 智能体实时执行步骤时间线 */
+.ai-agent-timeline {
+  margin: 6px 0 10px;
+  border-radius: 14px;
+  background: rgba(248, 250, 255, 0.94);
+  border: 1px solid rgba(203, 217, 236, 0.85);
+  overflow: hidden;
+}
+
+.ai-agent-tl-head {
+  list-style: none;
+  cursor: pointer;
+  padding: 9px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 800;
+  color: #1e293b;
+}
+
+.ai-agent-tl-head::-webkit-details-marker {
+  display: none;
+}
+
+.ai-agent-tl-head .tl-status {
+  font-size: 11px;
+  font-weight: 700;
+  color: #4338ca;
+}
+
+.ai-agent-tl-list {
+  padding: 0 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px solid rgba(203, 217, 236, 0.55);
+  padding-top: 8px;
+}
+
+.ai-agent-tl-step {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.8px;
+  color: #334155;
+}
+
+.ai-agent-tl-step .step-ic {
+  width: 17px;
+  height: 17px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  font-size: 10px;
+  font-weight: 900;
+  flex-shrink: 0;
+}
+
+.ai-agent-tl-step .step-ic.done {
+  background: rgba(16, 185, 129, 0.14);
+  color: #047857;
+}
+
+.ai-agent-tl-step .step-ic.running {
+  background: rgba(91, 76, 245, 0.14);
+  color: #4338ca;
+  animation: aiSpin 1s linear infinite;
+}
+
+.ai-agent-tl-step .step-ic.error {
+  background: rgba(239, 68, 68, 0.14);
+  color: #dc2626;
+}
+
+.ai-agent-tl-step .step-ic.skipped {
+  background: rgba(148, 163, 184, 0.2);
+  color: #64748b;
+}
+
+@keyframes aiSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.ai-agent-tl-step .step-tag {
+  font-size: 10.5px;
+  font-weight: 800;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: rgba(99, 102, 241, 0.1);
+  color: #4338ca;
+  flex-shrink: 0;
+}
+
+.ai-agent-tl-step .step-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-agent-tl-step .step-detail {
+  color: #64748b;
+  font-size: 11px;
+}
+
+.ai-agent-tl-step .step-time {
+  font-size: 10.5px;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+html[data-theme="dark"] .ai-agent-timeline {
+  background: rgba(24, 27, 38, 0.9);
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+html[data-theme="dark"] .ai-agent-tl-head {
+  color: #f1f5f9;
+}
+
+html[data-theme="dark"] .ai-agent-tl-head .tl-status {
+  color: #a5b4fc;
+}
+
+html[data-theme="dark"] .ai-agent-tl-list {
+  border-top-color: rgba(255, 255, 255, 0.08);
+}
+
+html[data-theme="dark"] .ai-agent-tl-step {
+  color: #cbd5e1;
+}
+
+html[data-theme="dark"] .ai-agent-tl-step .step-tag {
+  background: rgba(129, 140, 248, 0.18);
+  color: #c7d2fe;
+}
+
+/* 6. 可勾选微调的待审批操作清单卡片 */
+.ai-agent-plan-card {
+  margin: 8px 0 10px;
+  border-radius: 16px;
+  background: #ffffff;
+  border: 1.5px solid rgba(99, 102, 241, 0.34);
+  overflow: hidden;
+  box-shadow: 0 10px 24px rgba(91, 76, 245, 0.1);
+}
+
+.ai-agent-plan-head {
+  padding: 9px 13px;
+  background: rgba(91, 76, 245, 0.08);
+  border-bottom: 1px solid rgba(99, 102, 241, 0.22);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ai-agent-plan-head .plan-title {
+  font-size: 12.5px;
+  font-weight: 800;
+  color: #4338ca;
+}
+
+.ai-agent-plan-head .plan-safe-note {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #64748b;
+}
+
+.ai-agent-plan-list {
+  padding: 9px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.ai-agent-plan-item {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  gap: 8px !important;
+  padding: 7px 10px !important;
+  min-height: 0 !important;
+  border-radius: 11px;
+  background: #f8fafc;
+  border: 1px solid rgba(203, 217, 236, 0.72);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ai-agent-plan-item.is-sensitive {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(254, 243, 199, 0.35);
+}
+
+.ai-agent-plan-item input[type="checkbox"] {
+  accent-color: #5b4cf5;
+  width: 15px;
+  height: 15px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ai-agent-op-tag {
+  font-size: 10px;
+  font-weight: 800;
+  padding: 2px 6px;
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+
+.ai-agent-op-tag.op-mkdir { background: rgba(37, 99, 235, 0.13); color: #2563eb; }
+.ai-agent-op-tag.op-move  { background: rgba(245, 158, 11, 0.15); color: #d97706; }
+.ai-agent-op-tag.op-copy  { background: rgba(6, 182, 212, 0.14); color: #0891b2; }
+.ai-agent-op-tag.op-ren   { background: rgba(124, 58, 237, 0.14); color: #7c3aed; }
+.ai-agent-op-tag.op-star  { background: rgba(234, 179, 8, 0.16); color: #b45309; }
+.ai-agent-op-tag.op-write { background: rgba(16, 185, 129, 0.15); color: #059669; }
+.ai-agent-op-tag.op-trash { background: rgba(239, 68, 68, 0.14); color: #dc2626; }
+.ai-agent-op-tag.op-share { background: rgba(236, 72, 153, 0.14); color: #db2777; }
+
+.ai-agent-op-desc {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: #1e293b;
+}
+
+.ai-agent-plan-foot {
+  padding: 10px 12px;
+  border-top: 1px solid rgba(203, 217, 236, 0.72);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ai-agent-approve-btn {
+  flex: 1;
+  height: 34px;
+  border: none;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%);
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 800;
+  cursor: pointer;
+  box-shadow: 0 5px 14px rgba(91, 76, 245, 0.3);
+}
+
+.ai-agent-approve-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.ai-agent-reject-btn {
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  color: #475569;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+html[data-theme="dark"] .ai-agent-plan-card {
+  background: #1d202e;
+  border-color: rgba(129, 140, 248, 0.36);
+}
+
+html[data-theme="dark"] .ai-agent-plan-head {
+  background: rgba(99, 102, 241, 0.16);
+}
+
+html[data-theme="dark"] .ai-agent-plan-head .plan-title {
+  color: #c7d2fe;
+}
+
+html[data-theme="dark"] .ai-agent-plan-item {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.09);
+}
+
+html[data-theme="dark"] .ai-agent-op-desc {
+  color: #f1f5f9;
+}
+
+html[data-theme="dark"] .ai-agent-reject-btn {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #cbd5e1;
+}
+
+/* 7. 完成回执卡 + 一键撤销按钮 */
+.ai-agent-done-card {
+  margin-top: 10px;
+  border-radius: 15px;
+  background: rgba(236, 253, 245, 0.72);
+  border: 1px solid rgba(16, 185, 129, 0.34);
+  overflow: hidden;
+}
+
+.ai-agent-done-card.is-undone {
+  background: rgba(254, 243, 199, 0.55);
+  border-color: rgba(245, 158, 11, 0.36);
+}
+
+.ai-agent-done-head {
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 800;
+  color: #047857;
+}
+
+.ai-agent-done-card.is-undone .ai-agent-done-head {
+  color: #b45309;
+}
+
+.ai-agent-done-actions {
+  padding: 0 12px 10px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.ai-agent-undo-btn {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  color: #b45309;
+  font-size: 11.5px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.ai-agent-open-btn {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: rgba(91, 76, 245, 0.12);
+  border: 1px solid rgba(99, 102, 241, 0.3);
+  color: #4338ca;
+  font-size: 11.5px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.ai-agent-undone-tag {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #b45309;
+}
+
+html[data-theme="dark"] .ai-agent-done-card {
+  background: rgba(6, 78, 59, 0.25);
+  border-color: rgba(52, 211, 153, 0.32);
+}
+
+html[data-theme="dark"] .ai-agent-done-head {
+  color: #6ee7b7;
+}
+
+html[data-theme="dark"] .ai-agent-undo-btn {
+  color: #fcd34d;
+  border-color: rgba(251, 191, 36, 0.4);
+}
+
+html[data-theme="dark"] .ai-agent-open-btn {
+  color: #c7d2fe;
+  background: rgba(129, 140, 248, 0.2);
+}
+
+/* 8. 思考强度 & 智能体权限弹出浮层 + 徽章 */
+.ai-thinking-popover,
+.ai-agent-perm-popover {
+  max-width: 292px !important;
+}
+
+.ai-compact-opt {
+  align-items: flex-start !important;
+  gap: 8px !important;
+}
+
+.ai-compact-opt-ic {
+  font-size: 14px;
+  line-height: 1.25;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.ai-agent-perm-guard {
+  margin: 4px 8px 8px;
+  padding: 6px 9px;
+  border-radius: 10px;
+  background: rgba(241, 245, 249, 0.9);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #64748b;
+  text-align: center;
+}
+
+html[data-theme="dark"] .ai-agent-perm-guard {
+  background: rgba(255, 255, 255, 0.06);
+  color: #94a3b8;
+}
+
+.ai-agent-perm-btn {
+  background: rgba(91, 76, 245, 0.1) !important;
+  border-color: rgba(99, 102, 241, 0.32) !important;
+  color: #4338ca !important;
+}
+
+html[data-theme="dark"] .ai-agent-perm-btn {
+  background: rgba(129, 140, 248, 0.16) !important;
+  border-color: rgba(129, 140, 248, 0.34) !important;
+  color: #c7d2fe !important;
+}
+
+.ai-model-option-rec {
+  font-size: 9.5px;
+  font-weight: 800;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.15);
+  color: #047857;
+  border: 1px solid rgba(16, 185, 129, 0.3);
+  flex-shrink: 0;
+}
+
+html[data-theme="dark"] .ai-model-option-rec {
+  color: #6ee7b7;
+}
+
+.ai-history-card-badge.agent {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 800;
+  color: #4338ca;
+  background: rgba(91, 76, 245, 0.14);
+  border: 1px solid rgba(99, 102, 241, 0.3);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+html[data-theme="dark"] .ai-history-card-badge.agent {
+  color: #c7d2fe;
+  background: rgba(129, 140, 248, 0.2);
+}

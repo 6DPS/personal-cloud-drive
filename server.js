@@ -21,6 +21,7 @@ const pdfParse = require("pdf-parse");
 const { recognize: recognizeImageText } = require("tesseract.js");
 const XLSX = require("xlsx");
 const aiProvider = require("./scripts/ai-provider");
+const agentEngine = require("./scripts/agent-engine");
 
 const app = express();
 
@@ -947,6 +948,37 @@ function sanitizeAiSessionsPayload(rawList) {
             modelLabel: String(m.vision.modelLabel || "").slice(0, 120),
           }
         : null;
+      const agentMeta = m.agentMeta && typeof m.agentMeta === "object"
+        ? {
+            txId: String(m.agentMeta.txId || "").slice(0, 80),
+            undoable: Boolean(m.agentMeta.undoable),
+            undone: Boolean(m.agentMeta.undone),
+            writeCount: Number.isFinite(Number(m.agentMeta.writeCount)) ? Number(m.agentMeta.writeCount) : 0,
+            durationMs: Number.isFinite(Number(m.agentMeta.durationMs)) ? Number(m.agentMeta.durationMs) : 0,
+            permissionMode: String(m.agentMeta.permissionMode || "").slice(0, 24),
+            createdFiles: Array.isArray(m.agentMeta.createdFiles)
+              ? m.agentMeta.createdFiles.slice(0, 20).map((cf) => (cf && typeof cf === "object" ? {
+                  path: String(cf.path || "").slice(0, 500),
+                  name: String(cf.name || "").slice(0, 260),
+                  size: Number.isFinite(Number(cf.size)) ? Number(cf.size) : 0,
+                  sizeText: String(cf.sizeText || "").slice(0, 32),
+                } : null)).filter(Boolean)
+              : [],
+            steps: Array.isArray(m.agentMeta.steps)
+              ? m.agentMeta.steps.slice(0, 60).map((st) => (st && typeof st === "object" ? {
+                  id: String(st.id || "").slice(0, 64),
+                  tool: String(st.tool || "").slice(0, 48),
+                  tag: String(st.tag || "").slice(0, 32),
+                  opType: String(st.opType || "").slice(0, 24),
+                  label: String(st.label || "").slice(0, 300),
+                  category: st.category === "write" ? "write" : "read",
+                  status: String(st.status || "done").slice(0, 24),
+                  durationMs: Number.isFinite(Number(st.durationMs)) ? Number(st.durationMs) : 0,
+                  detail: String(st.detail || "").slice(0, 200),
+                } : null)).filter(Boolean)
+              : [],
+          }
+        : null;
       messages.push({
         role,
         isInitial: Boolean(m.isInitial),
@@ -955,9 +987,11 @@ function sanitizeAiSessionsPayload(rawList) {
         results,
         multiDocs,
         vision,
+        agentMeta,
         model: m.model ? String(m.model).slice(0, 120) : "",
         modelLabel: m.modelLabel ? String(m.modelLabel).slice(0, 120) : "",
         thinking: Boolean(m.thinking),
+        reasoningEffort: m.reasoningEffort ? String(m.reasoningEffort).slice(0, 24) : "",
         webSearch,
       });
     }
@@ -5528,7 +5562,11 @@ async function callDeepSeekOfficialWebSearch({ mode, context, messages }) {
   }
 }
 
-async function callDeepSeek({ mode, context, messages, images = [], webSearchEnabled = false, thinkingEnabled = true, modelId = "", timeoutMs = AI_TIMEOUT_MS }) {
+async function callDeepSeek({ mode, context, messages, images = [], webSearchEnabled = false, thinkingEnabled = true, reasoningEffort = "", modelId = "", timeoutMs = AI_TIMEOUT_MS }) {
+  const effectiveEffort = aiProvider.normalizeReasoningEffort(
+    reasoningEffort || (thinkingEnabled ? (AI_REASONING_EFFORT || "medium") : "off"),
+    thinkingEnabled
+  );
   return aiProvider.callAiChat({
     config: AI_CONFIG,
     modelId,
@@ -5537,9 +5575,9 @@ async function callDeepSeek({ mode, context, messages, images = [], webSearchEna
     messages,
     images,
     webSearchEnabled,
-    thinkingEnabled,
+    thinkingEnabled: effectiveEffort !== "off",
     timeoutMs: Number(timeoutMs) > 0 ? Number(timeoutMs) : AI_TIMEOUT_MS,
-    reasoningEffort: AI_REASONING_EFFORT,
+    reasoningEffort: effectiveEffort,
     anthropicMaxTokens: AI_ANTHROPIC_MAX_TOKENS,
     onIssue: logAiProviderIssue,
   });
@@ -6470,7 +6508,9 @@ app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
     webSearchEnabled = req.body.webSearchEnabled === true;
     const aiStartedAt = Date.now();
     let aiResponse;
-    const thinkingEnabled = req.body.thinkingEnabled !== false;
+    const requestedEffort = req.body.reasoningEffort ? String(req.body.reasoningEffort).trim().toLowerCase() : "";
+    const thinkingEnabled = requestedEffort ? requestedEffort !== "off" : (req.body.thinkingEnabled !== false);
+    const effectiveEffort = aiProvider.normalizeReasoningEffort(requestedEffort || (thinkingEnabled ? "medium" : "off"), thinkingEnabled);
     const effectiveTimeoutMs = mode === "multi" ? AI_MULTI_TIMEOUT_MS : AI_TIMEOUT_MS;
     try {
       aiResponse = await callDeepSeek({
@@ -6480,6 +6520,7 @@ app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
         images: Array.isArray(contextData.images) ? contextData.images : [],
         webSearchEnabled,
         thinkingEnabled,
+        reasoningEffort: effectiveEffort,
         modelId: req.body.model || "",
         timeoutMs: effectiveTimeoutMs,
       });
@@ -6534,6 +6575,7 @@ app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
       provider: aiResponse.provider || AI_CONFIG.provider,
       providerLabel: aiResponse.providerLabel || AI_CONFIG.providerLabel,
       thinking: aiResponse.thinking !== false,
+      reasoningEffort: aiResponse.reasoningEffort || effectiveEffort,
       webSearch: aiResponse.webSearch || {
         enabled: webSearchEnabled,
         count: 0,
@@ -6558,6 +6600,216 @@ app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
       detail: error.message,
     });
     next(error);
+  }
+});
+
+// ==========================================
+// 网盘专属智能体（Drive Agent）独立沙箱 API
+// 严格限定在当前登录账号网盘根目录内运行，绝不涉及宿主机或其他账号
+// ==========================================
+function buildAgentRuntimeForRequest(req) {
+  const userId = req.user.id;
+  const uDir = userRoot(userId);
+  const uFilesRoot = userStorageRoot(userId);
+
+  return agentEngine.createAgentRuntime({
+    req,
+    userId,
+    userDir: uDir,
+    userFilesRoot: uFilesRoot,
+    findLockedFolderForRequest,
+    extractDocumentText: async (absPath, st) => {
+      const out = await extractSingleMultiDocContent(absPath, st);
+      return out?.text || "";
+    },
+    readImageForAiVision,
+    isVisionImageFile,
+    moveToTrash,
+    restoreTrashItem: async (uid, trashId) => restoreFromTrash(uid, trashId),
+    getStarredSet: async (uid) => {
+      const store = getStarredStore(uid);
+      return new Set(store.keys());
+    },
+    setStarredBatch: async (uid, relPaths, starred) => {
+      const store = getStarredStore(uid);
+      for (const rel of relPaths) {
+        if (starred) store.set(rel, { path: rel, starredAt: new Date().toISOString() });
+        else store.delete(rel);
+      }
+      await saveStarredStore(uid);
+    },
+    createShareForAgent: async ({ req: agentReq, relPath, expireDays, requireCode }) => {
+      const code = requireCode ? crypto.randomBytes(3).toString("hex").slice(0, 4).toUpperCase() : "";
+      const target = resolveDrivePathForUser(userId, relPath);
+      const stat = await fsp.stat(target);
+      if (stat.isDirectory()) {
+        const unlockedSet = new Set(readUnlockedFolders(agentReq));
+        const prefix = `${relPath}/`;
+        for (const [protectedPath, rec] of Object.entries(getFolderPasswordStore())) {
+          if (rec?.salt && rec?.hash && protectedPath.startsWith(prefix) && !unlockedSet.has(protectedPath)) {
+            throw Object.assign(new Error("目标文件夹内包含未解锁的加密子文件夹，禁止智能体对外分享"), {
+              status: 403,
+              code: "FOLDER_LOCKED",
+            });
+          }
+        }
+      }
+      const record = await withKeyedLock("shares:store", async () => {
+        const shares = await readShares();
+        const shareId = crypto.randomBytes(6).toString("hex");
+        const rec = {
+          id: shareId,
+          userId,
+          isBatch: false,
+          relPath,
+          name: path.basename(target),
+          isDirectory: stat.isDirectory(),
+          size: stat.isDirectory() ? 0 : stat.size,
+          hasPassword: Boolean(code),
+          passwordHash: code ? crypto.createHash("sha256").update(code).digest("hex") : "",
+          expiresAt: new Date(Date.now() + expireDays * 86400000).toISOString(),
+          createdAt: new Date().toISOString(),
+          downloads: 0,
+        };
+        shares.unshift(rec);
+        await writeShares(shares);
+        return rec;
+      });
+      return {
+        id: record.id,
+        url: `/s/${record.id}`,
+        code,
+        expiresAt: record.expiresAt,
+      };
+    },
+    deleteShareForAgent: async (uid, shareId) => {
+      await withKeyedLock("shares:store", async () => {
+        const shares = await readShares();
+        const filtered = shares.filter((s) => !(s.id === shareId && s.userId === uid));
+        await writeShares(filtered);
+      });
+    },
+    moveFileSafe,
+    safeName,
+    withKeyedLock,
+    safeAtomicWriteJson,
+    aiConfig: AI_CONFIG,
+    aiProvider,
+  });
+}
+
+function initAgentSse(res) {
+  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders?.();
+  return (payload) => {
+    if (res.writableEnded) return;
+    try {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    } catch {}
+  };
+}
+
+app.post("/api/agent/run", requireAuth, async (req, res) => {
+  const sendSse = initAgentSse(res);
+  let activeRunId = "";
+  let wroteFiles = false;
+  const wrappedEmit = (ev) => {
+    if (ev?.type === "start" && ev.runId) activeRunId = ev.runId;
+    if (ev?.type === "step_done" && ev.category === "write" && ev.status === "done") wroteFiles = true;
+    sendSse(ev);
+  };
+  res.on("close", () => {
+    if (!res.writableEnded && activeRunId) {
+      agentEngine.stopAgentRun(req.user.id, activeRunId);
+    }
+  });
+  try {
+    const runtime = buildAgentRuntimeForRequest(req);
+    const requestedEffort = req.body.reasoningEffort ? String(req.body.reasoningEffort).trim().toLowerCase() : "";
+    const thinkingEnabled = requestedEffort ? requestedEffort !== "off" : (req.body.thinkingEnabled !== false);
+    await runtime.startRun({
+      prompt: req.body.prompt || "",
+      history: Array.isArray(req.body.history) ? req.body.history : [],
+      modelId: req.body.model || "",
+      permissionMode: req.body.permissionMode || "review",
+      thinkingEnabled,
+      reasoningEffort: requestedEffort || (thinkingEnabled ? "medium" : "off"),
+      currentBrowsePath: req.body.currentBrowsePath || "",
+      emit: wrappedEmit,
+    });
+    if (wroteFiles) {
+      invalidateUserStorageUsage(req.user.id);
+      notifyFileChange(req.user.id);
+    }
+  } catch (err) {
+    sendSse({
+      type: "error",
+      code: err?.code || "AGENT_ERROR",
+      status: err?.status || 500,
+      error: err?.message || "智能体执行失败，请稍后重试",
+    });
+  } finally {
+    if (!res.writableEnded) res.end();
+  }
+});
+
+app.post("/api/agent/approve", requireAuth, async (req, res) => {
+  const sendSse = initAgentSse(res);
+  let activeRunId = "";
+  let wroteFiles = false;
+  const wrappedEmit = (ev) => {
+    if (ev?.type === "start" && ev.runId) activeRunId = ev.runId;
+    if (ev?.type === "step_done" && ev.category === "write" && ev.status === "done") wroteFiles = true;
+    sendSse(ev);
+  };
+  res.on("close", () => {
+    if (!res.writableEnded && activeRunId) {
+      agentEngine.stopAgentRun(req.user.id, activeRunId);
+    }
+  });
+  try {
+    const runtime = buildAgentRuntimeForRequest(req);
+    await runtime.approvePlan({
+      planId: req.body.planId || "",
+      selectedActionIds: Array.isArray(req.body.selectedActionIds) ? req.body.selectedActionIds : null,
+      reject: Boolean(req.body.reject),
+      emit: wrappedEmit,
+    });
+    if (wroteFiles) {
+      invalidateUserStorageUsage(req.user.id);
+      notifyFileChange(req.user.id);
+    }
+  } catch (err) {
+    sendSse({
+      type: "error",
+      code: err?.code || "AGENT_APPROVE_ERROR",
+      status: err?.status || 500,
+      error: err?.message || "智能体审批执行失败",
+    });
+  } finally {
+    if (!res.writableEnded) res.end();
+  }
+});
+
+app.post("/api/agent/stop", requireAuth, (req, res) => {
+  const out = agentEngine.stopAgentRun(req.user.id, req.body?.runId || "");
+  res.json(out);
+});
+
+app.post("/api/agent/undo", requireAuth, async (req, res, next) => {
+  try {
+    const runtime = buildAgentRuntimeForRequest(req);
+    const out = await runtime.undoTransaction(req.body?.txId || "");
+    if (out.undoneCount > 0) {
+      invalidateUserStorageUsage(req.user.id);
+      notifyFileChange(req.user.id);
+    }
+    res.json(out);
+  } catch (err) {
+    next(err);
   }
 });
 
