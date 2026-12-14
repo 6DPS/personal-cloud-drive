@@ -506,8 +506,11 @@ function syncAiModeUi(options = {}) {
   aiModeToggleBtn.classList.toggle("active", state.aiModeEnabled);
   aiModeToggleBtn.setAttribute("aria-pressed", state.aiModeEnabled ? "true" : "false");
   aiModeToggleBtn.textContent = state.aiModeEnabled ? "AI模式 开" : "AI模式";
-  aiModeToggleBtn.title = state.aiModeEnabled ? "关闭后隐藏每行的 AI 对话入口" : "开启后每个文件和文件夹都会显示 AI 对话入口";
+  aiModeToggleBtn.title = state.aiModeEnabled
+    ? "关闭后隐藏所有 AI 对话与多文件对比入口"
+    : "开启后显示全库、文件夹、单文件及多文件对比 AI 对话入口";
   aiGlobalSearchBtn?.classList.toggle("hidden", !state.aiModeEnabled);
+  bulkAiCompareBtn?.classList.toggle("hidden", !state.aiModeEnabled);
   syncAiGlobalBtnUi();
 }
 
@@ -565,6 +568,7 @@ function setAiModeEnabled(enabled, { render = true } = {}) {
   );
   if (!state.aiModeEnabled) {
     closeAiDrawer();
+    closeAiDocSummaryModal();
     closeContextMenu();
     if (previewAiSummarizeBtn) {
       previewAiSummarizeBtn.hidden = true;
@@ -2083,6 +2087,10 @@ function getAiDrawerRenderSignature() {
 }
 
 function openAiDrawer(mode = "global", item = null, options = {}) {
+  if (!state.aiModeEnabled) {
+    setStatus("请先开启「AI模式」开关后再使用 AI 对话功能");
+    return;
+  }
   if (aiDrawerWarmupRaf) {
     window.cancelAnimationFrame(aiDrawerWarmupRaf);
     aiDrawerWarmupRaf = 0;
@@ -3032,6 +3040,37 @@ function renderFallbackMarkdown(text = "") {
   return container;
 }
 
+window.__dpsirSaveAiChartToDrive = async function saveAiChartToDrive(blob, filename) {
+  if (!blob) throw new Error("无效的图表文件");
+  const targetDir = (state.trashMode || state.starredMode || state.categoryMode || state.searchActive)
+    ? ""
+    : (state.path || "");
+  const form = new FormData();
+  form.append("files", blob, filename || "AI图表.png");
+  const headers = {};
+  const token = sessionToken();
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+  const res = await fetch(`/api/upload?path=${encodeURIComponent(targetDir)}`, {
+    method: "POST",
+    headers,
+    credentials: "same-origin",
+    body: form,
+  });
+  let data = null;
+  try { data = await res.json(); } catch {}
+  if (!res.ok) {
+    const msg = data?.error || `保存图表失败（HTTP ${res.status}）`;
+    setStatus(msg);
+    throw new Error(msg);
+  }
+  const destLabel = targetDir ? displayFolder(targetDir) : "全部文件";
+  setStatus(`已将高清图表保存到「${destLabel}」：${filename}`);
+  if (!state.trashMode && !state.starredMode && !state.categoryMode && !state.searchActive) {
+    void loadFolder(targetDir);
+  }
+  return data;
+};
+
 function wrapTablesInContainer(root) {
   if (!root) return;
   const tables = root.querySelectorAll("table");
@@ -3076,6 +3115,7 @@ function renderInnerMarkdown(text = "") {
         image.decoding = "async";
       });
       wrapTablesInContainer(container);
+      window.AiCharts?.enhance(container);
       enhanceCodeBlocksInContainer(container);
       renderMathInAiMessage(container);
       return container;
@@ -3086,6 +3126,7 @@ function renderInnerMarkdown(text = "") {
 
   const fallback = renderFallbackMarkdown(clean);
   wrapTablesInContainer(fallback);
+  window.AiCharts?.enhance(fallback);
   enhanceCodeBlocksInContainer(fallback);
   renderMathInAiMessage(fallback);
   return fallback;
@@ -7342,6 +7383,10 @@ function getSelectedAiCompareSummary() {
 }
 
 function bulkAiCompareSelected() {
+  if (!state.aiModeEnabled) {
+    setStatus("请先开启「AI模式」开关后再使用 AI 多文件对比分析");
+    return;
+  }
   const { files, folderCount } = getSelectedAiCompareSummary();
   if (files.length < AI_MULTI_MIN_FILES) {
     setStatus(`请至少勾选 ${AI_MULTI_MIN_FILES} 个文件后再发起 AI 横向对比分析`);
@@ -7381,6 +7426,7 @@ function updateSelectionUi() {
     if (normalSelectionActions) normalSelectionActions.classList.remove("hidden");
     if (trashSelectionActions) trashSelectionActions.classList.add("hidden");
     if (bulkAiCompareBtn) {
+      bulkAiCompareBtn.classList.toggle("hidden", !state.aiModeEnabled);
       const { files, folderCount } = getSelectedAiCompareSummary();
       const canCompare = files.length >= AI_MULTI_MIN_FILES && files.length <= AI_MULTI_MAX_FILES;
       bulkAiCompareBtn.disabled = !canCompare;

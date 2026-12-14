@@ -15114,6 +15114,175 @@ html[data-theme="dark"] .changelog-ver-badge {
   background: #f0f7ff;
 }
 
+/* ============================================================================
+   v1.4.20 AI 回答内嵌 ECharts 统计图 & Mermaid 流程图离线可视化渲染卡片
+   ============================================================================ */
+.ai-viz-card {
+  width: 100%;
+  max-width: 100%;
+  margin: 10px 0;
+  border: 1px solid #d8e5f4;
+  border-radius: 14px;
+  background: #ffffff;
+  overflow: hidden;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+}
+
+.ai-viz-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  background: #f6f9fe;
+  border-bottom: 1px solid #e2ecf7;
+}
+
+.ai-viz-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+.ai-viz-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ai-viz-tag.echarts {
+  background: rgba(37, 99, 235, 0.11);
+  color: #1d4ed8;
+}
+
+.ai-viz-tag.mermaid {
+  background: rgba(16, 185, 129, 0.13);
+  color: #047857;
+}
+
+.ai-viz-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #1e293b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-viz-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.ai-viz-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 26px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid #d5e2f2;
+  background: #ffffff;
+  color: #475569;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+.ai-viz-btn:hover:not(:disabled) {
+  background: #eff6ff;
+  border-color: rgba(37, 99, 235, 0.34);
+  color: #1d4ed8;
+  transform: none !important;
+}
+
+.ai-viz-btn.primary {
+  color: #1d4ed8;
+  border-color: rgba(37, 99, 235, 0.28);
+  background: rgba(239, 246, 255, 0.72);
+}
+
+.ai-viz-btn.primary:hover:not(:disabled) {
+  background: #dbeafe;
+  border-color: rgba(37, 99, 235, 0.45);
+}
+
+.ai-viz-btn.active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+}
+
+.ai-viz-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.ai-viz-body {
+  padding: 12px 12px 10px;
+  background: #ffffff;
+}
+
+.ai-viz-echarts-host {
+  width: 100%;
+  height: 280px;
+  min-height: 240px;
+}
+
+.ai-viz-mermaid-host {
+  width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 110px;
+  padding: 6px 4px;
+  scrollbar-width: thin;
+}
+
+.ai-viz-mermaid-host svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+.ai-viz-loading {
+  width: 100%;
+  height: 100%;
+  min-height: 120px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #64748b;
+  font-size: 12.5px;
+}
+
+.ai-viz-source pre {
+  margin: 0 !important;
+  max-height: 280px;
+  overflow: auto !important;
+  border-radius: 10px !important;
+  background: #f8fafc !important;
+  border: 1px solid #e2e8f0 !important;
+  padding: 10px 12px !important;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
 /* 多文件对比空态图标 */
 .ai-empty-emblem.multi-mode {
   background: linear-gradient(135deg, #2563eb 0%, #0ea5e9 55%, #06b6d4 100%);

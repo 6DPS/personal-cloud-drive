@@ -2642,6 +2642,70 @@ html[data-theme="dark"] .ai-markdown .ai-table-wrap tbody tr:hover td {
   background: rgba(56, 189, 248, 0.08) !important;
 }
 
+/* 11.17 v1.4.20 AI 图表可视化卡片深色适配 */
+html[data-theme="dark"] .ai-viz-card {
+  background: #171a21 !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.36) !important;
+}
+
+html[data-theme="dark"] .ai-viz-head {
+  background: #1f2430 !important;
+  border-bottom-color: rgba(255, 255, 255, 0.1) !important;
+}
+
+html[data-theme="dark"] .ai-viz-title {
+  color: #f1f5f9 !important;
+}
+
+html[data-theme="dark"] .ai-viz-tag.echarts {
+  background: rgba(56, 189, 248, 0.2) !important;
+  color: #7dd3fc !important;
+}
+
+html[data-theme="dark"] .ai-viz-tag.mermaid {
+  background: rgba(52, 211, 153, 0.2) !important;
+  color: #6ee7b7 !important;
+}
+
+html[data-theme="dark"] .ai-viz-btn {
+  background: rgba(255, 255, 255, 0.06) !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  color: #cbd5e1 !important;
+}
+
+html[data-theme="dark"] .ai-viz-btn.primary {
+  color: #7dd3fc !important;
+  border-color: rgba(56, 189, 248, 0.34) !important;
+  background: rgba(14, 165, 233, 0.14) !important;
+}
+
+html[data-theme="dark"] .ai-viz-btn:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.22) !important;
+  border-color: rgba(56, 189, 248, 0.48) !important;
+  color: #ffffff !important;
+}
+
+html[data-theme="dark"] .ai-viz-btn.active {
+  background: #2563eb !important;
+  border-color: #2563eb !important;
+  color: #ffffff !important;
+}
+
+html[data-theme="dark"] .ai-viz-body {
+  background: #171a21 !important;
+}
+
+html[data-theme="dark"] .ai-viz-loading {
+  color: #94a3b8 !important;
+}
+
+html[data-theme="dark"] .ai-viz-source pre {
+  background: #111318 !important;
+  border-color: rgba(255, 255, 255, 0.1) !important;
+  color: #e2e8f0 !important;
+}
+
 html[data-theme="dark"] .ai-read-receipt {
   background: rgba(6, 78, 59, 0.28) !important;
   border-color: rgba(52, 211, 153, 0.3) !important;
