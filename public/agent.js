@@ -338,7 +338,9 @@
     list.className = "ai-agent-tl-list";
     for (const s of steps) {
       const row = document.createElement("div");
-      row.className = `ai-agent-tl-step status-${s.status || "done"}`;
+      const enterCls = s.isNew ? " is-entering" : "";
+      if (s.isNew) s.isNew = false;
+      row.className = `ai-agent-tl-step status-${s.status || "done"}${enterCls}`;
       const ic = s.status === "running"
         ? `<span class="step-ic running">◌</span>`
         : (s.status === "error"
@@ -617,10 +619,12 @@
             liveMsg.liveStatusText = ev.message || "智能体正在规划步骤...";
             onLiveUpdate?.("status");
           } else if (ev.type === "reasoning_delta") {
-            liveMsg.livePhase = "reasoning";
             liveMsg.liveReasoning = (liveMsg.liveReasoning || "") + String(ev.delta || "");
-            liveMsg.liveStatusText = "正在深度思考与规划步骤...";
-            onLiveUpdate?.("reasoning");
+            if (liveMsg.livePhase !== "reasoning") {
+              liveMsg.livePhase = "reasoning";
+              liveMsg.liveStatusText = "正在深度思考与规划步骤...";
+              onLiveUpdate?.("status");
+            }
           } else if (ev.type === "text_delta") {
             liveMsg.livePhase = "streaming";
             liveMsg.liveStreamTarget = (liveMsg.liveStreamTarget || "") + String(ev.delta || "");

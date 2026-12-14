@@ -543,7 +543,7 @@ function syncAiModeUi(options = {}) {
     ? "关闭后隐藏所有 AI 对话、多文件对比与网盘智能体入口"
     : "开启后显示全库问答、单文件对话、多对象对比与网盘智能体入口";
   aiEntryDualCapsule?.classList.toggle("hidden", !state.aiModeEnabled);
-  aiGlobalSearchBtn?.classList.toggle("hidden", !state.aiModeEnabled);
+  aiGlobalSearchBtn?.classList.remove("hidden");
   bulkAiCompareBtn?.classList.toggle("hidden", !state.aiModeEnabled);
   syncAiGlobalBtnUi();
   syncAiEntryCapsuleActiveState();
@@ -2465,7 +2465,8 @@ function closeAiDrawer({ skipArchive = false, immediate = false } = {}) {
   }
   aiAgentEntryBtn?.classList.remove("is-active");
   aiGlobalSearchBtn?.classList.remove("is-active");
-  aiEntryDualCapsule?.classList.remove("is-agent-active");
+  aiEntryDualCapsule?.classList.remove("is-agent-active", "is-chat-active");
+  aiDualSlider?.classList.remove("is-visible", "is-agent", "is-chat");
   const closingEpoch = aiAccountEpoch;
   const closingOwner = getAiSessionOwnerId();
   aiPromptInput?.blur();
@@ -3488,20 +3489,43 @@ function createAiMessageBubble(message, index, total, lastCompletedAssistantInde
   }
   if (message.role === "assistant" && window.DriveAgentUi) {
     if (message.pending && !message.pendingApproval) {
+      bubble.dataset.agentLive = "1";
+      const statusSlot = document.createElement("div");
+      statusSlot.className = "ai-agent-slot-status";
       const liveBar = window.DriveAgentUi.renderLiveStatusElement(message);
-      if (liveBar) bubble.append(liveBar);
+      if (liveBar) statusSlot.append(liveBar);
+
+      const timelineSlot = document.createElement("div");
+      timelineSlot.className = "ai-agent-slot-timeline";
+      const liveSteps = Array.isArray(message.liveSteps) ? message.liveSteps : [];
+      timelineSlot.dataset.stepsSig = liveSteps.map((s) => `${s.id}:${s.status}:${s.durationMs || 0}`).join("|");
+      if (liveSteps.length) {
+        const tl = window.DriveAgentUi.renderTimelineElement(liveSteps, { running: true, collapsed: false });
+        if (tl) timelineSlot.append(tl);
+      }
+
+      const streamSlot = document.createElement("div");
+      streamSlot.className = "ai-agent-slot-stream";
+      const streamText = typeof message.liveDisplayedText === "string" && message.liveDisplayedText
+        ? message.liveDisplayedText
+        : message.text;
+      if (streamText) {
+        const mdNode = renderAiMarkdown(streamText, "");
+        if (message.liveDisplayedText) mdNode.classList.add("is-streaming");
+        streamSlot.append(mdNode);
+      }
+
+      bubble.append(statusSlot, timelineSlot, streamSlot);
+      return bubble;
     }
-    const liveSteps = Array.isArray(message.liveSteps) ? message.liveSteps : (Array.isArray(message.agentMeta?.steps) ? message.agentMeta.steps : []);
-    if (liveSteps.length) {
-      const tl = window.DriveAgentUi.renderTimelineElement(liveSteps, {
-        running: Boolean(message.pending && !message.pendingApproval),
-        collapsed: Boolean(!message.pending && !message.pendingApproval && liveSteps.length > 3),
+
+    const finalSteps = Array.isArray(message.liveSteps) ? message.liveSteps : (Array.isArray(message.agentMeta?.steps) ? message.agentMeta.steps : []);
+    if (finalSteps.length) {
+      const tl = window.DriveAgentUi.renderTimelineElement(finalSteps, {
+        running: false,
+        collapsed: Boolean(!message.pendingApproval && finalSteps.length > 3),
       });
       if (tl) bubble.append(tl);
-    }
-    if (message.pending && !message.pendingApproval && message.liveReasoning) {
-      const lrBox = window.DriveAgentUi.renderLiveReasoningBox(message.liveReasoning);
-      if (lrBox) bubble.append(lrBox);
     }
     if (message.pendingApproval) {
       const planCard = window.DriveAgentUi.renderApprovalCard(message.pendingApproval, {
@@ -3511,15 +3535,8 @@ function createAiMessageBubble(message, index, total, lastCompletedAssistantInde
       if (planCard) bubble.append(planCard);
     }
   }
-  const displayText = (message.pending && !message.pendingApproval && typeof message.liveDisplayedText === "string" && message.liveDisplayedText)
-    ? message.liveDisplayedText
-    : message.text;
-  if (displayText || (!message.pending && message.reasoning)) {
-    const mdNode = renderAiMarkdown(displayText || "", message.pending ? "" : message.reasoning);
-    if (message.pending && !message.pendingApproval && message.liveDisplayedText) {
-      mdNode.classList.add("is-streaming");
-    }
-    bubble.append(mdNode);
+  if (message.text || message.reasoning) {
+    bubble.append(renderAiMarkdown(message.text, message.reasoning));
   }
   if (message.role === "assistant" && message.agentMeta && !message.pending && window.DriveAgentUi) {
     const receiptCard = window.DriveAgentUi.renderAgentReceiptCard(message.agentMeta, {
@@ -4359,7 +4376,7 @@ function setAgentGeneratingVisual(active) {
   syncAiPromptSendState();
 }
 
-function updateLiveAgentBubbleInPlace(liveMsg) {
+function updateLiveAgentBubbleInPlace(liveMsg, kind = "all") {
   if (!aiMessages) return;
   const msgIdx = state.aiDrawer.messages.indexOf(liveMsg);
   if (msgIdx === -1) return;
@@ -4374,7 +4391,52 @@ function updateLiveAgentBubbleInPlace(liveMsg) {
     renderAiMessages();
     return;
   }
-  const nearBottom = (aiMessages.scrollHeight - aiMessages.scrollTop - aiMessages.clientHeight) < 120;
+  const nearBottom = (aiMessages.scrollHeight - aiMessages.scrollTop - aiMessages.clientHeight) < 140;
+
+  // Sub-slot incremental patching: NEVER destroy the bubble or replay timeline animations while streaming text!
+  if (existingBubble.dataset.agentLive === "1" && liveMsg.pending && !liveMsg.pendingApproval && window.DriveAgentUi) {
+    const statusSlot = existingBubble.querySelector(".ai-agent-slot-status");
+    const timelineSlot = existingBubble.querySelector(".ai-agent-slot-timeline");
+    const streamSlot = existingBubble.querySelector(".ai-agent-slot-stream");
+
+    if (statusSlot && (kind === "all" || kind === "status" || kind === "step" || kind === "stream")) {
+      const txtEl = statusSlot.querySelector(".live-status-text");
+      if (txtEl) {
+        txtEl.textContent = liveMsg.liveStatusText || "网盘智能体正在执行...";
+      } else {
+        const liveBar = window.DriveAgentUi.renderLiveStatusElement(liveMsg);
+        if (liveBar) statusSlot.replaceChildren(liveBar);
+      }
+    }
+
+    if (timelineSlot && (kind === "all" || kind === "step")) {
+      const liveSteps = Array.isArray(liveMsg.liveSteps) ? liveMsg.liveSteps : [];
+      const nextSig = liveSteps.map((s) => `${s.id}:${s.status}:${s.durationMs || 0}`).join("|");
+      if (timelineSlot.dataset.stepsSig !== nextSig) {
+        timelineSlot.dataset.stepsSig = nextSig;
+        const tl = window.DriveAgentUi.renderTimelineElement(liveSteps, { running: true, collapsed: false });
+        if (tl) timelineSlot.replaceChildren(tl);
+        else timelineSlot.replaceChildren();
+      }
+    }
+
+    if (streamSlot && (kind === "all" || kind === "stream")) {
+      const streamText = typeof liveMsg.liveDisplayedText === "string" && liveMsg.liveDisplayedText
+        ? liveMsg.liveDisplayedText
+        : liveMsg.text;
+      if (streamText) {
+        const mdNode = renderAiMarkdown(streamText, "");
+        if (liveMsg.liveDisplayedText) mdNode.classList.add("is-streaming");
+        streamSlot.replaceChildren(mdNode);
+      }
+    }
+
+    if (nearBottom) {
+      aiMessages.scrollTop = aiMessages.scrollHeight;
+    }
+    return;
+  }
+
   const nextBubble = createAiMessageBubble(liveMsg, msgIdx, state.aiDrawer.messages.length, -1, false);
   existingBubble.replaceWith(nextBubble);
   if (nearBottom) {
@@ -4411,12 +4473,12 @@ async function executeAgentModeTurn(prompt) {
   state.aiDrawer.messages.push(liveMsg);
   renderAiMessages();
 
-  const updateLive = () => {
+  const updateLive = (kind = "all") => {
     if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
     if (liveMsg.pendingApproval) {
       liveMsg.text = liveMsg.pendingApproval.preface || "已为您拟定以下网盘操作计划，请核对勾选后点击「同意执行」：";
     }
-    updateLiveAgentBubbleInPlace(liveMsg);
+    updateLiveAgentBubbleInPlace(liveMsg, kind);
   };
 
   await window.DriveAgentUi.executeAgentStream({
@@ -4520,9 +4582,9 @@ async function approveAgentPlanTurn(liveMsg, planId, selectedActionIds, reject =
     url: "/api/agent/approve",
     body: { planId, selectedActionIds, reject },
     liveMsg,
-    onLiveUpdate: () => {
+    onLiveUpdate: (kind = "all") => {
       if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
-      updateLiveAgentBubbleInPlace(liveMsg);
+      updateLiveAgentBubbleInPlace(liveMsg, kind);
     },
     onApproval: (nextPlanEv) => {
       if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
