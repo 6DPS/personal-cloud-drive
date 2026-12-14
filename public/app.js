@@ -2499,28 +2499,19 @@ function renderAiContextCard() {
     }
     aiContextCard.classList.remove("is-hidden-global");
     aiContextCard.dataset.mode = "multi";
-    const head = document.createElement("div");
-    head.className = "ai-multi-ctx-head";
-    const headTitle = document.createElement("span");
-    headTitle.className = "ai-multi-ctx-title";
-    headTitle.textContent = `已关联 ${items.length} 份对比文档`;
-    const headHint = document.createElement("span");
-    headHint.className = "ai-multi-ctx-hint";
-    headHint.textContent = `并发精读 · 上限 ${AI_MULTI_MAX_FILES} 份`;
-    head.append(headTitle, headHint);
 
     const chips = document.createElement("div");
     chips.className = "ai-multi-chips";
     items.forEach((doc, idx) => {
-      const chip = document.createElement("span");
+      const chip = document.createElement("div");
       chip.className = "ai-multi-chip";
       chip.title = `${doc.displayName || doc.name} (${formatSize(doc.size)})`;
 
-      const num = document.createElement("span");
+      const num = document.createElement("em");
       num.className = "ai-multi-chip-idx";
       num.textContent = String(idx + 1);
 
-      const label = document.createElement("span");
+      const label = document.createElement("div");
       label.className = "ai-multi-chip-name";
       label.textContent = doc.displayName || doc.name;
 
@@ -2551,7 +2542,7 @@ function renderAiContextCard() {
       chips.append(chip);
     });
 
-    aiContextCard.append(head, chips);
+    aiContextCard.append(chips);
     return;
   }
   if (state.aiDrawer.mode === "global") {
@@ -2745,7 +2736,7 @@ function normalizeAiMarkdownSource(text = "") {
     .replace(/([^\n])[\t ]+(```)/g, "$1\n\n$2")
     .replace(/([^\n])[\t ]+(\d{1,2}[.)][\t ]+\S)/g, "$1\n$2")
     .replace(/([：:。；;])[\t ]+([-*+][\t ]+\S)/g, "$1\n$2")
-    .replace(/([^\n])[\t ]+(\|[\t ]*:?-{3,}:?[\t ]*\|)/g, "$1\n$2")
+    .replace(/(\|)[\t ]+(\|[\t ]*:?-{3,}:?[\t ]*\|)/g, "$1\n$2")
     .trim();
 }
 
@@ -3041,6 +3032,18 @@ function renderFallbackMarkdown(text = "") {
   return container;
 }
 
+function wrapTablesInContainer(root) {
+  if (!root) return;
+  const tables = root.querySelectorAll("table");
+  tables.forEach((table) => {
+    if (table.parentElement?.classList.contains("ai-table-wrap")) return;
+    const wrap = document.createElement("div");
+    wrap.className = "ai-table-wrap";
+    table.parentNode?.insertBefore(wrap, table);
+    wrap.appendChild(table);
+  });
+}
+
 function renderInnerMarkdown(text = "") {
   const container = document.createElement("div");
   const clean = cleanSpecialAiTokens(text || "");
@@ -3072,6 +3075,7 @@ function renderInnerMarkdown(text = "") {
         image.loading = "lazy";
         image.decoding = "async";
       });
+      wrapTablesInContainer(container);
       enhanceCodeBlocksInContainer(container);
       renderMathInAiMessage(container);
       return container;
@@ -3081,6 +3085,7 @@ function renderInnerMarkdown(text = "") {
   }
 
   const fallback = renderFallbackMarkdown(clean);
+  wrapTablesInContainer(fallback);
   enhanceCodeBlocksInContainer(fallback);
   renderMathInAiMessage(fallback);
   return fallback;
@@ -3724,14 +3729,19 @@ function renderAiDrawer() {
   const currentScope = getCurrentAiScope();
   if (aiDrawerTitle) {
     let titleText = "";
+    let badgeHtml = "";
     if (isMultiMode) {
-      titleText = "AI多文件对比";
+      const multiCount = (state.aiDrawer.multiItems || []).length;
+      titleText = "AI 多文件对比";
+      if (multiCount > 0) {
+        badgeHtml = `<span class="ai-drawer-title-badge">${multiCount} 份文档</span>`;
+      }
     } else if (isItemMode) {
       titleText = item?.type === "folder" ? "AI文件夹对话" : "AI文件对话";
     } else {
       titleText = currentScope.type === "folder" ? "AI文件夹对话" : "AI全库问答";
     }
-    aiDrawerTitle.innerHTML = `<span class="title-text">${titleText}</span>`;
+    aiDrawerTitle.innerHTML = `<span class="title-text">${titleText}</span>${badgeHtml}`;
   }
   if (aiDrawerSubtitle) {
     aiDrawerSubtitle.textContent = "";
@@ -7375,9 +7385,13 @@ function updateSelectionUi() {
       const canCompare = files.length >= AI_MULTI_MIN_FILES && files.length <= AI_MULTI_MAX_FILES;
       bulkAiCompareBtn.disabled = !canCompare;
       const textEl = bulkAiCompareBtn.querySelector(".btn-text");
-      const label = canCompare ? `AI 对比分析 (${files.length})` : "AI 对比分析";
-      if (textEl) textEl.textContent = label;
-      else bulkAiCompareBtn.textContent = label;
+      const countEl = bulkAiCompareBtn.querySelector(".ai-compare-count");
+      if (textEl) textEl.textContent = "AI 对比分析";
+      else bulkAiCompareBtn.textContent = canCompare ? `AI 对比分析 ${files.length}` : "AI 对比分析";
+      if (countEl) {
+        countEl.textContent = canCompare ? String(files.length) : "";
+        countEl.classList.toggle("hidden", !canCompare);
+      }
       if (files.length > AI_MULTI_MAX_FILES) {
         bulkAiCompareBtn.title = `单次最多支持对比 ${AI_MULTI_MAX_FILES} 个文件（当前已选 ${files.length} 个文件）`;
       } else if (canCompare) {
