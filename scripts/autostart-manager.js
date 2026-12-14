@@ -7,7 +7,7 @@
 
 const fs = require("fs");
 const path = require("path");
-const { exec, execSync } = require("child_process");
+const { execFile, execFileSync } = require("child_process");
 
 const ROOT = path.resolve(__dirname, "..");
 
@@ -108,7 +108,7 @@ function enableAutostart() {
     if (!fs.existsSync(vbs)) {
       throw new Error("自启配置脚本未找到: " + vbs);
     }
-    execSync(`wscript.exe "${vbs}" /silent`, { stdio: "ignore", windowsHide: true });
+    execFileSync("wscript.exe", [vbs, "/silent"], { stdio: "ignore", windowsHide: true });
     return getStatus();
   } else if (platform === "darwin") {
     const plist = getMacLaunchAgentPath();
@@ -142,7 +142,7 @@ function enableAutostart() {
 </plist>`;
     fs.writeFileSync(plist, plistContent, "utf8");
     try {
-      execSync(`launchctl load -w "${plist}"`, { stdio: "ignore" });
+      execFileSync("launchctl", ["load", "-w", plist], { stdio: "ignore" });
     } catch {}
     return getStatus();
   }
@@ -159,7 +159,7 @@ function disableAutostart() {
   if (platform === "win32") {
     const vbs = path.join(ROOT, "scripts", "disable-autostart.vbs");
     if (fs.existsSync(vbs)) {
-      execSync(`wscript.exe "${vbs}" /silent`, { stdio: "ignore", windowsHide: true });
+      execFileSync("wscript.exe", [vbs, "/silent"], { stdio: "ignore", windowsHide: true });
     } else {
       // 兜底直接删除启动项文件
       const startupDirs = getWindowsStartupDirs();
@@ -178,7 +178,7 @@ function disableAutostart() {
     const plist = getMacLaunchAgentPath();
     if (fs.existsSync(plist)) {
       try {
-        execSync(`launchctl unload -w "${plist}"`, { stdio: "ignore" });
+        execFileSync("launchctl", ["unload", "-w", plist], { stdio: "ignore" });
       } catch {}
       try {
         fs.unlinkSync(plist);
@@ -204,7 +204,7 @@ function stopService() {
   if (platform === "win32") {
     const vbs = path.join(ROOT, "scripts", "stop-desktop.vbs");
     if (fs.existsSync(vbs)) {
-      exec(`wscript.exe "${vbs}" /silent`, { windowsHide: true });
+      execFile("wscript.exe", [vbs, "/silent"], { windowsHide: true });
     }
   }
 

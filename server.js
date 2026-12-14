@@ -443,9 +443,27 @@ function createRateLimitMiddleware({
   };
 }
 
+const MAX_ACTIVE_CLIENT_ENTRIES = 5000;
+function recordActiveClient(ip, now = Date.now()) {
+  if (!ip) return;
+  if (activeClients.has(ip)) {
+    activeClients.delete(ip);
+  } else if (activeClients.size >= MAX_ACTIVE_CLIENT_ENTRIES) {
+    for (const [k, lastSeen] of activeClients.entries()) {
+      if (now - lastSeen > ACTIVE_CLIENT_TTL_MS) activeClients.delete(k);
+    }
+    while (activeClients.size >= MAX_ACTIVE_CLIENT_ENTRIES) {
+      const oldestKey = activeClients.keys().next().value;
+      if (oldestKey === undefined) break;
+      activeClients.delete(oldestKey);
+    }
+  }
+  activeClients.set(ip, now);
+}
+
 app.use((req, res, next) => {
   const ip = clientIp(req);
-  if (ip) activeClients.set(ip, Date.now());
+  if (ip) recordActiveClient(ip, Date.now());
   next();
 });
 
@@ -1084,7 +1102,19 @@ async function restoreFromTrash(userId, trashId) {
     }
 
     let destRel = meta.originalRelPath;
+    rejectHiddenDrivePath(destRel);
     let destFull = resolveDrivePathForUser(userId, destRel);
+
+    const trashStat = await fsp.lstat(trashPath);
+    if (trashStat.isSymbolicLink()) {
+      throw Object.assign(new Error("不支持恢复符号链接项目"), { status: 400 });
+    }
+    const ownerUser = accountsStore.users.find((u) => u.id === userId) || currentUser();
+    const restoreBytes = trashStat.isDirectory() ? await storageUsageBytes(trashPath) : trashStat.size;
+    if (ownerUser && restoreBytes > 0) {
+      await ensureUserStorageQuota(ownerUser, restoreBytes);
+    }
+
     await fsp.mkdir(path.dirname(destFull), { recursive: true });
 
     if (fs.existsSync(destFull)) {
@@ -1418,8 +1448,10 @@ function sessionUser(token) {
 }
 
 function createDownloadToken(filePath, userId = currentUserId()) {
+  const owner = accountsStore.users.find((item) => item.id === userId);
   const payload = JSON.stringify({
     userId,
+    tv: Number(owner?.tokenVersion) || 0,
     path: normalizeRelative(filePath),
     exp: Date.now() + 10 * 60 * 1000,
     nonce: crypto.randomBytes(8).toString("base64url"),
@@ -1440,14 +1472,23 @@ function downloadTokenUser(token, filePath) {
   try {
     const payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
     if (payload.path !== normalizeRelative(filePath) || payload.exp <= Date.now()) return null;
-    return accountsStore.users.find((item) => item.id === payload.userId) || null;
+    const user = accountsStore.users.find((item) => item.id === payload.userId) || null;
+    if (!user) return null;
+    if (payload.tv !== undefined && (Number(payload.tv) || 0) !== (Number(user.tokenVersion) || 0)) return null;
+    return user;
   } catch {
     return null;
   }
 }
 
+const MAX_BULK_DOWNLOAD_TOKENS = 1000;
 function createBulkDownloadToken(userId, paths) {
   cleanupExpiredBulkDownloadTokens();
+  while (bulkDownloadTokens.size >= MAX_BULK_DOWNLOAD_TOKENS) {
+    const oldestKey = bulkDownloadTokens.keys().next().value;
+    if (oldestKey === undefined) break;
+    bulkDownloadTokens.delete(oldestKey);
+  }
   const token = crypto.randomBytes(24).toString("base64url");
   bulkDownloadTokens.set(token, {
     userId,
@@ -1705,7 +1746,7 @@ function verifyAdminPassword(password) {
     user?.username === ADMIN_USER &&
     HAS_CONFIGURED_ADMIN_PASSWORD &&
     !user?.passwordCustomized &&
-    String(password || "") === ADMIN_PASSWORD
+    safeCompare(String(password || ""), ADMIN_PASSWORD)
   );
 }
 
@@ -2590,6 +2631,7 @@ function addFolderToArchive(archive, folderPath, archiveRoot) {
   const entries = fs.readdirSync(folderPath, { withFileTypes: true });
   for (const entry of entries) {
     if (isSkippedDriveEntry(entry)) continue;
+    if (entry.isSymbolicLink()) continue;
     const fullPath = path.join(folderPath, entry.name);
     const archivePath = `${archiveRoot}/${readableName(entry.name)}`;
     if (entry.isDirectory()) {
@@ -4918,7 +4960,7 @@ app.post("/api/login", loginIpRateLimit, loginAccountRateLimit, (req, res) => {
     user?.id === SINGLE_USER_ID &&
     HAS_CONFIGURED_ADMIN_PASSWORD &&
     !user.passwordCustomized &&
-    (String(password || "") === ADMIN_PASSWORD || (FILE_PASSWORD && String(password || "") === FILE_PASSWORD));
+    (safeCompare(String(password || ""), ADMIN_PASSWORD) || (FILE_PASSWORD && safeCompare(String(password || ""), FILE_PASSWORD)));
   if (user && (verifyPasswordRecord(user.password, password) || localAdminPasswordOk)) {
     if (localAdminPasswordOk && !verifyPasswordRecord(user.password, password)) {
       user.password = createPasswordRecord(ADMIN_PASSWORD);
@@ -4977,8 +5019,8 @@ app.post("/api/password-reset", passwordResetIpRateLimit, createRateLimitMiddlew
     const matchesAdminFallback = Boolean(isTargetAdmin && (
       verifyPasswordRecord(targetUser.password, recoveryKey) ||
       (HAS_CONFIGURED_ADMIN_PASSWORD && !targetUser.passwordCustomized && (
-        String(recoveryKey) === ADMIN_PASSWORD ||
-        (FILE_PASSWORD && String(recoveryKey) === FILE_PASSWORD)
+        safeCompare(String(recoveryKey), ADMIN_PASSWORD) ||
+        (FILE_PASSWORD && safeCompare(String(recoveryKey), FILE_PASSWORD))
       ))
     ));
 
@@ -5207,6 +5249,26 @@ app.get("/api/user/avatar", (req, res) => {
   stream.pipe(res);
 });
 
+function hasValidAvatarMagicBytes(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 4) return false;
+  // PNG: 89 50 4E 47
+  if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) return true;
+  // JPEG: FF D8 FF
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return true;
+  // GIF: GIF87a / GIF89a
+  if (buffer.length >= 6) {
+    const hdr6 = buffer.subarray(0, 6).toString("ascii");
+    if (hdr6 === "GIF87a" || hdr6 === "GIF89a") return true;
+  }
+  // WebP: RIFF....WEBP
+  if (buffer.length >= 12 && buffer.subarray(0, 4).toString("ascii") === "RIFF" && buffer.subarray(8, 12).toString("ascii") === "WEBP") {
+    return true;
+  }
+  // BMP: BM
+  if (buffer[0] === 0x42 && buffer[1] === 0x4d) return true;
+  return false;
+}
+
 app.post("/api/user/avatar", requireAuth, express.json({ limit: "10mb" }), async (req, res) => {
   try {
     const userId = req.user?.id;
@@ -5224,6 +5286,9 @@ app.post("/api/user/avatar", requireAuth, express.json({ limit: "10mb" }), async
     const buffer = Buffer.from(matches[2], "base64");
     if (!buffer.length || buffer.length > 5 * 1024 * 1024) {
       return res.status(400).json({ error: "头像文件过大（不可超过 5MB）" });
+    }
+    if (!hasValidAvatarMagicBytes(buffer)) {
+      return res.status(400).json({ error: "头像文件内容不是有效的图片格式，请重新选择图片" });
     }
     const avatarPath = userAvatarFile(userId);
     await fsp.mkdir(path.dirname(avatarPath), { recursive: true });
@@ -5281,7 +5346,15 @@ app.get("/api/system/version", (req, res) => {
   });
 });
 
-app.get("/api/system/check-update", requireAuth, async (req, res) => {
+const checkUpdateRateLimit = createRateLimitMiddleware({
+  id: "system-check-update",
+  windowMs: 60 * 1000,
+  maxHits: 20,
+  message: "检查更新过于频繁，请稍后再试",
+  key: (req) => `${clientIp(req)}:${req.user?.id || "-"}`,
+});
+
+app.get("/api/system/check-update", requireAuth, ensureAdminUser, checkUpdateRateLimit, async (req, res) => {
   try {
     const result = await systemUpdater.checkUpdate();
     res.json(result);
@@ -5811,14 +5884,24 @@ app.post("/api/upload", requireAuth, upload.array("files"), async (req, res, nex
         await removePath(file.path).catch(() => {});
         continue;
       }
-      const action = conflictActions[rawRelativePath] || conflictActions[file.originalname] || "keep_both";
+      const hasOwnAction = (obj, k) => obj && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, k);
+      const action = (hasOwnAction(conflictActions, rawRelativePath) ? conflictActions[rawRelativePath] : "")
+        || (hasOwnAction(conflictActions, file.originalname) ? conflictActions[file.originalname] : "")
+        || "keep_both";
       if (action === "skip") {
         await removePath(file.path).catch(() => {});
         continue;
       }
       const relativePath = safeUploadRelativePath(rawRelativePath, file.originalname);
+      const subDirRel = path.dirname(relativePath).replace(/\\/g, "/");
+      if (subDirRel && subDirRel !== ".") {
+        const effectiveFolderRel = webPath(targetPath, subDirRel);
+        rejectHiddenDrivePath(effectiveFolderRel);
+        ensureFolderAccess(req, effectiveFolderRel);
+      }
       const targetDir = path.join(dir, path.dirname(relativePath));
       await fsp.mkdir(targetDir, { recursive: true });
+      assertRealDriveBoundary(userId, targetDir);
       if (action === "replace") {
         const target = path.join(targetDir, path.basename(relativePath));
         const { replacedStat } = await replaceFileSafely(file.path, target);
@@ -5866,6 +5949,12 @@ app.post("/api/upload-chunk/init", requireAuth, async (req, res, next) => {
     const relativePath = safeUploadRelativePath(req.body.relativePath || req.body.name, req.body.name);
     if (isHiddenDrivePath(relativePath)) {
       return res.status(400).json({ error: "Temporary or system files are not uploaded." });
+    }
+    const initSubDirRel = path.dirname(relativePath).replace(/\\/g, "/");
+    if (initSubDirRel && initSubDirRel !== ".") {
+      const effectiveFolderRel = webPath(targetPath, initSubDirRel);
+      rejectHiddenDrivePath(effectiveFolderRel);
+      ensureFolderAccess(req, effectiveFolderRel);
     }
     const size = Number(req.body.size || 0);
     if (!Number.isFinite(size) || size < 0) {
@@ -5962,6 +6051,12 @@ app.post("/api/upload-chunk/:uploadId/finish", requireAuth, async (req, res, nex
     if (isHiddenDrivePath(relativePath)) {
       await removePath(sessionDir).catch(() => {});
       return res.status(400).json({ error: "Temporary or system files are not uploaded." });
+    }
+    const finishSubDirRel = path.dirname(relativePath).replace(/\\/g, "/");
+    if (finishSubDirRel && finishSubDirRel !== ".") {
+      const effectiveFolderRel = webPath(meta.targetPath || "", finishSubDirRel);
+      rejectHiddenDrivePath(effectiveFolderRel);
+      ensureFolderAccess(req, effectiveFolderRel);
     }
     await fsp.mkdir(dir, { recursive: true });
     const targetDir = path.join(dir, path.dirname(relativePath));
@@ -6357,6 +6452,10 @@ app.post("/api/copy", requireAuth, async (req, res, next) => {
     const target = uniqueDestination(targetDir, name);
     const sourceRel = normalizeRelative(req.body.source || "");
     const targetRel = webPath(normalizeRelative(req.body.targetDir || ""), path.basename(target));
+    const sourceLstat = await fsp.lstat(source);
+    if (sourceLstat.isSymbolicLink()) {
+      return res.status(400).json({ error: "不支持复制符号链接项目" });
+    }
     const sourceStat = await fsp.stat(source);
     const incomingBytes = sourceStat.isDirectory() ? await storageUsageBytes(source) : sourceStat.size;
     await ensureUserStorageQuota(req.user, incomingBytes);
@@ -6364,7 +6463,17 @@ app.post("/api/copy", requireAuth, async (req, res, next) => {
     if (sourceStat.isDirectory() && targetDirWithSep.startsWith(`${source}${path.sep}`)) {
       return res.status(400).json({ error: "不能把文件夹复制到它自己里面" });
     }
-    await fsp.cp(source, target, { recursive: true, errorOnExist: true });
+    await fsp.cp(source, target, {
+      recursive: true,
+      errorOnExist: true,
+      filter: (srcPath) => {
+        try {
+          return !fs.lstatSync(srcPath).isSymbolicLink();
+        } catch {
+          return false;
+        }
+      },
+    });
     adjustUserStorageUsage(req.user.id, incomingBytes);
     if (sourceStat.isDirectory() && copyFolderPasswordTree(sourceRel, targetRel)) {
       await saveFolderPasswordStore();
@@ -6572,6 +6681,7 @@ app.post("/api/trash/restore", requireAuth, async (req, res, next) => {
       : (req.body?.id || req.body?.trashId ? [req.body.id || req.body.trashId] : []);
     const ids = rawIds.map((x) => String(x || "").trim()).filter(Boolean);
     if (!ids.length) return res.status(400).json({ error: "缺少恢复项目 ID" });
+    if (ids.length > 2000) return res.status(400).json({ error: "单次最多恢复 2000 个项目" });
     const results = [];
     for (const id of ids) {
       try {
@@ -6602,6 +6712,7 @@ async function handlePermanentDelete(req, res, next) {
       : (req.body?.id || req.body?.trashId ? [req.body.id || req.body.trashId] : []);
     const ids = rawIds.map((x) => String(x || "").trim()).filter(Boolean);
     if (!ids.length) return res.status(400).json({ error: "缺少项目 ID" });
+    if (ids.length > 2000) return res.status(400).json({ error: "单次最多彻底删除 2000 个项目" });
     const results = [];
     for (const id of ids) {
       try {
@@ -6701,17 +6812,35 @@ app.post("/api/upload-check-hash", requireAuth, async (req, res, next) => {
     }
     await ensureUserStorageQuota(req.user, size);
 
+    rejectHiddenDrivePath(targetPath);
     ensureFolderAccess(req, targetPath);
     const dir = resolveDrivePathForUser(req.user.id, targetPath);
     const targetDest = path.join(dir, name);
+    assertRealDriveBoundary(req.user.id, targetDest);
     if (fs.existsSync(targetDest) && conflictAction !== "replace") {
       return res.json({ instant: false, exists: true });
     }
 
+    const storageRoot = userStorageRoot(req.user.id);
     let matchedPath = findCachedMatchingFile(req.user.id, hash, size);
+    if (matchedPath) {
+      try {
+        const matchedLstat = fs.lstatSync(matchedPath);
+        assertRealDriveBoundary(req.user.id, matchedPath);
+        const matchedRel = normalizeRelative(path.relative(storageRoot, matchedPath));
+        if (
+          matchedLstat.isSymbolicLink() ||
+          isHiddenDrivePath(matchedRel) ||
+          findLockedFolderForRequest(req, matchedRel, true)
+        ) {
+          matchedPath = null;
+        }
+      } catch {
+        matchedPath = null;
+      }
+    }
 
     if (!matchedPath) {
-      const storageRoot = userStorageRoot(req.user.id);
 
       async function searchMatchingFile(currentDir, currentRel = "") {
         if (matchedPath) return;
@@ -6824,9 +6953,13 @@ app.get("/api/archive/entry", requireAuth, async (req, res, next) => {
     const zip = await JSZip.loadAsync(buffer);
 
     // 多策略寻找 zip 内的文件条目（支持全路径、反斜杠转正斜杠、后缀匹配及按文件名模糊匹配）
+    const hasZipEntry = (key) => Object.prototype.hasOwnProperty.call(zip.files, key);
     const norm = entryPath.replace(/\\/g, "/");
-    let file = zip.files[entryPath] || zip.files[norm] || zip.files[norm.replace(/^\//, "")] || zip.files["/" + norm];
-    let resolvedKey = file ? (zip.files[entryPath] ? entryPath : norm) : null;
+    const normNoSlash = norm.replace(/^\//, "");
+    let resolvedKey = hasZipEntry(entryPath)
+      ? entryPath
+      : (hasZipEntry(norm) ? norm : (hasZipEntry(normNoSlash) ? normNoSlash : (hasZipEntry("/" + norm) ? "/" + norm : null)));
+    let file = resolvedKey ? zip.files[resolvedKey] : null;
 
     if (!file) {
       const keys = Object.keys(zip.files);
@@ -6893,6 +7026,9 @@ app.post("/api/shares", requireAuth, async (req, res, next) => {
 
     if (!paths.length) {
       return res.status(400).json({ error: "请选择要分享的文件或文件夹" });
+    }
+    if (paths.length > 2000) {
+      return res.status(400).json({ error: "单次最多分享 2000 个项目" });
     }
 
     const checkLockedDescendants = (folderRel) => {
@@ -7117,7 +7253,7 @@ app.all(["/api/public-share/:id/download", "/api/public-share/:id/preview"], pub
     if (share.hasPassword) {
       const pwd = String(req.body?.password || req.query?.pwd || "").trim();
       const hash = crypto.createHash("sha256").update(pwd).digest("hex");
-      if (hash !== share.passwordHash) {
+      if (!safeCompare(hash, String(share.passwordHash || ""))) {
         return res.status(401).json({ error: "提取码错误" });
       }
     }
@@ -7163,6 +7299,8 @@ app.all(["/api/public-share/:id/download", "/api/public-share/:id/preview"], pub
       for (const it of share.items || []) {
         const fullPath = resolveDrivePathForUser(share.userId, it.relPath);
         if (fs.existsSync(fullPath)) {
+          const itemLstat = await fsp.lstat(fullPath).catch(() => null);
+          if (!itemLstat || itemLstat.isSymbolicLink()) continue;
           const stat = await fsp.stat(fullPath);
           itemsList.push({
             rel: it.relPath,
