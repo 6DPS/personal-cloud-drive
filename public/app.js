@@ -488,6 +488,29 @@ function setStatus(message) {
   statusLine.title = message || "";
 }
 
+let aiDualSliderRaf = 0;
+let aiDualSliderObserverBound = false;
+
+function ensureAiDualSliderObserver() {
+  if (aiDualSliderObserverBound || !aiEntryDualCapsule) return;
+  aiDualSliderObserverBound = true;
+  if (typeof ResizeObserver === "function") {
+    const ro = new ResizeObserver(() => {
+      if (aiDualSlider?.classList.contains("is-visible")) {
+        syncAiEntryCapsuleActiveState({ instant: true });
+      }
+    });
+    ro.observe(aiEntryDualCapsule);
+    if (aiGlobalSearchBtn) ro.observe(aiGlobalSearchBtn);
+    if (aiAgentEntryBtn) ro.observe(aiAgentEntryBtn);
+  }
+  aiEntryDualCapsule.addEventListener("transitionend", (e) => {
+    if (e.target === aiEntryDualCapsule && (e.propertyName === "max-width" || e.propertyName === "width")) {
+      syncAiEntryCapsuleActiveState({ instant: true });
+    }
+  });
+}
+
 function syncAiGlobalBtnUi() {
   if (!aiGlobalSearchBtn) return;
   const isFolder = Boolean(state.path) && !state.trashMode && !state.starredMode;
@@ -502,9 +525,11 @@ function syncAiGlobalBtnUi() {
     aiGlobalSearchBtn.classList.remove("is-folder");
     aiGlobalSearchBtn.title = `使用 AI 大模型（${aiModelDisplayName()}）进行全库问答与检索`;
   }
+  syncAiEntryCapsuleActiveState({ instant: true });
 }
 
-function syncAiEntryCapsuleActiveState() {
+function syncAiEntryCapsuleActiveState({ instant = false } = {}) {
+  ensureAiDualSliderObserver();
   const isOpen = Boolean(aiDrawer && !aiDrawer.classList.contains("hidden") && !aiDrawer.classList.contains("closing"));
   const isAgent = isOpen && state.aiDrawer.mode === "agent";
   const isNormalChat = isOpen && state.aiDrawer.mode !== "agent";
@@ -515,22 +540,37 @@ function syncAiEntryCapsuleActiveState() {
   if (aiDualSlider && aiEntryDualCapsule) {
     const activeTarget = isAgent ? aiAgentEntryBtn : (isNormalChat ? aiGlobalSearchBtn : null);
     if (!activeTarget || aiEntryDualCapsule.classList.contains("hidden")) {
-      aiDualSlider.classList.remove("is-visible", "is-agent", "is-chat");
+      if (aiDualSliderRaf) {
+        cancelAnimationFrame(aiDualSliderRaf);
+        aiDualSliderRaf = 0;
+      }
+      aiDualSlider.classList.remove("is-visible", "is-agent", "is-chat", "no-slide-anim");
       return;
     }
-    const positionSlider = () => {
+    const wasVisible = aiDualSlider.classList.contains("is-visible");
+    const applyGeometry = (skipTransition) => {
       const left = activeTarget.offsetLeft;
       const width = activeTarget.offsetWidth;
-      if (width > 0) {
-        aiDualSlider.style.width = `${width}px`;
-        aiDualSlider.style.transform = `translate3d(${left}px, 0, 0)`;
-        aiDualSlider.classList.add("is-visible");
-        aiDualSlider.classList.toggle("is-agent", isAgent);
-        aiDualSlider.classList.toggle("is-chat", isNormalChat);
+      if (width <= 0) return;
+      if (skipTransition) {
+        aiDualSlider.classList.add("no-slide-anim");
       }
+      aiDualSlider.style.width = `${width}px`;
+      aiDualSlider.style.transform = `translate3d(${left}px, 0, 0)`;
+      aiDualSlider.classList.toggle("is-agent", isAgent);
+      aiDualSlider.classList.toggle("is-chat", isNormalChat);
+      if (skipTransition) {
+        void aiDualSlider.offsetWidth;
+        aiDualSlider.classList.remove("no-slide-anim");
+      }
+      aiDualSlider.classList.add("is-visible");
     };
-    positionSlider();
-    requestAnimationFrame(positionSlider);
+    applyGeometry(instant || !wasVisible);
+    if (aiDualSliderRaf) cancelAnimationFrame(aiDualSliderRaf);
+    aiDualSliderRaf = requestAnimationFrame(() => {
+      aiDualSliderRaf = 0;
+      applyGeometry(true);
+    });
   }
 }
 

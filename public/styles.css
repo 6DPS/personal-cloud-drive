@@ -16762,3 +16762,85 @@ html[data-theme="dark"] .ai-entry-dual-capsule .ai-dual-half.is-active {
     pointer-events: inherit !important;
   }
 }
+
+
+/* ============================================================================
+   v2.0.3: 放慢双入口胶囊挤压节奏 + 权限/思考浮层说明 100% 完整展示 + 滑块零错位
+   ============================================================================ */
+.ai-dual-slider.no-slide-anim {
+  transition: opacity 180ms ease, background 220ms ease, box-shadow 220ms ease !important;
+}
+
+/* 权限 & 思考强度弹出浮层：拓宽并允许说明多行完整展示，绝不出现省略号截断 */
+.ai-thinking-popover,
+.ai-agent-perm-popover {
+  width: min(378px, calc(100% - 12px)) !important;
+  max-width: 392px !important;
+}
+
+.ai-thinking-popover .ai-model-option,
+.ai-agent-perm-popover .ai-model-option {
+  padding: 9px 11px !important;
+}
+
+.ai-thinking-popover .ai-model-option-main,
+.ai-agent-perm-popover .ai-model-option-main {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.ai-thinking-popover .ai-model-option-name,
+.ai-agent-perm-popover .ai-model-option-name {
+  font-size: 13px !important;
+  white-space: normal !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+}
+
+.ai-thinking-popover .ai-model-option-desc,
+.ai-agent-perm-popover .ai-model-option-desc {
+  font-size: 12px !important;
+  line-height: 1.48 !important;
+  white-space: normal !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+  word-break: break-word !important;
+  margin-top: 2px;
+}
+
+.ai-agent-perm-popover .ai-agent-perm-guard {
+  font-size: 11.5px !important;
+  line-height: 1.45 !important;
+  white-space: normal !important;
+  padding: 7px 10px !important;
+}
+
+/* 放慢双入口胶囊挤压展开/收起节奏（380ms 舒缓挤压，更有阻尼与高级感） */
+@media (min-width: 769px) {
+  .ai-entry-dual-capsule {
+    transition:
+      max-width 380ms cubic-bezier(0.22, 1, 0.36, 1),
+      padding-left 380ms cubic-bezier(0.22, 1, 0.36, 1),
+      padding-right 380ms cubic-bezier(0.22, 1, 0.36, 1),
+      margin-left 380ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-width 320ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 300ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 380ms cubic-bezier(0.22, 1, 0.36, 1),
+      visibility 0ms linear 0ms,
+      border-color 240ms ease,
+      box-shadow 240ms ease !important;
+  }
+
+  .ai-entry-dual-capsule.hidden {
+    transition:
+      max-width 320ms cubic-bezier(0.22, 1, 0.36, 1),
+      padding-left 320ms cubic-bezier(0.22, 1, 0.36, 1),
+      padding-right 320ms cubic-bezier(0.22, 1, 0.36, 1),
+      margin-left 320ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-width 260ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
+      visibility 0ms linear 320ms,
+      box-shadow 200ms ease !important;
+  }
+}
