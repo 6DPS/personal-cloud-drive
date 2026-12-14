@@ -887,8 +887,8 @@ function sanitizeAiSessionsPayload(rawList) {
       if (!m || typeof m !== "object") continue;
       const role = m.role === "user" || m.role === "assistant" ? m.role : "";
       if (!role) continue;
-      const text = String(m.text || "").slice(0, 48000);
-      const reasoning = m.reasoning ? String(m.reasoning).slice(0, 24000) : "";
+      const text = String(m.text || "").slice(0, 120000);
+      const reasoning = m.reasoning ? String(m.reasoning).slice(0, 48000) : "";
       const results = Array.isArray(m.results)
         ? m.results.slice(0, 20).map((r) => (r && typeof r === "object" ? {
             name: String(r.name || "").slice(0, 260),
@@ -965,16 +965,16 @@ function sanitizeAiSessionsPayload(rawList) {
                 } : null)).filter(Boolean)
               : [],
             steps: Array.isArray(m.agentMeta.steps)
-              ? m.agentMeta.steps.slice(0, 60).map((st) => (st && typeof st === "object" ? {
+              ? m.agentMeta.steps.slice(0, 120).map((st) => (st && typeof st === "object" ? {
                   id: String(st.id || "").slice(0, 64),
                   tool: String(st.tool || "").slice(0, 48),
                   tag: String(st.tag || "").slice(0, 32),
                   opType: String(st.opType || "").slice(0, 24),
-                  label: String(st.label || "").slice(0, 300),
+                  label: String(st.label || "").slice(0, 600),
                   category: st.category === "write" ? "write" : "read",
                   status: String(st.status || "done").slice(0, 24),
                   durationMs: Number.isFinite(Number(st.durationMs)) ? Number(st.durationMs) : 0,
-                  detail: String(st.detail || "").slice(0, 200),
+                  detail: String(st.detail || "").slice(0, 400),
                 } : null)).filter(Boolean)
               : [],
           }

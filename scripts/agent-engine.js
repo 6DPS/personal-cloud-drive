@@ -1140,6 +1140,12 @@ function createAgentRuntime(deps) {
         reasoningEffort: lastEffort,
         timeoutMs: AGENT_STEP_TIMEOUT_MS,
         signal,
+        onReasoningDelta: (delta) => {
+          emit({ type: "reasoning_delta", round: round + 1, delta });
+        },
+        onTextDelta: (delta) => {
+          emit({ type: "text_delta", round: round + 1, delta });
+        },
       });
 
       lastModelLabel = stepRes.modelLabel || stepRes.model || lastModelLabel;

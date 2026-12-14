@@ -538,10 +538,71 @@
     isRunning = false;
   }
 
+  function renderLiveStatusElement(liveMsg) {
+    if (!liveMsg || !liveMsg.pending || liveMsg.pendingApproval) return null;
+    const bar = document.createElement("div");
+    bar.className = `ai-agent-live-status phase-${liveMsg.livePhase || "thinking"}`;
+    bar.innerHTML = `
+      <span class="live-pulse-dot" aria-hidden="true"></span>
+      <span class="live-status-text">${esc(liveMsg.liveStatusText || "网盘智能体正在执行...")}</span>
+    `;
+    return bar;
+  }
+
+  function renderLiveReasoningBox(reasoningText = "") {
+    const clean = String(reasoningText || "").trim();
+    if (!clean) return null;
+    const details = document.createElement("details");
+    details.className = "ai-agent-live-reasoning";
+    details.open = true;
+    const summary = document.createElement("summary");
+    summary.textContent = "🧠 实时深度思考过程";
+    const body = document.createElement("div");
+    body.className = "ai-agent-live-reasoning-body";
+    body.textContent = clean;
+    details.append(summary, body);
+    return details;
+  }
+
   async function executeAgentStream({ url, body, liveMsg, onLiveUpdate, onApproval, onFinish, onError }) {
     isRunning = true;
     activeAbortController = new AbortController();
     hostApi?.setGeneratingUi?.(true);
+
+    liveMsg.liveReasoning = liveMsg.liveReasoning || "";
+    liveMsg.liveStreamTarget = liveMsg.liveStreamTarget || "";
+    liveMsg.liveDisplayedText = liveMsg.liveDisplayedText || "";
+    liveMsg.livePhase = "thinking";
+
+    let rafId = 0;
+    let pendingDoneEv = null;
+    let streamEnded = false;
+
+    const tickProgressiveReveal = () => {
+      rafId = 0;
+      const target = liveMsg.liveStreamTarget || "";
+      const curLen = (liveMsg.liveDisplayedText || "").length;
+      if (curLen < target.length) {
+        const remaining = target.length - curLen;
+        // Smooth progressive pacing: crisp typewriter glide, always catches up quickly on long output
+        const step = Math.max(8, Math.min(42, Math.ceil(remaining / 7)));
+        liveMsg.liveDisplayedText = target.slice(0, curLen + step);
+        onLiveUpdate?.("stream");
+        rafId = window.requestAnimationFrame(tickProgressiveReveal);
+        return;
+      }
+      if (streamEnded && pendingDoneEv) {
+        const doneEv = pendingDoneEv;
+        pendingDoneEv = null;
+        onFinish?.(doneEv);
+      }
+    };
+
+    const scheduleReveal = () => {
+      if (!rafId) {
+        rafId = window.requestAnimationFrame(tickProgressiveReveal);
+      }
+    };
 
     try {
       await consumeAgentSse(
@@ -552,9 +613,21 @@
           if (ev.type === "start") {
             activeRunId = ev.runId || activeRunId;
           } else if (ev.type === "thinking") {
+            liveMsg.livePhase = "thinking";
             liveMsg.liveStatusText = ev.message || "智能体正在规划步骤...";
-            onLiveUpdate?.();
+            onLiveUpdate?.("status");
+          } else if (ev.type === "reasoning_delta") {
+            liveMsg.livePhase = "reasoning";
+            liveMsg.liveReasoning = (liveMsg.liveReasoning || "") + String(ev.delta || "");
+            liveMsg.liveStatusText = "正在深度思考与规划步骤...";
+            onLiveUpdate?.("reasoning");
+          } else if (ev.type === "text_delta") {
+            liveMsg.livePhase = "streaming";
+            liveMsg.liveStreamTarget = (liveMsg.liveStreamTarget || "") + String(ev.delta || "");
+            liveMsg.liveStatusText = "正在流式生成完整结果...";
+            scheduleReveal();
           } else if (ev.type === "step_start") {
+            liveMsg.livePhase = "tool";
             liveMsg.liveSteps = liveMsg.liveSteps || [];
             liveMsg.liveSteps.push({
               id: ev.stepId,
@@ -565,9 +638,10 @@
               category: ev.category,
               status: "running",
               durationMs: 0,
+              isNew: true,
             });
             liveMsg.liveStatusText = `${ev.tag || "执行"}：${ev.label || ""}`;
-            onLiveUpdate?.();
+            onLiveUpdate?.("step");
           } else if (ev.type === "step_done") {
             liveMsg.liveSteps = liveMsg.liveSteps || [];
             const idx = liveMsg.liveSteps.findIndex((s) => s.id === ev.id);
@@ -587,10 +661,12 @@
             if (ev.category === "write" && ev.status === "done") {
               hostApi?.refreshDriveSilently?.();
             }
-            onLiveUpdate?.();
+            onLiveUpdate?.("step");
           } else if (ev.type === "approval_required") {
+            if (rafId) { window.cancelAnimationFrame(rafId); rafId = 0; }
             onApproval?.(ev);
           } else if (ev.type === "rejected") {
+            if (rafId) { window.cancelAnimationFrame(rafId); rafId = 0; }
             onFinish?.({
               text: ev.message || "已取消本次写入操作，未对网盘做任何改动。",
               steps: liveMsg.liveSteps || [],
@@ -601,8 +677,20 @@
             if (ev.writeCount > 0 || (Array.isArray(ev.changedPaths) && ev.changedPaths.length > 0)) {
               hostApi?.refreshDriveSilently?.();
             }
-            onFinish?.(ev);
+            const finalTxt = String(ev.text || "");
+            if (finalTxt.length > (liveMsg.liveStreamTarget || "").length) {
+              liveMsg.liveStreamTarget = finalTxt;
+            }
+            streamEnded = true;
+            if ((liveMsg.liveDisplayedText || "").length < (liveMsg.liveStreamTarget || "").length) {
+              pendingDoneEv = ev;
+              scheduleReveal();
+            } else {
+              if (rafId) { window.cancelAnimationFrame(rafId); rafId = 0; }
+              onFinish?.(ev);
+            }
           } else if (ev.type === "error") {
+            if (rafId) { window.cancelAnimationFrame(rafId); rafId = 0; }
             const err = new Error(ev.error || "智能体执行失败");
             err.code = ev.code || "";
             err.status = ev.status || 500;
@@ -611,7 +699,27 @@
         },
         activeAbortController.signal
       );
+      // Ensure pendingDoneEv finishes cleanly even if stream closed right after scheduling RAF
+      if (pendingDoneEv) {
+        await new Promise((resolve) => {
+          const check = () => {
+            if (!pendingDoneEv) return resolve();
+            window.requestAnimationFrame(check);
+          };
+          window.requestAnimationFrame(check);
+          window.setTimeout(() => {
+            if (pendingDoneEv) {
+              if (rafId) { window.cancelAnimationFrame(rafId); rafId = 0; }
+              const ev = pendingDoneEv;
+              pendingDoneEv = null;
+              onFinish?.(ev);
+            }
+            resolve();
+          }, 520);
+        });
+      }
     } catch (err) {
+      if (rafId) { window.cancelAnimationFrame(rafId); rafId = 0; }
       if (err?.name === "AbortError" || err?.code === "AGENT_ABORTED") {
         onFinish?.({
           text: "已手动中止当前智能体任务。",
@@ -624,6 +732,7 @@
         onError?.(err);
       }
     } finally {
+      if (rafId) { window.cancelAnimationFrame(rafId); rafId = 0; }
       isRunning = false;
       activeRunId = "";
       activeAbortController = null;
@@ -706,6 +815,8 @@
     closeAllPopovers,
     renderAgentContextStrip,
     buildAgentEmptyHero,
+    renderLiveStatusElement,
+    renderLiveReasoningBox,
     renderTimelineElement,
     renderApprovalCard,
     renderAgentReceiptCard,

@@ -2839,6 +2839,8 @@ async function callAiWithTools({
   timeoutMs = 90000,
   signal = null,
   onIssue = null,
+  onTextDelta = null,
+  onReasoningDelta = null,
 }) {
   if (!config.configured) {
     throw Object.assign(
@@ -3059,15 +3061,16 @@ async function callAiWithTools({
   // 3. OpenAI-compatible protocol (Volcengine Ark, DeepSeek, OpenAI, Zhipu, Moonshot, Qwen, SiliconFlow, OpenRouter, Ollama)
   const endpoint = `${config.baseUrl}/chat/completions`;
   const headers = openAiHeaders(config);
+  const wantStream = Boolean(typeof onTextDelta === "function" || typeof onReasoningDelta === "function");
 
-  const attempt = async ({ includeThinking = true, includeReasoningEffort = true, minimal = false, forceMaxCompletionTokens = false } = {}) => {
+  const attempt = async ({ includeThinking = true, includeReasoningEffort = true, minimal = false, forceMaxCompletionTokens = false, useStream = wantStream } = {}) => {
     const guard = combineAbortSignals(signal, timeoutMs);
     try {
       const body = buildOpenAiChatBody({
         config,
         modelId: activeModelId,
         apiMessages: messages,
-        stream: false,
+        stream: Boolean(useStream),
         webSearchEnabled: false,
         thinkingEnabled: effectiveThinking,
         includeThinking: minimal ? false : includeThinking,
@@ -3093,10 +3096,108 @@ async function callAiWithTools({
         body: JSON.stringify(body),
         signal: guard.signal,
       });
+      const contentType = String(response.headers.get("content-type") || "").toLowerCase();
+      if (response.ok && useStream && contentType.includes("text/event-stream") && response.body) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let sseBuf = "";
+        let fullText = "";
+        let fullReasoning = "";
+        let respModel = activeModelId;
+        let finishReason = "stop";
+        const tcMap = new Map();
+
+        const emitReason = (chunk) => {
+          if (!chunk) return;
+          fullReasoning += chunk;
+          try { onReasoningDelta?.(chunk); } catch {}
+        };
+        const emitText = (chunk) => {
+          if (!chunk) return;
+          fullText += chunk;
+          try { onTextDelta?.(chunk); } catch {}
+        };
+        const splitter = createThinkTagStreamSplitter(emitText, emitReason);
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          sseBuf += decoder.decode(value, { stream: true });
+          const lines = sseBuf.split("\n");
+          sseBuf = lines.pop() || "";
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed || !trimmed.startsWith("data:")) continue;
+            const dataStr = trimmed.slice(5).trim();
+            if (!dataStr || dataStr === "[DONE]") continue;
+            try {
+              const json = JSON.parse(dataStr);
+              if (json.model) respModel = json.model;
+              const choice0 = json.choices?.[0];
+              if (!choice0) continue;
+              if (choice0.finish_reason) finishReason = choice0.finish_reason;
+              const delta = choice0.delta || {};
+              if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
+                emitReason(delta.reasoning_content);
+              } else if (typeof delta.reasoning === "string" && delta.reasoning) {
+                emitReason(delta.reasoning);
+              }
+              if (typeof delta.content === "string" && delta.content) {
+                splitter.push(delta.content);
+              } else if (Array.isArray(delta.content)) {
+                for (const part of delta.content) {
+                  if (part?.type === "thinking" && part.thinking) emitReason(part.thinking);
+                  else if (typeof part?.text === "string" && part.text) splitter.push(part.text);
+                }
+              }
+              if (Array.isArray(delta.tool_calls)) {
+                for (const tc of delta.tool_calls) {
+                  if (!tc) continue;
+                  const idx = Number.isFinite(Number(tc.index)) ? Number(tc.index) : tcMap.size;
+                  let acc = tcMap.get(idx);
+                  if (!acc) {
+                    acc = { id: "", name: "", arguments: "" };
+                    tcMap.set(idx, acc);
+                  }
+                  if (tc.id) acc.id = String(tc.id);
+                  if (tc.function?.name) acc.name += String(tc.function.name);
+                  if (typeof tc.function?.arguments === "string") acc.arguments += tc.function.arguments;
+                }
+              }
+            } catch {}
+          }
+        }
+        splitter.flush();
+
+        const streamedToolCalls = [...tcMap.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([, acc], i) => ({
+            id: acc.id || `tc_${Date.now()}_${i}`,
+            name: String(acc.name || "").trim(),
+            arguments: parseSafeToolArgs(acc.arguments),
+          }))
+          .filter((tc) => tc.name);
+
+        return {
+          response,
+          raw: "",
+          data: null,
+          streamedResult: {
+            text: stripAiToolCallMarkup(fullText),
+            reasoning: fullReasoning.trim(),
+            toolCalls: streamedToolCalls,
+            model: respModel,
+            finishReason,
+          },
+          hadThinkingParam,
+          hadReasoningEffort,
+        };
+      }
+
       const raw = await response.text();
       let data = null;
       try { data = raw ? JSON.parse(raw) : null; } catch {}
-      return { response, raw, data, hadThinkingParam, hadReasoningEffort };
+      return { response, raw, data, streamedResult: null, hadThinkingParam, hadReasoningEffort };
     } catch (err) {
       if (guard.wasTimedOut()) {
         throw Object.assign(new Error(`${config.providerLabel} 智能体单步思考超时，已自动中止以保护系统稳定。`), {
@@ -3113,22 +3214,22 @@ async function callAiWithTools({
     }
   };
 
-  let { response, raw, data, hadThinkingParam, hadReasoningEffort } = await attempt({
+  let { response, raw, data, streamedResult, hadThinkingParam, hadReasoningEffort } = await attempt({
     includeThinking: true,
     includeReasoningEffort: true,
   });
 
   if (!response.ok && response.status === 400 && hadReasoningEffort) {
-    ({ response, raw, data } = await attempt({ includeThinking: true, includeReasoningEffort: false }));
+    ({ response, raw, data, streamedResult } = await attempt({ includeThinking: true, includeReasoningEffort: false }));
   }
   if (!response.ok && response.status === 400 && hadThinkingParam) {
-    ({ response, raw, data } = await attempt({ includeThinking: false, includeReasoningEffort: false }));
+    ({ response, raw, data, streamedResult } = await attempt({ includeThinking: false, includeReasoningEffort: false }));
   }
   if (!response.ok && response.status === 400) {
     const detailText = String(data?.error?.message || data?.message || raw || "");
     const needsMaxCompletion = /max_completion_tokens/i.test(detailText);
     if (needsMaxCompletion) {
-      ({ response, raw, data } = await attempt({ minimal: true, forceMaxCompletionTokens: true }));
+      ({ response, raw, data, streamedResult } = await attempt({ minimal: true, forceMaxCompletionTokens: true }));
     }
   }
 
@@ -3145,9 +3246,43 @@ async function callAiWithTools({
     throw providerError;
   }
 
+  if (streamedResult) {
+    const { text, reasoning, toolCalls, model, finishReason } = streamedResult;
+    const rawAssistantMessage = {
+      role: "assistant",
+      content: text || (toolCalls.length ? null : ""),
+    };
+    if (toolCalls.length) {
+      rawAssistantMessage.tool_calls = toolCalls.map((tc) => ({
+        id: tc.id,
+        type: "function",
+        function: {
+          name: tc.name,
+          arguments: JSON.stringify(tc.arguments || {}),
+        },
+      }));
+    }
+    return {
+      text,
+      reasoning,
+      toolCalls,
+      rawAssistantMessage,
+      model: model || activeModelId,
+      modelLabel: chosen.label || activeModelId,
+      reasoningEffort: effort,
+      finishReason: finishReason || "stop",
+    };
+  }
+
   const choice = data?.choices?.[0] || {};
   const msg = choice.message || {};
   const parsed = extractTextAndReasoning(msg.content, msg.reasoning_content || msg.reasoning || "");
+  if (parsed.reasoning && typeof onReasoningDelta === "function") {
+    try { onReasoningDelta(parsed.reasoning); } catch {}
+  }
+  if (parsed.text && typeof onTextDelta === "function") {
+    try { onTextDelta(parsed.text); } catch {}
+  }
   const rawToolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
   const toolCalls = rawToolCalls
     .filter((tc) => tc && tc.function && tc.function.name)
