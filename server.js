@@ -268,6 +268,7 @@ const AI_GLOBAL_SEARCH_MAX_ENTRIES = Number(process.env.AI_GLOBAL_SEARCH_MAX_ENT
 const AI_GLOBAL_SEARCH_CONTENT_FILES = Number(process.env.AI_GLOBAL_SEARCH_CONTENT_FILES || 8);
 const AI_GLOBAL_SEARCH_TIMEOUT_MS = Number(process.env.AI_GLOBAL_SEARCH_TIMEOUT_MS || 6000);
 const AI_TIMEOUT_MS = Number(process.env.AI_TIMEOUT_MS || 75000);
+const AI_MULTI_TIMEOUT_MS = Number(process.env.AI_MULTI_TIMEOUT_MS || 120000);
 const AI_OCR_LANGS = process.env.AI_OCR_LANGS || "chi_sim+eng";
 const AI_REASONING_EFFORT = ["high", "max"].includes(process.env.AI_REASONING_EFFORT)
   ? process.env.AI_REASONING_EFFORT
@@ -4385,8 +4386,10 @@ const AI_MULTI_MIN_FILES = 2;
 const AI_MULTI_MAX_FILES = 8;
 const AI_MULTI_CONCURRENCY = 3;
 const AI_MULTI_OCR_TIMEOUT_MS = 12000;
-const AI_MULTI_LONG_CONTEXT_BUDGET = 90000;
-const AI_MULTI_STD_CONTEXT_BUDGET = 48000;
+const AI_MULTI_LONG_CONTEXT_BUDGET = 64000;
+const AI_MULTI_STD_CONTEXT_BUDGET = 42000;
+const AI_MULTI_FOLDER_LONG_CONTEXT_BUDGET = 52000;
+const AI_MULTI_FOLDER_STD_CONTEXT_BUDGET = 36000;
 const AI_MULTI_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif"]);
 
 function isLongContextAiModel(modelId = "") {
@@ -4539,9 +4542,12 @@ async function extractSingleMultiDocContent(target, stat) {
 const AI_MULTI_MAX_FOLDERS = 6;
 const AI_MULTI_FOLDER_MAX_DEPTH = 4;
 const AI_MULTI_FOLDER_MAX_ENTRIES = 200;
-const AI_MULTI_FOLDER_MAX_READ_DOCS = 12;
+const AI_MULTI_FOLDER_MAX_READ_DOCS = 8;
 const AI_MULTI_MAX_VISION_IMAGES = 6;
-const AI_MULTI_TREE_BUDGET_CHARS = 12000;
+const AI_MULTI_FOLDER_MAX_VISION_IMAGES = 3;
+const AI_MULTI_FOLDER_MAX_SINGLE_IMAGE_BYTES = Number(process.env.AI_MULTI_FOLDER_MAX_SINGLE_IMAGE_BYTES || 2.5 * 1024 * 1024);
+const AI_MULTI_FOLDER_MAX_TOTAL_IMAGE_BYTES = Number(process.env.AI_MULTI_FOLDER_MAX_TOTAL_IMAGE_BYTES || 6 * 1024 * 1024);
+const AI_MULTI_TREE_BUDGET_CHARS = 10000;
 const AI_MULTI_NOISE_DIRS = new Set(["node_modules", ".git", "__pycache__", ".venv", "venv", ".idea", ".vscode"]);
 const AI_MULTI_HIGH_VALUE_EXTS = new Set([".docx", ".doc", ".pdf", ".xlsx", ".xls", ".csv", ".tsv", ".pptx", ".ppt", ".md", ".txt", ".rtf"]);
 const AI_MULTI_CODE_EXTS = new Set([".js", ".ts", ".py", ".java", ".c", ".cpp", ".h", ".go", ".rs", ".json", ".yaml", ".yml", ".xml", ".html", ".css", ".sql", ".sh", ".ps1"]);
@@ -4994,7 +5000,7 @@ async function buildAiMultiContext(req, rawPaths, prompt, requestedModelId = "")
     }
   });
 
-  // 5. Concurrent extraction (3 workers) with vision cap (<=6 images, <=24MB)
+  // 5. Concurrent extraction (3 workers) with tight multi-folder vision cap (<=3 images, <=2.5MB each, <=6MB total) to stay fast & never hang
   let visionBytesUsed = 0;
   let visionCountUsed = 0;
   const visionImages = [];
@@ -5003,16 +5009,24 @@ async function buildAiMultiContext(req, rawPaths, prompt, requestedModelId = "")
     try {
       if (
         visionChoice.supported &&
-        visionCountUsed < AI_MULTI_MAX_VISION_IMAGES &&
+        visionCountUsed < AI_MULTI_FOLDER_MAX_VISION_IMAGES &&
         isVisionImageFile(task.abs) &&
-        task.stat.size <= AI_VISION_MAX_IMAGE_BYTES
+        task.stat.size <= AI_MULTI_FOLDER_MAX_SINGLE_IMAGE_BYTES
       ) {
         const visionImg = await readImageForAiVision(task.abs, task.stat, task.subRel, task.ownerEntry.index);
-        if (visionImg && visionCountUsed < AI_MULTI_MAX_VISION_IMAGES && visionBytesUsed + visionImg.bytes <= AI_VISION_MAX_TOTAL_BYTES) {
+        if (
+          visionImg &&
+          visionCountUsed < AI_MULTI_FOLDER_MAX_VISION_IMAGES &&
+          visionBytesUsed + visionImg.bytes <= AI_MULTI_FOLDER_MAX_TOTAL_IMAGE_BYTES
+        ) {
           visionBytesUsed += visionImg.bytes;
           visionCountUsed += 1;
           return { ...task, rawText: "", ocrTimeout: false, visionImg };
         }
+      }
+      // For oversized images (>2.5MB) inside multi-folder batch, skip slow heavy OCR so batch stays responsive
+      if (isVisionImageFile(task.abs) && task.stat.size > AI_MULTI_FOLDER_MAX_SINGLE_IMAGE_BYTES) {
+        return { ...task, rawText: "", ocrTimeout: false, visionImg: null, skippedLargeImg: true };
       }
       const extracted = await extractSingleMultiDocContent(task.abs, task.stat);
       return { ...task, rawText: extracted.text, ocrTimeout: extracted.ocrTimeout, visionImg: null };
@@ -5023,6 +5037,9 @@ async function buildAiMultiContext(req, rawPaths, prompt, requestedModelId = "")
   });
 
   // 6. Reserve tree budget & water-fill remaining text budget across all extracted text tasks
+  const folderTotalBudget = isLongContextAiModel(requestedModelId)
+    ? AI_MULTI_FOLDER_LONG_CONTEXT_BUDGET
+    : AI_MULTI_FOLDER_STD_CONTEXT_BUDGET;
   const perFolderTreeCap = Math.max(1200, Math.floor(AI_MULTI_TREE_BUDGET_CHARS / Math.max(1, folderEntries.length)));
   let totalTreeCharsUsed = 0;
   for (const fe of folderEntries) {
@@ -5033,7 +5050,7 @@ async function buildAiMultiContext(req, rawPaths, prompt, requestedModelId = "")
     totalTreeCharsUsed += fe.formattedTree.length;
   }
 
-  const textDocBudget = Math.max(16000, totalBudget - Math.min(AI_MULTI_TREE_BUDGET_CHARS, totalTreeCharsUsed));
+  const textDocBudget = Math.max(14000, folderTotalBudget - Math.min(AI_MULTI_TREE_BUDGET_CHARS, totalTreeCharsUsed));
   const taskBudgets = allocateMultiFileBudgets(
     extractedTasks.map((t) => t.rawText.length),
     textDocBudget
@@ -5061,6 +5078,9 @@ async function buildAiMultiContext(req, rawPaths, prompt, requestedModelId = "")
         ? `[文档 ${t.ownerEntry.index}: ${t.ownerEntry.displayName}]`
         : `[目录 ${t.ownerEntry.index}: ${t.ownerEntry.displayName} / ${t.subRel}]`;
       finalText = `（该文件为原始图像，已按顺序作为第 ${imgOrder} 张附图直传，请结合第 ${imgOrder} 张原图画面分析并标注 ${refLabel}。）`;
+    } else if (t.skippedLargeImg) {
+      status = "unreadable";
+      note = `高清大图（${sizeKb}）为防多目录批量超时已跳过原图直传，可单选该图进行高清视觉精读`;
     } else if (t.ocrTimeout) {
       status = "ocr_timeout";
       note = "图片 OCR 超时，已跳过正文";
@@ -5508,7 +5528,7 @@ async function callDeepSeekOfficialWebSearch({ mode, context, messages }) {
   }
 }
 
-async function callDeepSeek({ mode, context, messages, images = [], webSearchEnabled = false, thinkingEnabled = true, modelId = "" }) {
+async function callDeepSeek({ mode, context, messages, images = [], webSearchEnabled = false, thinkingEnabled = true, modelId = "", timeoutMs = AI_TIMEOUT_MS }) {
   return aiProvider.callAiChat({
     config: AI_CONFIG,
     modelId,
@@ -5518,7 +5538,7 @@ async function callDeepSeek({ mode, context, messages, images = [], webSearchEna
     images,
     webSearchEnabled,
     thinkingEnabled,
-    timeoutMs: AI_TIMEOUT_MS,
+    timeoutMs: Number(timeoutMs) > 0 ? Number(timeoutMs) : AI_TIMEOUT_MS,
     reasoningEffort: AI_REASONING_EFFORT,
     anthropicMaxTokens: AI_ANTHROPIC_MAX_TOKENS,
     onIssue: logAiProviderIssue,
@@ -6450,8 +6470,9 @@ app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
     webSearchEnabled = req.body.webSearchEnabled === true;
     const aiStartedAt = Date.now();
     let aiResponse;
+    const thinkingEnabled = req.body.thinkingEnabled !== false;
+    const effectiveTimeoutMs = mode === "multi" ? AI_MULTI_TIMEOUT_MS : AI_TIMEOUT_MS;
     try {
-      const thinkingEnabled = req.body.thinkingEnabled !== false;
       aiResponse = await callDeepSeek({
         mode,
         context: contextData.context,
@@ -6460,7 +6481,23 @@ app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
         webSearchEnabled,
         thinkingEnabled,
         modelId: req.body.model || "",
+        timeoutMs: effectiveTimeoutMs,
       });
+    } catch (chatErr) {
+      if (chatErr?.code === "AI_TIMEOUT") {
+        const timeoutSec = Math.round(effectiveTimeoutMs / 1000);
+        const imgCount = Array.isArray(contextData.images) ? contextData.images.length : 0;
+        if (mode === "multi" && thinkingEnabled) {
+          chatErr.message = `多对象对比数据量较多${imgCount ? `（含 ${imgCount} 张图片）` : ""}且已开启「深度思考」，响应超过 ${timeoutSec} 秒已自动中止以保证网盘稳定运行。建议关闭左下角「思考」切为极速直答，或减少勾选项目后重试。`;
+        } else if (mode === "multi") {
+          chatErr.message = `当前选中的文件/文件夹数据量较大（共约 ${Math.round(contextChars / 1000)}k 字${imgCount ? ` + ${imgCount} 张图` : ""}），AI 超过 ${timeoutSec} 秒未返回已自动中止。建议减少勾选项目或分批对比。`;
+        } else if (thinkingEnabled) {
+          chatErr.message = `AI 深度思考超过 ${timeoutSec} 秒未返回已自动中止，可能是当前内容较多或模型服务繁忙。建议关闭左下角「思考」切为直答，或稍后重试。`;
+        } else {
+          chatErr.message = `AI 响应超过 ${timeoutSec} 秒未返回已自动中止，可能是模型服务繁忙或网络波动，请稍后重试。`;
+        }
+      }
+      throw chatErr;
     } finally {
       aiMs = Date.now() - aiStartedAt;
     }

@@ -1077,7 +1077,9 @@ function scheduleAiPendingStages(pendingMessage, prompt, mode, webSearchEnabled)
   timers.push(window.setTimeout(() => {
     if (!state.aiDrawer.messages.includes(pendingMessage) || !pendingMessage.pending) return;
     const slowText = mode === "multi"
-      ? "对比文档内容较丰富，AI 正在深度整理对比表格与结论，请稍等..."
+      ? (state.aiThinkingEnabled !== false
+        ? "对比内容较多且已开启「深度思考」，AI 正在深度整理中（如需更快返回，可点击停止后关闭左下角「思考」切为极速直答）..."
+        : "对比文档内容较丰富，AI 正在深度整理对比表格与结论，请稍等...")
       : (mode === "item"
         ? "AI 仍在处理当前文件，可能是内容较多，请稍等..."
         : "AI 仍在整理当前范围，可能是资料较多，请稍等...");
@@ -4681,9 +4683,18 @@ function friendlyErrorMessage(error, fallback = "操作失败") {
   if (code === "AI_KEY_MISSING") return message || "AI API Key 尚未配置。请在 .env 文件或系统环境变量中配置 API Key 后重启网盘服务。";
   if (code === "AI_KEY_INVALID") return `${aiProvider} API Key 无效或没有权限。请检查 Key 是否复制完整、对应模型是否已开通后重试。`;
   if (code === "AI_MODEL_NOT_FOUND") return `${aiProvider} 模型不存在或尚未开通。请检查对应模型 ID 是否正确、是否已在厂商控制台开通该模型后重试。`;
-  if (code === "AI_QUOTA_EXCEEDED") return `${aiProvider} 额度或余额不足，当前无法继续调用 AI。请充值或调整账号额度后再试。`;
-  if (code === "AI_RATE_LIMITED") return `AI 请求太频繁，${aiProvider} 暂时限流了。请稍等一会儿再发送。`;
-  if (code === "AI_TIMEOUT") return "AI 响应超时，可能是当前问题内容较多或网络较慢。请稍后重试，或把问题拆短一点。";
+  if (code === "AI_QUOTA_EXCEEDED") {
+    return `${aiProvider} 账号余额不足或当前模型免费额度已用尽，无法继续调用。请前往厂商控制台充值、领取额度或切换其他可用模型后重试。`;
+  }
+  if (code === "AI_CONTEXT_TOO_LONG") {
+    return `本次选中的文件或图片数据量过大，超出当前模型单次处理上限。请减少勾选数量、分批对比，或缩小提问范围后重试。`;
+  }
+  if (code === "AI_RATE_LIMITED") return `AI 请求过于频繁，${aiProvider} 触发了并发限流。请稍等 10~30 秒后重试。`;
+  if (code === "AI_TIMEOUT") {
+    return (message && message.length > 18 && !/AbortError/i.test(message))
+      ? message
+      : "AI 响应超时已自动中止以保护系统稳定，可能是选中数据量较多或开启了深度思考，建议关闭「思考」切为直答或减少勾选项目后重试。";
+  }
   if (code === "AI_PROVIDER_NETWORK") return `${aiProvider} 连接失败，已自动重试但仍未连上。请检查网络或稍后再试。`;
   if (code === "AI_PROVIDER_UNAVAILABLE") return `${aiProvider} 服务暂时不可用，已自动重试但仍失败。请稍后再试。`;
   if (code === "AI_OUTPUT_TRUNCATED") return "AI 联网思考内容过长，没能生成最终回答。请重新发送，或把问题拆短一点。";

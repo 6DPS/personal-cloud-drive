@@ -769,15 +769,42 @@ function normalizeProviderError(error, providerLabel = "AI") {
 }
 
 function classifyHttpError(status, detail, providerLabel = "AI") {
-  const err = Object.assign(new Error(`${providerLabel} API 调用失败：${detail}`), {
-    status: status >= 500 || status === 404 ? 502 : status,
+  const detailStr = String(detail || "");
+  const lower = detailStr.toLowerCase();
+  const isBalanceOrQuota =
+    status === 402 ||
+    /insufficient[_\s-]?(?:balance|quota|funds|credit)|account[_\s-]?overdue|overdue|arrears|billing|credit[_\s-]?balance|quota[_\s-]?exceeded|free[_\s-]?tier|setlimitexceeded|余额不足|欠费|免费额度|额度已用完|配额不足|额度不足/i.test(detailStr);
+  const isContextTooLong =
+    status === 413 ||
+    /context[_\s-]?length|maximum[_\s-]?context|too[_\s-]?many[_\s-]?tokens?|token[_\s-]?limit|max[_\s-]?tokens|input[_\s-]?too[_\s-]?long|payload[_\s-]?too[_\s-]?large|request[_\s-]?entity[_\s-]?too[_\s-]?large|prompt[_\s-]?is[_\s-]?too[_\s-]?long|image[_\s-]?size|超出上下文|上下文过长|输入过长|内容过多|超过最大长度/i.test(detailStr);
+
+  const err = Object.assign(new Error(`${providerLabel} API 调用失败：${detailStr}`), {
+    status: status >= 500 || status === 404 ? 502 : (status === 413 ? 413 : status),
+    upstreamStatus: status,
+    upstreamDetail: detailStr.slice(0, 300),
   });
-  if (status === 401 || status === 403) err.code = "AI_KEY_INVALID";
-  else if (status === 402) err.code = "AI_QUOTA_EXCEEDED";
-  else if (status === 404) err.code = "AI_MODEL_NOT_FOUND";
-  else if (status === 429) err.code = "AI_RATE_LIMITED";
-  else if (status >= 500) err.code = "AI_PROVIDER_UNAVAILABLE";
-  else err.code = "AI_PROVIDER_ERROR";
+  if (isBalanceOrQuota) {
+    err.code = "AI_QUOTA_EXCEEDED";
+    err.status = 402;
+    err.message = `${providerLabel} 账号余额不足或当前模型免费额度已用尽，无法继续调用。请前往厂商控制台充值、领取额度或切换其他可用模型后重试。`;
+  } else if (isContextTooLong) {
+    err.code = "AI_CONTEXT_TOO_LONG";
+    err.status = 413;
+    err.message = `本次选中的文件或图片数据量过大，超出当前模型单次上下文处理上限。请减少勾选数量、分批对比，或缩小提问范围后重试。`;
+  } else if (status === 401 || status === 403) {
+    err.code = "AI_KEY_INVALID";
+  } else if (status === 404) {
+    err.code = "AI_MODEL_NOT_FOUND";
+  } else if (status === 429) {
+    err.code = "AI_RATE_LIMITED";
+  } else if (status >= 500) {
+    err.code = "AI_PROVIDER_UNAVAILABLE";
+  } else if (lower.includes("timeout")) {
+    err.code = "AI_TIMEOUT";
+    err.status = 504;
+  } else {
+    err.code = "AI_PROVIDER_ERROR";
+  }
   return err;
 }
 
