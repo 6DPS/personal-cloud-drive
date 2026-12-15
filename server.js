@@ -900,7 +900,7 @@ function sanitizeAiSessionsPayload(rawList) {
           } : null)).filter(Boolean)
         : [];
       const multiDocs = Array.isArray(m.multiDocs)
-        ? m.multiDocs.slice(0, 8).map((d, idx) => (d && typeof d === "object" ? {
+        ? m.multiDocs.slice(0, 12).map((d, idx) => (d && typeof d === "object" ? {
             index: Number.isFinite(Number(d.index)) ? Number(d.index) : idx + 1,
             type: d.type === "folder" ? "folder" : "file",
             name: String(d.name || "").slice(0, 260),
@@ -913,6 +913,10 @@ function sanitizeAiSessionsPayload(rawList) {
             subfolderCount: Number.isFinite(Number(d.subfolderCount)) ? Number(d.subfolderCount) : 0,
             truncatedScan: Boolean(d.truncatedScan),
             lockedSubfolders: Number.isFinite(Number(d.lockedSubfolders)) ? Number(d.lockedSubfolders) : 0,
+            fromFolderRead: Boolean(d.fromFolderRead),
+            scopeFolderName: d.scopeFolderName ? String(d.scopeFolderName).slice(0, 200) : "",
+            scopeTotalFiles: Number.isFinite(Number(d.scopeTotalFiles)) ? Number(d.scopeTotalFiles) : 0,
+            scopeLockedFolders: Number.isFinite(Number(d.scopeLockedFolders)) ? Number(d.scopeLockedFolders) : 0,
             readFiles: Array.isArray(d.readFiles)
               ? d.readFiles.slice(0, 12).map((rf) => (rf && typeof rf === "object" ? {
                   relPath: String(rf.relPath || "").slice(0, 300),
@@ -3917,8 +3921,38 @@ function writeCachedExtractedText(filePath, stat, text) {
   } catch {}
 }
 
+async function hasValidImageMagicHeader(filePath) {
+  let fh = null;
+  try {
+    fh = await fsp.open(filePath, "r");
+    const buf = Buffer.alloc(16);
+    const { bytesRead } = await fh.read(buf, 0, 16, 0);
+    if (bytesRead < 4) return false;
+    // PNG
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return true;
+    // JPEG
+    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return true;
+    // GIF
+    if (buf.toString("ascii", 0, 3) === "GIF") return true;
+    // BMP
+    if (buf[0] === 0x42 && buf[1] === 0x4d) return true;
+    // WEBP (RIFF....WEBP)
+    if (bytesRead >= 12 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP") return true;
+    // TIFF (II* or MM*)
+    if ((buf[0] === 0x49 && buf[1] === 0x49 && buf[2] === 0x2a && buf[3] === 0x00) ||
+        (buf[0] === 0x4d && buf[1] === 0x4d && buf[2] === 0x00 && buf[3] === 0x2a)) return true;
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (fh) await fh.close().catch(() => {});
+  }
+}
+
 async function extractImageOcrText(filePath, stat) {
-  if (stat.size > SEARCH_IMAGE_OCR_MAX_BYTES) return "";
+  if (!stat || stat.size < 12 || stat.size > SEARCH_IMAGE_OCR_MAX_BYTES) return "";
+  const validHeader = await hasValidImageMagicHeader(filePath);
+  if (!validHeader) return "";
   const cacheKey = `${filePath}:${stat.size}:${Math.round(stat.mtimeMs || 0)}`;
   const cached = getCachedOcrText(cacheKey);
   if (cached !== null && cached !== undefined) return cached;
@@ -4248,7 +4282,7 @@ async function listAiFolderItems(req, folderPath) {
   return items;
 }
 
-async function buildAiGlobalContext(req, prompt, scopePath) {
+async function buildAiGlobalContext(req, prompt, scopePath, requestedModelId = "") {
   const scope = normalizeRelative(scopePath || "");
   const directItems = await listAiFolderItems(req, scope);
   const promptTerms = aiPromptSearchTerms(prompt);
@@ -4269,6 +4303,31 @@ async function buildAiGlobalContext(req, prompt, scopePath) {
     searchResults = search.results.slice(0, AI_RESULT_LIMIT);
   } catch (error) {
     if ((error.status || error.statusCode || 500) >= 500) throw error;
+  }
+
+  // 当处于某个具体文件夹内进行「文件夹对话」时，同步并发精读文件夹内文档正文，与「进目录全选文档对比」信息量拉齐
+  if (scope) {
+    const userId = req.user?.id || currentUserId();
+    const folderTarget = resolveDrivePathForUser(userId, scope);
+    const scopeLabel = displayWebPath(scope) || path.basename(scope) || "当前文件夹";
+    const deep = await buildSingleFolderDeepReadContext({
+      req,
+      userId,
+      folderRel: scope,
+      folderTarget,
+      displayName: scopeLabel,
+      directItems,
+      prompt,
+      requestedModelId,
+    });
+    const candidateItems = mergeAiResultCards(searchResults, directItems);
+    return {
+      context: deep.context,
+      results: mergeAiResultCards(candidateItems),
+      multiDocs: deep.multiDocs,
+      images: deep.images,
+      isFolderDeepRead: deep.isFolderDeepRead,
+    };
   }
 
   const scopeLabel = displayWebPath(scope) || "全部文件";
@@ -4335,7 +4394,8 @@ function detectImageMimeFromMagic(buf, fallbackMime = "image/png") {
 
 async function readImageForAiVision(target, stat, displayName, index = 1) {
   if (!isVisionImageFile(target)) return null;
-  if (!stat || !stat.isFile() || stat.size <= 0 || stat.size > AI_VISION_MAX_IMAGE_BYTES) return null;
+  if (!stat || !stat.isFile() || stat.size < 12 || stat.size > AI_VISION_MAX_IMAGE_BYTES) return null;
+  if (!(await hasValidImageMagicHeader(target))) return null;
   try {
     const ext = path.extname(target).toLowerCase();
     const buf = await fsp.readFile(target);
@@ -4368,26 +4428,24 @@ async function buildAiItemContext(req, itemPath, prompt, requestedModelId = "") 
   if (stat.isDirectory()) {
     ensureFolderAccess(req, rel, true);
     const directItems = await listAiFolderItems(req, rel);
-    let searchResults = [];
-    try {
-      const search = await searchDrive(req, { query: prompt, path: rel, content: true });
-      searchResults = search.results.slice(0, AI_RESULT_LIMIT);
-    } catch (error) {
-      if ((error.status || error.statusCode || 500) >= 500) throw error;
-    }
-    const lines = [
-      `对话对象：文件夹 ${item.displayName}，路径 ${item.path}`,
-      "文件夹直属项目：",
-      ...(directItems.length ? directItems.map(formatAiItemLine) : ["- 该文件夹没有可读取项目"]),
-    ];
-    if (searchResults.length) {
-      lines.push("文件夹内可能相关的搜索结果：");
-      for (const result of searchResults) {
-        const snippet = result.matchSnippet ? `，片段：${truncateAiText(result.matchSnippet, 240)}` : "";
-        lines.push(`${formatAiItemLine(result)}，匹配原因：${result.matchReason || "相关"}${snippet}`);
-      }
-    }
-    return { context: lines.join("\n"), results: searchResults, item, images: [] };
+    const deep = await buildSingleFolderDeepReadContext({
+      req,
+      userId: req.user?.id || currentUserId(),
+      folderRel: rel,
+      folderTarget: target,
+      displayName: item.displayName || item.name,
+      directItems,
+      prompt,
+      requestedModelId,
+    });
+    return {
+      context: deep.context,
+      results: directItems.slice(0, AI_RESULT_LIMIT),
+      item,
+      multiDocs: deep.multiDocs,
+      images: deep.images,
+      isFolderDeepRead: deep.isFolderDeepRead,
+    };
   }
 
   // 原生多模态视觉看图（方案 A：支持视觉的模型直接看原图；火山方舟纯文本模型自动借用 Doubao-2.1-pro 视觉看图）
@@ -4422,8 +4480,8 @@ const AI_MULTI_CONCURRENCY = 3;
 const AI_MULTI_OCR_TIMEOUT_MS = 12000;
 const AI_MULTI_LONG_CONTEXT_BUDGET = 64000;
 const AI_MULTI_STD_CONTEXT_BUDGET = 42000;
-const AI_MULTI_FOLDER_LONG_CONTEXT_BUDGET = 52000;
-const AI_MULTI_FOLDER_STD_CONTEXT_BUDGET = 36000;
+const AI_MULTI_FOLDER_LONG_CONTEXT_BUDGET = 64000;
+const AI_MULTI_FOLDER_STD_CONTEXT_BUDGET = 42000;
 const AI_MULTI_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif"]);
 
 function isLongContextAiModel(modelId = "") {
@@ -4576,7 +4634,12 @@ async function extractSingleMultiDocContent(target, stat) {
 const AI_MULTI_MAX_FOLDERS = 6;
 const AI_MULTI_FOLDER_MAX_DEPTH = 4;
 const AI_MULTI_FOLDER_MAX_ENTRIES = 200;
-const AI_MULTI_FOLDER_MAX_READ_DOCS = 8;
+const AI_MULTI_FOLDER_MAX_READ_DOCS = 10;
+const AI_SINGLE_FOLDER_MAX_READ_DOCS = 8;
+const AI_SINGLE_FOLDER_TREE_BUDGET_CHARS = 4000;
+const AI_SINGLE_FOLDER_MAX_VISION_IMAGES = 4;
+const AI_SINGLE_FOLDER_MAX_SINGLE_IMAGE_BYTES = Number(process.env.AI_SINGLE_FOLDER_MAX_SINGLE_IMAGE_BYTES || 4 * 1024 * 1024);
+const AI_SINGLE_FOLDER_MAX_TOTAL_IMAGE_BYTES = Number(process.env.AI_SINGLE_FOLDER_MAX_TOTAL_IMAGE_BYTES || 10 * 1024 * 1024);
 const AI_MULTI_MAX_VISION_IMAGES = 6;
 const AI_MULTI_FOLDER_MAX_VISION_IMAGES = 3;
 const AI_MULTI_FOLDER_MAX_SINGLE_IMAGE_BYTES = Number(process.env.AI_MULTI_FOLDER_MAX_SINGLE_IMAGE_BYTES || 2.5 * 1024 * 1024);
@@ -5241,6 +5304,195 @@ async function buildAiMultiContext(req, rawPaths, prompt, requestedModelId = "")
     results: validatedEntries.map((e) => e.item),
     multiDocs,
     images: visionImages,
+  };
+}
+
+// 单文件夹 / 顶栏文件夹对话满血正文精读引擎：
+// 中小文件夹（<= 8 份文档）与「进目录全选文档对比」同享 64k 字预算与并发全文抽取，信息量 100% 拉齐；
+// 超大文件夹按问题相关度精选核心文档 + 完整目录结构树 + 安全超时红线，绝不卡死。
+async function buildSingleFolderDeepReadContext({
+  req,
+  userId,
+  folderRel,
+  folderTarget,
+  displayName,
+  directItems = [],
+  prompt = "",
+  requestedModelId = "",
+}) {
+  const scan = await scanFolderForMultiCompare(req, userId, folderRel, folderTarget);
+  const visionChoice = aiProvider.resolveVisionModelChoice(AI_CONFIG, requestedModelId);
+  const promptKeywords = [
+    ...aiPromptSearchTerms(prompt),
+    ...aiPromptContentTerms(prompt),
+  ];
+  const promptTerms = [
+    ...promptKeywords,
+    ...String(prompt || "")
+      .split(/[\s,，。；;、：:！？!?()（）【】[\]《》"'/\\]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 2),
+  ];
+  const uniquePromptTerms = [...new Set(promptTerms)].slice(0, 24);
+
+  const rankedFiles = [...scan.files]
+    .map((f) => ({
+      ...f,
+      _score: scoreFolderCandidateFile(f, uniquePromptTerms, false, visionChoice.supported),
+    }))
+    .sort((a, b) => {
+      if (b._score !== a._score) return b._score - a._score;
+      return (b.mtimeMs || 0) - (a.mtimeMs || 0);
+    });
+
+  const chosenFiles = rankedFiles.slice(0, AI_SINGLE_FOLDER_MAX_READ_DOCS);
+  let visionBytesUsed = 0;
+  let visionCountUsed = 0;
+  const visionImages = [];
+
+  const extractedTasks = await runWithConcurrency(chosenFiles, AI_MULTI_CONCURRENCY, async (file, idx) => {
+    const docIndex = idx + 1;
+    try {
+      if (
+        visionChoice.supported &&
+        visionCountUsed < AI_SINGLE_FOLDER_MAX_VISION_IMAGES &&
+        isVisionImageFile(file.abs) &&
+        file.stat.size <= AI_SINGLE_FOLDER_MAX_SINGLE_IMAGE_BYTES
+      ) {
+        const visionImg = await readImageForAiVision(file.abs, file.stat, file.subRel, docIndex);
+        if (
+          visionImg &&
+          visionCountUsed < AI_SINGLE_FOLDER_MAX_VISION_IMAGES &&
+          visionBytesUsed + visionImg.bytes <= AI_SINGLE_FOLDER_MAX_TOTAL_IMAGE_BYTES
+        ) {
+          visionBytesUsed += visionImg.bytes;
+          visionCountUsed += 1;
+          return { ...file, docIndex, rawText: "", ocrTimeout: false, visionImg, skippedLargeImg: false };
+        }
+      }
+      if (isVisionImageFile(file.abs) && file.stat.size > AI_SINGLE_FOLDER_MAX_SINGLE_IMAGE_BYTES) {
+        return { ...file, docIndex, rawText: "", ocrTimeout: false, visionImg: null, skippedLargeImg: true };
+      }
+      const extracted = await extractSingleMultiDocContent(file.abs, file.stat);
+      return { ...file, docIndex, rawText: extracted.text, ocrTimeout: extracted.ocrTimeout, visionImg: null, skippedLargeImg: false };
+    } catch (err) {
+      console.warn("文件夹精读内容提取失败：", file.rel, err.message);
+      return { ...file, docIndex, rawText: "", ocrTimeout: false, visionImg: null, skippedLargeImg: false };
+    }
+  });
+
+  const rawTree = scan.treeLines.length ? scan.treeLines.join("\n") : "- （空文件夹）";
+  const formattedTree = rawTree.length > AI_SINGLE_FOLDER_TREE_BUDGET_CHARS
+    ? `${rawTree.slice(0, AI_SINGLE_FOLDER_TREE_BUDGET_CHARS)}\n...（目录树已按预算截断）`
+    : rawTree;
+
+  // 与纯多文件对比保持同级别总预算（64,000 / 42,000 字），仅扣除实际目录树占用字符，把空间全部让给正文
+  const totalBudget = isLongContextAiModel(requestedModelId)
+    ? AI_MULTI_LONG_CONTEXT_BUDGET
+    : AI_MULTI_STD_CONTEXT_BUDGET;
+  const textDocBudget = Math.max(18000, totalBudget - Math.min(AI_SINGLE_FOLDER_TREE_BUDGET_CHARS, formattedTree.length));
+  const taskBudgets = allocateMultiFileBudgets(
+    extractedTasks.map((t) => t.rawText.length),
+    textDocBudget
+  );
+
+  const multiDocs = [];
+  const docBlocks = [];
+  let readableCount = 0;
+
+  for (let i = 0; i < extractedTasks.length; i++) {
+    const t = extractedTasks[i];
+    const totalChars = t.rawText.length;
+    const budget = taskBudgets[i] || 0;
+    const sizeKb = t.stat.size >= 1024
+      ? `${(t.stat.size / 1024).toFixed(1)} KB`
+      : `${t.stat.size} B`;
+    let status = "full";
+    let note = "";
+    let finalText = "";
+
+    if (t.visionImg) {
+      visionImages.push(t.visionImg);
+      const imgOrder = visionImages.length;
+      readableCount += 1;
+      status = "vision";
+      note = `原图直读（第 ${imgOrder} 张附图，${sizeKb}）`;
+      finalText = `（该文件为原始图像，已按顺序作为第 ${imgOrder} 张附图直接传入，请结合第 ${imgOrder} 张原图画面分析并标注 [文档 ${t.docIndex}: ${t.subRel}]。）`;
+    } else if (t.skippedLargeImg) {
+      status = "unreadable";
+      note = `高清大图（${sizeKb}）为防超时已跳过原图直传，可单选该图进行高清视觉精读`;
+    } else if (t.ocrTimeout) {
+      status = "ocr_timeout";
+      note = "图片 OCR 超时，已跳过正文";
+    } else if (!totalChars) {
+      status = "unreadable";
+      note = "暂无法提取正文（可能为扫描件、音视频或二进制文件）";
+    } else {
+      readableCount += 1;
+      const sampled = sampleMultiDocToBudget(t.rawText, budget, promptKeywords);
+      finalText = sampled.text;
+      if (sampled.sampled) {
+        status = "sampled";
+        note = `全文共 ${totalChars} 字，已按预算智能节选约 ${finalText.length} 字（含首部/相关段落/尾部）`;
+      } else {
+        status = "full";
+        note = `全文完整读取（共 ${totalChars} 字）`;
+      }
+    }
+
+    multiDocs.push({
+      index: t.docIndex,
+      type: "file",
+      name: t.subRel,
+      path: t.rel,
+      size: t.stat.size,
+      status,
+      charsRead: finalText.length,
+      totalChars,
+      note,
+      fromFolderRead: true,
+      scopeFolderName: displayName,
+      scopeTotalFiles: scan.files.length,
+      scopeLockedFolders: scan.lockedSubfolders.length,
+    });
+
+    const header = `=== [文档 ${t.docIndex}] ${t.subRel}（路径：${t.rel} | 大小：${sizeKb} | 读取状态：${note}）===`;
+    const body = finalText || `（该文档${note}，请勿编造正文内容。）`;
+    docBlocks.push(`${header}\n${body}\n=== [文档 ${t.docIndex} 结束] ===`);
+  }
+
+  const lockedCount = scan.lockedSubfolders.length;
+  const folderSummaryParts = [
+    `扫描 ${scan.scannedCount} 项${scan.truncatedScan ? "（已达 200 项扫描上限）" : ""}`,
+    `发现 ${scan.files.length} 份文件、${scan.subfolders.length} 个子目录`,
+    `已并发精读 ${readableCount}/${chosenFiles.length} 份文档`,
+  ];
+  if (lockedCount > 0) folderSummaryParts.push(`自动跳过 ${lockedCount} 个未解锁加密子目录`);
+
+  const lines = [
+    `当前深度分析文件夹：${displayName}（路径：${folderRel}）`,
+    `读取概览：${folderSummaryParts.join(" · ")}${visionImages.length ? `（其中 ${visionImages.length} 张图片以原图视觉直传）` : ""}`,
+    "文件夹直属项目：",
+    ...(directItems.length ? directItems.map(formatAiItemLine) : ["- 该文件夹没有可读取项目"]),
+    "",
+    `【完整目录结构树（最多 ${AI_MULTI_FOLDER_MAX_DEPTH} 层）】`,
+    formattedTree,
+  ];
+  if (docBlocks.length) {
+    lines.push(
+      "",
+      `【已并发精读的文件夹内文档正文（共 ${docBlocks.length} 份；分析与对比请直接基于下方真实全文内容，引用时可标注文档名或 [文档 序号]）】`,
+      ...docBlocks
+    );
+  } else {
+    lines.push("", "【说明】该文件夹内未发现可提取正文的文档文件，仅提供上述目录列表与结构信息供参考。");
+  }
+
+  return {
+    context: lines.join("\n"),
+    multiDocs: multiDocs.length ? multiDocs : null,
+    images: visionImages,
+    isFolderDeepRead: docBlocks.length > 0,
   };
 }
 
@@ -6500,7 +6752,7 @@ app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
       ? await buildAiItemContext(req, targetPath, prompt, req.body.model || "")
       : (mode === "multi"
         ? await buildAiMultiContext(req, req.body.paths, prompt, req.body.model || "")
-        : await buildAiGlobalContext(req, prompt, targetPath));
+        : await buildAiGlobalContext(req, prompt, targetPath, req.body.model || ""));
     contextMs = Date.now() - contextStartedAt;
     contextChars = String(contextData.context || "").length;
     const messages = normalizeAiMessages(req.body.messages, prompt);
@@ -6511,7 +6763,8 @@ app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
     const requestedEffort = req.body.reasoningEffort ? String(req.body.reasoningEffort).trim().toLowerCase() : "";
     const thinkingEnabled = requestedEffort ? requestedEffort !== "off" : (req.body.thinkingEnabled !== false);
     const effectiveEffort = aiProvider.normalizeReasoningEffort(requestedEffort || (thinkingEnabled ? "medium" : "off"), thinkingEnabled);
-    const effectiveTimeoutMs = mode === "multi" ? AI_MULTI_TIMEOUT_MS : AI_TIMEOUT_MS;
+    const isDeepBatchRead = mode === "multi" || Boolean(contextData.isFolderDeepRead);
+    const effectiveTimeoutMs = isDeepBatchRead ? AI_MULTI_TIMEOUT_MS : AI_TIMEOUT_MS;
     try {
       aiResponse = await callDeepSeek({
         mode,
@@ -6528,10 +6781,10 @@ app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
       if (chatErr?.code === "AI_TIMEOUT") {
         const timeoutSec = Math.round(effectiveTimeoutMs / 1000);
         const imgCount = Array.isArray(contextData.images) ? contextData.images.length : 0;
-        if (mode === "multi" && thinkingEnabled) {
-          chatErr.message = `多对象对比数据量较多${imgCount ? `（含 ${imgCount} 张图片）` : ""}且已开启「深度思考」，响应超过 ${timeoutSec} 秒已自动中止以保证网盘稳定运行。建议关闭左下角「思考」切为极速直答，或减少勾选项目后重试。`;
-        } else if (mode === "multi") {
-          chatErr.message = `当前选中的文件/文件夹数据量较大（共约 ${Math.round(contextChars / 1000)}k 字${imgCount ? ` + ${imgCount} 张图` : ""}），AI 超过 ${timeoutSec} 秒未返回已自动中止。建议减少勾选项目或分批对比。`;
+        if (isDeepBatchRead && thinkingEnabled) {
+          chatErr.message = `${mode === "multi" ? "多对象对比" : "当前文件夹精读"}数据量较多（约 ${Math.round(contextChars / 1000)}k 字${imgCount ? ` + ${imgCount} 张图` : ""}）且已开启「深度思考」，响应超过 ${timeoutSec} 秒已自动中止以保证网盘稳定运行。建议调低或关闭左下角「思考」切为极速直答，或分批提问后重试。`;
+        } else if (isDeepBatchRead) {
+          chatErr.message = `当前${mode === "multi" ? "选中的文件/文件夹" : "文件夹内文档"}数据量较大（共约 ${Math.round(contextChars / 1000)}k 字${imgCount ? ` + ${imgCount} 张图` : ""}），AI 超过 ${timeoutSec} 秒未返回已自动中止。建议减少勾选项目或分批分析。`;
         } else if (thinkingEnabled) {
           chatErr.message = `AI 深度思考超过 ${timeoutSec} 秒未返回已自动中止，可能是当前内容较多或模型服务繁忙。建议关闭左下角「思考」切为直答，或稍后重试。`;
         } else {

@@ -3494,9 +3494,15 @@ function createAiMessageBubble(message, index, total, lastCompletedAssistantInde
   }
   if (message.role === "assistant" && Array.isArray(message.multiDocs) && message.multiDocs.length) {
     const docs = message.multiDocs;
+    const isFolderDeepRead = docs.some((d) => Boolean(d.fromFolderRead));
     const hasFolders = docs.some((d) => d.type === "folder" || d.status === "folder");
     const readableCount = docs.filter((d) => d.status === "folder" || d.status === "full" || d.status === "sampled" || d.status === "vision").length;
-    const hasWarning = docs.some((d) => {
+    const firstScopeMeta = docs.find((d) => d.fromFolderRead) || docs[0] || {};
+    const scopeTotalFiles = Number(firstScopeMeta.scopeTotalFiles || docs.length);
+    const scopeLockedFolders = Number(firstScopeMeta.scopeLockedFolders || 0);
+    const scopeFolderName = String(firstScopeMeta.scopeFolderName || "").trim();
+    const isPartialFolderRead = isFolderDeepRead && scopeTotalFiles > docs.length;
+    const hasWarning = isPartialFolderRead || scopeLockedFolders > 0 || docs.some((d) => {
       if (d.type === "folder" || d.status === "folder") {
         return Boolean(d.lockedSubfolders > 0 || d.truncatedScan);
       }
@@ -3506,9 +3512,17 @@ function createAiMessageBubble(message, index, total, lastCompletedAssistantInde
     receipt.className = `ai-read-receipt${hasWarning ? " has-warning" : ""}`;
     const head = document.createElement("div");
     head.className = "ai-read-receipt-head";
-    head.textContent = hasFolders
-      ? `${hasWarning ? "ℹ" : "✓"} 已并发扫描并解析 ${readableCount}/${docs.length} 个对比对象`
-      : `${hasWarning ? "ℹ" : "✓"} 已并发读取 ${readableCount}/${docs.length} 份文档`;
+    if (isFolderDeepRead) {
+      const folderLabel = scopeFolderName ? `「${scopeFolderName}」` : "当前文件夹";
+      const lockSuffix = scopeLockedFolders > 0 ? ` · 自动跳过 ${scopeLockedFolders} 个加密目录` : "";
+      head.textContent = isPartialFolderRead
+        ? `ℹ 已按相关度并发精读${folderLabel}内 ${readableCount}/${scopeTotalFiles} 份核心文档${lockSuffix}`
+        : `${hasWarning ? "ℹ" : "✓"} 已自动精读${folderLabel}内 ${readableCount}/${docs.length} 份文档${lockSuffix}`;
+    } else {
+      head.textContent = hasFolders
+        ? `${hasWarning ? "ℹ" : "✓"} 已并发扫描并解析 ${readableCount}/${docs.length} 个对比对象`
+        : `${hasWarning ? "ℹ" : "✓"} 已并发读取 ${readableCount}/${docs.length} 份文档`;
+    }
     const list = document.createElement("div");
     list.className = "ai-read-receipt-list";
     docs.forEach((doc, idx) => {
