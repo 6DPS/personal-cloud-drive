@@ -17927,3 +17927,100 @@ html[data-theme="dark"] .ai-drawer-shell.is-agent-mode .ai-queued-chip-btn.prima
     font-size: 11px !important;
   }
 }
+
+/* =========================================================================
+   v2.1.4 普通 AI 对话专属实时思考状态条（与网盘智能体状态严格隔离）
+   ========================================================================= */
+.ai-chat-live-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  margin-bottom: 8px;
+  font-size: 12.2px;
+  font-weight: 650;
+  color: #0f766e;
+  background: linear-gradient(135deg, rgba(20, 184, 166, 0.12), rgba(14, 165, 233, 0.08));
+  border: 1px solid rgba(13, 148, 136, 0.22);
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.ai-chat-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #14b8a6;
+  flex-shrink: 0;
+  box-shadow: 0 0 0 0 rgba(20, 184, 166, 0.55);
+  animation: aiChatLivePulse 1.5s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+@keyframes aiChatLivePulse {
+  0%, 100% {
+    opacity: 1;
+    box-shadow: 0 0 0 0 rgba(20, 184, 166, 0.5);
+  }
+  55% {
+    opacity: 0.72;
+    box-shadow: 0 0 0 5px rgba(20, 184, 166, 0);
+  }
+}
+
+.ai-chat-pending-text {
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: #475569;
+  margin: 0;
+  word-break: break-word;
+}
+
+[data-theme="dark"] .ai-chat-live-status {
+  color: #5eead4;
+  background: linear-gradient(135deg, rgba(20, 184, 166, 0.2), rgba(14, 165, 233, 0.14));
+  border-color: rgba(45, 212, 191, 0.3);
+}
+
+[data-theme="dark"] .ai-chat-live-dot {
+  background: #2dd4bf;
+}
+
+[data-theme="dark"] .ai-chat-pending-text {
+  color: #cbd5e1;
+}
+
+/* 智能体模式统一队列条主题微调（沿用 AI 对话队列视觉结构，适配智能体蓝） */
+.ai-drawer.is-agent-mode .ai-queued-inner {
+  border-color: rgba(37, 99, 235, 0.22);
+  background: linear-gradient(180deg, rgba(239, 246, 255, 0.94), rgba(248, 250, 252, 0.96));
+}
+
+.ai-drawer.is-agent-mode .ai-queued-title {
+  color: #1d4ed8;
+}
+
+.ai-drawer.is-agent-mode .ai-queued-chip-btn.primary {
+  background: rgba(37, 99, 235, 0.12);
+  border-color: rgba(37, 99, 235, 0.28);
+  color: #1d4ed8;
+}
+
+.ai-drawer.is-agent-mode .ai-queued-chip-btn.primary:hover {
+  background: rgba(37, 99, 235, 0.2);
+}
+
+[data-theme="dark"] .ai-drawer.is-agent-mode .ai-queued-inner {
+  border-color: rgba(96, 165, 250, 0.28);
+  background: rgba(15, 23, 42, 0.88);
+}
+
+[data-theme="dark"] .ai-drawer.is-agent-mode .ai-queued-title {
+  color: #93c5fd;
+}
+
+[data-theme="dark"] .ai-drawer.is-agent-mode .ai-queued-chip-btn.primary {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: rgba(96, 165, 250, 0.38);
+  color: #bfdbfe;
+}

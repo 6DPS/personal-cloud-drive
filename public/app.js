@@ -918,7 +918,30 @@ function loadAiConversation(mode, item, key) {
   const ownerId = getAiSessionOwnerId();
   if (!ownerId || !key || !key.startsWith(`${ownerId}::`)) return aiInitialMessages(mode, item);
   const saved = state.aiConversations.get(key);
-  return saved?.length ? cloneAiMessages(saved) : aiInitialMessages(mode, item);
+  const base = saved?.length ? cloneAiMessages(saved) : aiInitialMessages(mode, item);
+  // v2.1.4: If this scope currently has an active in-flight AI or Agent run, re-attach its live pending bubble!
+  const activeRun = typeof activeAiRuns !== "undefined" ? activeAiRuns.get(key) : null;
+  if (
+    activeRun &&
+    activeRun.epoch === aiAccountEpoch &&
+    activeRun.owner === ownerId &&
+    activeRun.pendingMessage &&
+    activeRun.pendingMessage.pending
+  ) {
+    base.push(activeRun.pendingMessage);
+    return base;
+  }
+  const approvalEntry = typeof pendingAgentApprovalByKey !== "undefined" ? pendingAgentApprovalByKey.get(key) : null;
+  if (
+    approvalEntry &&
+    approvalEntry.epoch === aiAccountEpoch &&
+    approvalEntry.owner === ownerId &&
+    approvalEntry.message &&
+    approvalEntry.message.pendingApproval
+  ) {
+    base.push(approvalEntry.message);
+  }
+  return base;
 }
 
 function isAiConfigured() {
@@ -1161,11 +1184,12 @@ function aiPendingText(prompt, mode, webSearchEnabled = false) {
 
 function updateAiPendingMessage(pendingMessage, text) {
   if (!pendingMessage || !pendingMessage.pending) return;
-  if (!state.aiDrawer.messages.includes(pendingMessage)) return;
+  // Always keep pendingMessage.text up-to-date even when user switched away to another mode/folder!
   pendingMessage.text = text;
-  const pendingEl = aiMessages?.querySelector(".ai-message.pending");
+  if (!state.aiDrawer.messages.includes(pendingMessage)) return;
+  const pendingEl = aiMessages?.querySelector(".ai-message.pending:not([data-agent-live='1'])");
   if (pendingEl) {
-    const p = pendingEl.querySelector(".ai-markdown p") || pendingEl.querySelector("p");
+    const p = pendingEl.querySelector(".ai-chat-pending-text") || pendingEl.querySelector(".ai-markdown p") || pendingEl.querySelector("p");
     if (p) {
       p.textContent = text;
       return;
@@ -1197,7 +1221,7 @@ function scheduleAiPendingStages(pendingMessage, prompt, mode, webSearchEnabled)
     updateAiPendingMessage(pendingMessage, nextStageText);
   }, AI_PENDING_CONTEXT_DELAY_MS));
   timers.push(window.setTimeout(() => {
-    if (!state.aiDrawer.messages.includes(pendingMessage) || !pendingMessage.pending) return;
+    if (!pendingMessage.pending) return;
     const slowText = mode === "multi"
       ? (state.aiThinkingEnabled !== false
         ? "对比内容较多且已开启「深度思考」，AI 正在深度整理中（如需更快返回，可点击停止后关闭左下角「思考」切为极速直答）..."
@@ -1222,6 +1246,54 @@ function aiDrawerSnapshot() {
 
 let aiChatAbortController = null;
 let isAiGenerating = false;
+// v2.1.4: Per-scope active run registry (isolates AI Chat vs Agent vs Folder/File scopes completely)
+const activeAiRuns = new Map();
+const pendingAgentApprovalByKey = new Map();
+
+function syncGlobalGeneratingCompatFlags() {
+  const curKey = state.aiDrawer?.key || "";
+  const curRun = curKey ? activeAiRuns.get(curKey) : null;
+  isAiGenerating = Boolean(curRun);
+  aiChatAbortController = curRun && !curRun.isAgent ? curRun.abortController : null;
+}
+
+function abortAllActiveAiRuns() {
+  for (const run of activeAiRuns.values()) {
+    try {
+      clearAiPendingTimers(run.pendingMessage);
+      if (run.pendingMessage) run.pendingMessage.pending = false;
+      if (run.abortController) run.abortController.abort();
+    } catch {}
+  }
+  activeAiRuns.clear();
+  pendingAgentApprovalByKey.clear();
+  if (window.DriveAgentUi?.isRunning?.()) {
+    void window.DriveAgentUi.stopActiveRun();
+  }
+  isAiGenerating = false;
+  aiChatAbortController = null;
+}
+
+function commitScopedTurnResult(turnKey, pendingMessage, finalMessage) {
+  if (!turnKey) return;
+  if (state.aiDrawer.key === turnKey) {
+    const idx = state.aiDrawer.messages.indexOf(pendingMessage);
+    if (idx !== -1) {
+      state.aiDrawer.messages[idx] = finalMessage;
+    } else {
+      state.aiDrawer.messages.push(finalMessage);
+    }
+    saveAiConversation();
+    archiveCurrentAiSession();
+    return;
+  }
+  // Background completion while user is viewing another mode or folder:
+  // Write ONLY to turnKey's own saved conversation map, NEVER touching the currently open drawer!
+  const existing = state.aiConversations.get(turnKey) || [];
+  const nextList = cloneAiMessages(existing);
+  nextList.push(finalMessage);
+  state.aiConversations.set(turnKey, cloneAiMessages(nextList));
+}
 
 function autoResizeAiPromptInput() {
   if (!aiPromptInput) return;
@@ -1423,7 +1495,8 @@ function resetAllAiStateForAccountSwitch({ skipArchive = false, clearLocalOwner 
   if (aiMessages) aiMessages.replaceChildren();
   if (aiHistoryList) aiHistoryList.replaceChildren();
   if (aiPromptInput) aiPromptInput.value = "";
-  if (typeof clearAiPromptQueue === "function") clearAiPromptQueue();
+  abortAllActiveAiRuns();
+  if (typeof clearAiPromptQueue === "function") clearAiPromptQueue(null);
   if (aiPromptSendBtn) {
     aiPromptSendBtn.classList.remove("is-generating");
   }
@@ -1921,6 +1994,8 @@ function switchAiSession(sessionId) {
   state.aiDrawer.messages = cloneAiMessages(target.messages || []);
   saveAiConversation();
   renderAiDrawer();
+  syncAiPromptSendState();
+  renderAiQueuedBar();
   closeAiHistoryPanel();
   setStatus(`已载入历史对话: ${target.title}`);
 }
@@ -2008,13 +2083,20 @@ async function clearAllAiSessions() {
 }
 
 function startNewAiChat() {
-  aiStopSuppressedDrain = true;
-  clearAiPromptQueue();
-  if (state.aiDrawer.mode === "agent" && window.DriveAgentUi?.isRunning?.()) {
-    void window.DriveAgentUi.stopActiveRun();
-  }
-  if (isAiGenerating && aiChatAbortController) {
-    aiChatAbortController.abort();
+  const curKey = state.aiDrawer.key || "";
+  aiStopSuppressedByKey.set(curKey, true);
+  clearAiPromptQueue(curKey);
+  if (curKey) pendingAgentApprovalByKey.delete(curKey);
+  const activeRun = curKey ? activeAiRuns.get(curKey) : null;
+  if (activeRun) {
+    if (activeRun.isAgent && window.DriveAgentUi?.isRunning?.()) {
+      void window.DriveAgentUi.stopActiveRun();
+    } else if (activeRun.abortController) {
+      activeRun.abortController.abort();
+    }
+    clearAiPendingTimers(activeRun.pendingMessage);
+    activeAiRuns.delete(curKey);
+    syncGlobalGeneratingCompatFlags();
   }
   archiveCurrentAiSession();
   state.currentAiSessionId = null;
@@ -2204,28 +2286,55 @@ async function addAiComposerImageFiles(fileList) {
 }
 
 const AI_MAX_QUEUED_PROMPTS = 5;
-let pendingAiPromptQueue = [];
-let aiStopSuppressedDrain = false;
-let aiInterruptSendEntry = null;
+const pendingAiQueuesByKey = new Map();
+const aiStopSuppressedByKey = new Map();
+const aiInterruptSendByKey = new Map();
 
-function isAiOrAgentRunning() {
-  return Boolean(isAiGenerating || (state.aiDrawer.mode === "agent" && window.DriveAgentUi?.isRunning?.()));
+function getActiveDrawerScopeKey() {
+  return state.aiDrawer?.key || "";
 }
 
-function clearAiPromptQueue() {
-  pendingAiPromptQueue = [];
-  aiInterruptSendEntry = null;
+function getScopePromptQueue(scopeKey = getActiveDrawerScopeKey()) {
+  if (!scopeKey) return [];
+  if (!pendingAiQueuesByKey.has(scopeKey)) {
+    pendingAiQueuesByKey.set(scopeKey, []);
+  }
+  return pendingAiQueuesByKey.get(scopeKey);
+}
+
+function isAiOrAgentRunning(scopeKey = getActiveDrawerScopeKey()) {
+  if (!scopeKey) return false;
+  const run = activeAiRuns.get(scopeKey);
+  if (run) return true;
+  if (state.aiDrawer.key === scopeKey && state.aiDrawer.mode === "agent" && window.DriveAgentUi?.isRunning?.()) {
+    return true;
+  }
+  return false;
+}
+
+function clearAiPromptQueue(scopeKey = getActiveDrawerScopeKey()) {
+  if (scopeKey === null) {
+    pendingAiQueuesByKey.clear();
+    aiStopSuppressedByKey.clear();
+    aiInterruptSendByKey.clear();
+  } else if (scopeKey) {
+    pendingAiQueuesByKey.delete(scopeKey);
+    aiInterruptSendByKey.delete(scopeKey);
+  }
   renderAiQueuedBar();
 }
 
-function enqueueAiFollowup({ prompt, images = [], mode = "" }) {
-  if (pendingAiPromptQueue.length >= AI_MAX_QUEUED_PROMPTS) {
-    setStatus(`待发送补充队列已满（最多 ${AI_MAX_QUEUED_PROMPTS} 条），请先处理或精简队列`);
+function enqueueAiFollowup({ prompt, images = [], mode = "", scopeKey = getActiveDrawerScopeKey() }) {
+  if (!scopeKey) return false;
+  const list = getScopePromptQueue(scopeKey);
+  if (list.length >= AI_MAX_QUEUED_PROMPTS) {
+    setStatus(`当前对话待发送队列已满（最多 ${AI_MAX_QUEUED_PROMPTS} 条），请先处理或精简队列`);
     return false;
   }
   const id = `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-  pendingAiPromptQueue.push({
+  list.push({
     id,
+    scopeKey,
     prompt: String(prompt || "").trim(),
     images: Array.isArray(images) ? images.slice(0, AI_COMPOSER_MAX_IMAGES) : [],
     mode: mode || state.aiDrawer.mode || "global",
@@ -2236,10 +2345,11 @@ function enqueueAiFollowup({ prompt, images = [], mode = "" }) {
   return true;
 }
 
-function recallQueuedPromptToComposer(id) {
-  const idx = pendingAiPromptQueue.findIndex((item) => item.id === id);
+function recallQueuedPromptToComposer(id, scopeKey = getActiveDrawerScopeKey()) {
+  const list = getScopePromptQueue(scopeKey);
+  const idx = list.findIndex((item) => item.id === id);
   if (idx === -1) return;
-  const [entry] = pendingAiPromptQueue.splice(idx, 1);
+  const [entry] = list.splice(idx, 1);
   renderAiQueuedBar();
   if (aiPromptInput) {
     const existing = aiPromptInput.value.trim();
@@ -2258,38 +2368,85 @@ function recallQueuedPromptToComposer(id) {
   syncAiPromptSendState();
 }
 
-function removeQueuedPromptById(id) {
-  pendingAiPromptQueue = pendingAiPromptQueue.filter((item) => item.id !== id);
+function removeQueuedPromptById(id, scopeKey = getActiveDrawerScopeKey()) {
+  const list = getScopePromptQueue(scopeKey);
+  const next = list.filter((item) => item.id !== id);
+  if (next.length) pendingAiQueuesByKey.set(scopeKey, next);
+  else pendingAiQueuesByKey.delete(scopeKey);
   renderAiQueuedBar();
 }
 
-async function interruptAndSendQueuedPrompt(id) {
-  const idx = pendingAiPromptQueue.findIndex((item) => item.id === id);
+async function interruptAndSendQueuedPrompt(id, scopeKey = getActiveDrawerScopeKey()) {
+  const list = getScopePromptQueue(scopeKey);
+  const idx = list.findIndex((item) => item.id === id);
   if (idx === -1) return;
-  const [entry] = pendingAiPromptQueue.splice(idx, 1);
+  const [entry] = list.splice(idx, 1);
   renderAiQueuedBar();
-  if (isAiOrAgentRunning()) {
-    aiInterruptSendEntry = entry;
-    aiStopSuppressedDrain = false;
-    await stopCurrentAiOrAgentRun({ keepQueue: true, silent: true });
+  if (isAiOrAgentRunning(scopeKey)) {
+    aiInterruptSendByKey.set(scopeKey, entry);
+    aiStopSuppressedByKey.set(scopeKey, false);
+    await stopCurrentAiOrAgentRun({ scopeKey, keepQueue: true, silent: true });
     return;
   }
   await dispatchAiPromptPayload(entry.prompt, entry.images);
 }
 
+async function steerQueuedAgentPromptNow(id, scopeKey = getActiveDrawerScopeKey()) {
+  const list = getScopePromptQueue(scopeKey);
+  const idx = list.findIndex((item) => item.id === id);
+  if (idx === -1) return;
+  const entry = list[idx];
+  if (!(state.aiDrawer.mode === "agent" && window.DriveAgentUi?.isRunning?.())) {
+    setStatus("智能体当前未在运行，已保留在队列中");
+    return;
+  }
+  const cleanAgentImages = entry.images.length
+    ? entry.images.map((im) => ({ name: im.name || "粘贴图片", dataUrl: im.dataUrl }))
+    : [];
+  const steerRes = await window.DriveAgentUi.steerActiveRun({ prompt: entry.prompt, images: cleanAgentImages });
+  if (steerRes?.accepted) {
+    list.splice(idx, 1);
+    renderAiQueuedBar();
+    const lightAttachments = entry.images.map((im) => ({
+      name: im.name,
+      thumbDataUrl: im.thumbDataUrl,
+      fullDataUrl: im.dataUrl,
+    }));
+    const liveIdx = state.aiDrawer.messages.findIndex((m) => m && m.pending && m.agentLive);
+    const noteMsg = {
+      role: "user",
+      text: `【中途补充】${entry.prompt}`,
+      ...(lightAttachments.length ? { attachments: lightAttachments } : {}),
+    };
+    if (liveIdx !== -1) state.aiDrawer.messages.splice(liveIdx, 0, noteMsg);
+    else state.aiDrawer.messages.push(noteMsg);
+    saveAiConversation();
+    renderAiMessages();
+    setStatus("已将补充任务实时插话给智能体，将在下一步采纳");
+    return;
+  }
+  setStatus(steerRes?.error || "当前步骤即将收尾，该任务将在本轮完成后自动接续执行");
+}
+
 function renderAiQueuedBar() {
   if (!aiQueuedBar) return;
-  if (!pendingAiPromptQueue.length) {
+  const scopeKey = getActiveDrawerScopeKey();
+  const listData = scopeKey ? (pendingAiQueuesByKey.get(scopeKey) || []) : [];
+  if (!listData.length) {
     aiQueuedBar.classList.add("hidden");
     aiQueuedBar.replaceChildren();
     return;
   }
   aiQueuedBar.classList.remove("hidden");
   const isAgent = state.aiDrawer.mode === "agent";
-  const running = isAiOrAgentRunning();
+  const running = isAiOrAgentRunning(scopeKey);
   const headText = running
-    ? (isAgent ? `待续发补充 (${pendingAiPromptQueue.length}) · 当前步骤收尾后自动接续` : `待发送追问 (${pendingAiPromptQueue.length}) · 当前回答完成后自动发送`)
-    : `待发送补充 (${pendingAiPromptQueue.length}) · 已暂停自动发送`;
+    ? (isAgent
+      ? `待执行任务 (${listData.length}) · 当前任务完成后自动依次执行`
+      : `待发送追问 (${listData.length}) · 当前回答完成后自动依次发送`)
+    : (isAgent
+      ? `待执行任务 (${listData.length}) · 点击下方即可继续执行`
+      : `待发送追问 (${listData.length}) · 点击下方即可继续发送`);
 
   const wrap = document.createElement("div");
   wrap.className = "ai-queued-inner";
@@ -2301,14 +2458,14 @@ function renderAiQueuedBar() {
   titleSpan.textContent = headText;
   header.appendChild(titleSpan);
 
-  if (!running && pendingAiPromptQueue.length > 0) {
+  if (!running && listData.length > 0) {
     const resumeBtn = document.createElement("button");
     resumeBtn.type = "button";
     resumeBtn.className = "ai-queued-chip-btn primary";
-    resumeBtn.textContent = "立即发送下一条";
+    resumeBtn.textContent = isAgent ? "立即执行下一条" : "立即发送下一条";
     resumeBtn.addEventListener("click", () => {
-      aiStopSuppressedDrain = false;
-      scheduleDrainNextQueuedAiPrompt();
+      aiStopSuppressedByKey.set(scopeKey, false);
+      scheduleDrainNextQueuedAiPrompt(scopeKey);
     });
     header.appendChild(resumeBtn);
   }
@@ -2316,7 +2473,7 @@ function renderAiQueuedBar() {
 
   const list = document.createElement("div");
   list.className = "ai-queued-list";
-  for (const item of pendingAiPromptQueue) {
+  for (const item of listData) {
     const row = document.createElement("div");
     row.className = "ai-queued-item";
 
@@ -2337,9 +2494,19 @@ function renderAiQueuedBar() {
       nowBtn.textContent = "立即改问";
       nowBtn.title = "立即停止当前回答并马上发送这条新提问";
       nowBtn.addEventListener("click", () => {
-        void interruptAndSendQueuedPrompt(item.id);
+        void interruptAndSendQueuedPrompt(item.id, scopeKey);
       });
       actions.appendChild(nowBtn);
+    } else if (running && isAgent) {
+      const steerBtn = document.createElement("button");
+      steerBtn.type = "button";
+      steerBtn.className = "ai-queued-chip-btn primary";
+      steerBtn.textContent = "立即插话";
+      steerBtn.title = "不中断当前任务，立刻把这条要求注入智能体下一步规划";
+      steerBtn.addEventListener("click", () => {
+        void steerQueuedAgentPromptNow(item.id, scopeKey);
+      });
+      actions.appendChild(steerBtn);
     }
 
     const editBtn = document.createElement("button");
@@ -2347,16 +2514,16 @@ function renderAiQueuedBar() {
     editBtn.className = "ai-queued-chip-btn";
     editBtn.textContent = "编辑";
     editBtn.title = "退回输入框修改";
-    editBtn.addEventListener("click", () => recallQueuedPromptToComposer(item.id));
+    editBtn.addEventListener("click", () => recallQueuedPromptToComposer(item.id, scopeKey));
     actions.appendChild(editBtn);
 
     const delBtn = document.createElement("button");
     delBtn.type = "button";
     delBtn.className = "ai-queued-chip-btn danger";
     delBtn.textContent = "✕";
-    delBtn.setAttribute("aria-label", "移除此条排队提问");
+    delBtn.setAttribute("aria-label", "移除此条排队内容");
     delBtn.title = "移除";
-    delBtn.addEventListener("click", () => removeQueuedPromptById(item.id));
+    delBtn.addEventListener("click", () => removeQueuedPromptById(item.id, scopeKey));
     actions.appendChild(delBtn);
 
     row.appendChild(actions);
@@ -2366,63 +2533,75 @@ function renderAiQueuedBar() {
   aiQueuedBar.replaceChildren(wrap);
 }
 
-async function stopCurrentAiOrAgentRun({ keepQueue = false, silent = false } = {}) {
-  aiStopSuppressedDrain = !keepQueue;
-  if (state.aiDrawer.mode === "agent" && window.DriveAgentUi?.isRunning?.()) {
+async function stopCurrentAiOrAgentRun({ scopeKey = getActiveDrawerScopeKey(), keepQueue = false, silent = false } = {}) {
+  if (!scopeKey) return;
+  aiStopSuppressedByKey.set(scopeKey, !keepQueue);
+  const run = activeAiRuns.get(scopeKey);
+  if (run?.isAgent || (state.aiDrawer.key === scopeKey && state.aiDrawer.mode === "agent" && window.DriveAgentUi?.isRunning?.())) {
     await window.DriveAgentUi.stopActiveRun();
+    activeAiRuns.delete(scopeKey);
+    syncGlobalGeneratingCompatFlags();
     if (!silent) setStatus("已手动中止当前智能体任务");
     renderAiQueuedBar();
     syncAiPromptSendState();
     return;
   }
-  if (isAiGenerating && aiChatAbortController) {
-    aiChatAbortController.abort();
+  if (run && run.abortController) {
+    run.abortController.abort();
     if (!silent) setStatus("已停止生成");
     renderAiQueuedBar();
     syncAiPromptSendState();
   }
 }
 
-function scheduleDrainNextQueuedAiPrompt() {
+function scheduleDrainNextQueuedAiPrompt(targetScopeKey = getActiveDrawerScopeKey()) {
+  const scopeKey = targetScopeKey || getActiveDrawerScopeKey();
+  if (!scopeKey) return;
   window.setTimeout(() => {
-    if (isAiOrAgentRunning()) return;
-    if (aiInterruptSendEntry) {
-      const entry = aiInterruptSendEntry;
-      aiInterruptSendEntry = null;
-      if (entry.epoch === aiAccountEpoch && entry.owner === getAiSessionOwnerId()) {
-        void dispatchAiPromptPayload(entry.prompt, entry.images);
+    if (isAiOrAgentRunning(scopeKey)) return;
+    // Only auto-dispatch when user is viewing this scope (otherwise keep queue safely pending until they return!)
+    if (state.aiDrawer.key !== scopeKey) return;
+
+    const interruptEntry = aiInterruptSendByKey.get(scopeKey);
+    if (interruptEntry) {
+      aiInterruptSendByKey.delete(scopeKey);
+      if (interruptEntry.epoch === aiAccountEpoch && interruptEntry.owner === getAiSessionOwnerId()) {
+        void dispatchAiPromptPayload(interruptEntry.prompt, interruptEntry.images);
       }
       return;
     }
-    if (aiStopSuppressedDrain) {
+    if (aiStopSuppressedByKey.get(scopeKey)) {
       renderAiQueuedBar();
       return;
     }
-    if (!pendingAiPromptQueue.length) return;
-    const next = pendingAiPromptQueue[0];
+    const list = pendingAiQueuesByKey.get(scopeKey);
+    if (!list || !list.length) return;
+    const next = list[0];
     if (!next || next.epoch !== aiAccountEpoch || next.owner !== getAiSessionOwnerId()) {
-      clearAiPromptQueue();
+      clearAiPromptQueue(scopeKey);
       return;
     }
     if (next.mode !== state.aiDrawer.mode) {
       renderAiQueuedBar();
       return;
     }
-    // Pause auto-drain if the latest Agent message is waiting for explicit user approval
     const lastMsg = state.aiDrawer.messages[state.aiDrawer.messages.length - 1];
     if (state.aiDrawer.mode === "agent" && lastMsg && lastMsg.pendingApproval) {
       renderAiQueuedBar();
       return;
     }
-    pendingAiPromptQueue.shift();
+    list.shift();
+    if (!list.length) pendingAiQueuesByKey.delete(scopeKey);
     renderAiQueuedBar();
     void dispatchAiPromptPayload(next.prompt, next.images);
   }, 90);
 }
 
 function syncAiPromptSendState() {
+  syncGlobalGeneratingCompatFlags();
   const hasContent = Boolean(aiPromptInput?.value.trim()) || pendingAiComposerImages.length > 0;
-  const running = isAiOrAgentRunning();
+  const scopeKey = getActiveDrawerScopeKey();
+  const running = isAiOrAgentRunning(scopeKey);
   const isAgent = state.aiDrawer.mode === "agent";
 
   aiPromptForm?.classList.toggle("has-text", hasContent);
@@ -2438,15 +2617,13 @@ function syncAiPromptSendState() {
     aiPromptSendBtn.classList.remove("is-generating");
     aiPromptSendBtn.removeAttribute("disabled");
     aiPromptSendBtn.innerHTML = AI_SEND_ARROW_SVG;
-    // Codex / Antigravity UX: when running and input is empty, show only red Stop;
-    // as soon as user types or pastes images mid-run, light up Send right beside Stop!
     aiPromptSendBtn.classList.toggle("hidden", running && !hasContent);
     aiPromptSendBtn.classList.toggle("is-midrun-send", running && hasContent);
     aiPromptSendBtn.setAttribute("aria-disabled", hasContent ? "false" : "true");
     if (running && hasContent) {
-      aiPromptSendBtn.setAttribute("aria-label", isAgent ? "发送中途补充指令" : "加入待发送追问队列");
+      aiPromptSendBtn.setAttribute("aria-label", isAgent ? "加入智能体待执行队列" : "加入待发送追问队列");
       aiPromptSendBtn.title = isAgent
-        ? "发送中途补充（不中断任务，智能体下一步自动采纳）"
+        ? "加入待执行任务队列（当前任务完成后自动执行，也可一键插话）"
         : "加入待发送追问队列（当前回答完成后自动提问）";
     } else {
       aiPromptSendBtn.setAttribute("aria-label", isAgent ? "发送指令" : "发送提问");
@@ -2722,6 +2899,9 @@ function getAiDrawerRenderSignature() {
     last?.id || "",
     String(last?.text || "").length,
     last?.pending ? "1" : "0",
+    last?.agentLive ? "1" : "0",
+    last?.pendingApproval ? "1" : "0",
+    activeAiRuns.has(state.aiDrawer.key) ? "1" : "0",
     state.aiThinkingEnabled ? "1" : "0",
     state.aiConfigured ? "1" : "0",
     state.aiSelectedModelId || "",
@@ -2781,6 +2961,7 @@ function openAiDrawer(mode = "global", item = null, options = {}) {
   }
   syncAiDrawerModeTheme();
   syncAiPromptSendState();
+  renderAiQueuedBar();
 
   const launchDockedSlide = () => {
     const contentEl = driveView?.querySelector(".content");
@@ -2887,6 +3068,7 @@ function returnToAiGlobalDrawer() {
   state.aiDrawer.returnTo = null;
   renderAiDrawer();
   syncAiPromptSendState();
+  renderAiQueuedBar();
   window.setTimeout(() => {
     autoResizeAiPromptInput();
     aiPromptInput?.focus({ preventScroll: true });
@@ -2925,6 +3107,7 @@ function handleAiDrawerBackOrSwitch() {
     syncCurrentAiSessionScope();
     renderAiDrawer();
     syncAiPromptSendState();
+    renderAiQueuedBar();
     const currentScope = getCurrentAiScope();
     if (state.aiDrawer.forceGlobal) {
       setStatus("已切换为 AI 全库问答，可跨目录提问与检索整个网盘");
@@ -3202,7 +3385,7 @@ function renderAiContextCard() {
         removeBtn.textContent = "×";
         removeBtn.addEventListener("click", (e) => {
           e.stopPropagation();
-          if (isAiGenerating) return;
+          if (isAiOrAgentRunning()) return;
           archiveCurrentAiSession();
           saveAiConversation();
           state.aiDrawer.multiItems = items.filter((it) => it.path !== doc.path);
@@ -4000,8 +4183,19 @@ function createAiMessageBubble(message, index, total, lastCompletedAssistantInde
     receipt.append(head, list);
     bubble.append(receipt);
   }
+  // v2.1.4: Strict separation between normal AI Chat pending status and Agent live status!
+  if (message.role === "assistant" && message.pending && !message.agentLive) {
+    const chatStatus = document.createElement("div");
+    chatStatus.className = "ai-chat-live-status";
+    chatStatus.innerHTML = `<span class="ai-chat-live-dot" aria-hidden="true"></span><span>AI 正在思考与整理...</span>`;
+    const pendingTextEl = document.createElement("div");
+    pendingTextEl.className = "ai-chat-pending-text";
+    pendingTextEl.textContent = message.text || "正在整理当前范围，请稍等...";
+    bubble.append(chatStatus, pendingTextEl);
+    return bubble;
+  }
   if (message.role === "assistant" && window.DriveAgentUi) {
-    if (message.pending && !message.pendingApproval) {
+    if (message.agentLive && message.pending && !message.pendingApproval) {
       bubble.dataset.agentLive = "1";
       const statusSlot = document.createElement("div");
       statusSlot.className = "ai-agent-slot-status";
@@ -4216,7 +4410,7 @@ function buildAiEmptyHeroElement() {
 
     card.append(iconSpan, body, arrow);
     card.addEventListener("click", () => {
-      if (isAiGenerating) return;
+      if (isAiOrAgentRunning()) return;
       if (aiPromptInput) {
         aiPromptInput.value = prompt || label;
         autoResizeAiPromptInput();
@@ -4720,16 +4914,32 @@ function renderAiDrawer() {
   lastRenderedAiDrawerSig = getAiDrawerRenderSignature();
 }
 
-async function requestAiAssistant({ mode, item, prompt, images = [], signal }) {
-  const path = mode === "item" ? item?.path || "" : (state.aiDrawer?.forceGlobal ? "" : state.path || "");
-  const paths = mode === "multi"
-    ? normalizeAiMultiItems(state.aiDrawer.multiItems).map((it) => it.path)
-    : undefined;
-  const messages = state.aiDrawer.messages
-    .slice(-10)
-    .filter((message) => !message.pending)
-    .map((message) => ({ role: message.role, text: message.text }))
-    .filter((message) => message.text);
+async function requestAiAssistant({
+  mode,
+  item,
+  prompt,
+  images = [],
+  signal,
+  scopePath = null,
+  scopePaths = undefined,
+  historyMessages = null,
+  webSearchEnabled = null,
+}) {
+  const path = scopePath !== null
+    ? scopePath
+    : (mode === "item" ? item?.path || "" : (state.aiDrawer?.forceGlobal ? "" : state.path || ""));
+  const paths = scopePaths !== undefined
+    ? scopePaths
+    : (mode === "multi"
+      ? normalizeAiMultiItems(state.aiDrawer.multiItems).map((it) => it.path)
+      : undefined);
+  const messages = Array.isArray(historyMessages)
+    ? historyMessages
+    : state.aiDrawer.messages
+      .slice(-10)
+      .filter((message) => !message.pending)
+      .map((message) => ({ role: message.role, text: message.text }))
+      .filter((message) => message.text);
   const effort = window.DriveAgentUi?.resolveEffectiveThinkingEffort?.() || (state.aiThinkingEnabled !== false ? "medium" : "off");
   const cleanImages = Array.isArray(images) && images.length
     ? images.map((im) => ({ name: im.name || "粘贴图片", dataUrl: im.dataUrl }))
@@ -4744,7 +4954,7 @@ async function requestAiAssistant({ mode, item, prompt, images = [], signal }) {
       ...(paths ? { paths } : {}),
       ...(cleanImages ? { images: cleanImages } : {}),
       prompt,
-      webSearchEnabled: state.aiWebSearchEnabled,
+      webSearchEnabled: webSearchEnabled !== null ? Boolean(webSearchEnabled) : state.aiWebSearchEnabled,
       thinkingEnabled: effort !== "off",
       reasoningEffort: effort,
       messages,
@@ -4755,15 +4965,45 @@ async function requestAiAssistant({ mode, item, prompt, images = [], signal }) {
 async function executeAiChatTurn(prompt, pastedImages = []) {
   const turnEpoch = aiAccountEpoch;
   const turnOwner = getAiSessionOwnerId();
-  if (!turnOwner) return;
+  const turnKey = state.aiDrawer.key;
+  if (!turnOwner || !turnKey) return;
+
+  // Capture immutable scope snapshot at turn start so navigating folders or switching to Agent never contaminates this request
+  const turnMode = state.aiDrawer.mode;
+  const turnItem = state.aiDrawer.item ? { ...state.aiDrawer.item } : null;
+  const turnScopePath = turnMode === "item"
+    ? (turnItem?.path || "")
+    : (state.aiDrawer.forceGlobal ? "" : (state.path || ""));
+  const turnScopePaths = turnMode === "multi"
+    ? normalizeAiMultiItems(state.aiDrawer.multiItems).map((it) => it.path)
+    : undefined;
+  const turnWebSearch = Boolean(state.aiWebSearchEnabled);
+  const turnHistory = state.aiDrawer.messages
+    .slice(-10)
+    .filter((message) => !message.pending && message.text)
+    .map((message) => ({ role: message.role, text: message.text }));
 
   const pendingMessage = {
     role: "assistant",
-    text: aiPendingText(prompt, state.aiDrawer.mode, state.aiWebSearchEnabled),
+    text: aiPendingText(prompt, turnMode, turnWebSearch),
     pending: true,
+    agentLive: false,
     pendingStageTimers: [],
   };
   state.aiDrawer.messages.push(pendingMessage);
+
+  const abortController = new AbortController();
+  activeAiRuns.set(turnKey, {
+    key: turnKey,
+    mode: turnMode,
+    isAgent: false,
+    owner: turnOwner,
+    epoch: turnEpoch,
+    pendingMessage,
+    abortController,
+  });
+  aiStopSuppressedByKey.set(turnKey, false);
+  syncGlobalGeneratingCompatFlags();
 
   const total = state.aiDrawer.messages.length;
   const visibleCount = getAiVisibleMessages().length;
@@ -4778,25 +5018,25 @@ async function executeAiChatTurn(prompt, pastedImages = []) {
     renderAiMessages();
   }
 
-  scheduleAiPendingStages(pendingMessage, prompt, state.aiDrawer.mode, state.aiWebSearchEnabled);
-
-  isAiGenerating = true;
-  aiStopSuppressedDrain = false;
-  aiChatAbortController = new AbortController();
+  scheduleAiPendingStages(pendingMessage, prompt, turnMode, turnWebSearch);
   syncAiPromptSendState();
   renderAiQueuedBar();
 
   try {
     const response = await requestAiAssistant({
-      mode: state.aiDrawer.mode,
-      item: state.aiDrawer.item,
+      mode: turnMode,
+      item: turnItem,
       prompt,
       images: pastedImages,
-      signal: aiChatAbortController.signal,
+      signal: abortController.signal,
+      scopePath: turnScopePath,
+      scopePaths: turnScopePaths,
+      historyMessages: turnHistory,
+      webSearchEnabled: turnWebSearch,
     });
     clearAiPendingTimers(pendingMessage);
+    pendingMessage.pending = false;
     if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
-    const msgIdx = state.aiDrawer.messages.indexOf(pendingMessage);
     const completedMsg = {
       role: "assistant",
       text: response.text,
@@ -4810,26 +5050,25 @@ async function executeAiChatTurn(prompt, pastedImages = []) {
       reasoningEffort: response.reasoningEffort || "",
       webSearch: response.webSearch || null,
     };
-    if (msgIdx !== -1) {
-      state.aiDrawer.messages[msgIdx] = completedMsg;
-    } else {
-      state.aiDrawer.messages.push(completedMsg);
-    }
-    saveAiConversation();
-    archiveCurrentAiSession();
+    const isViewingSameScope = state.aiDrawer.key === turnKey;
+    const msgIdx = isViewingSameScope ? state.aiDrawer.messages.indexOf(pendingMessage) : -1;
+    commitScopedTurnResult(turnKey, pendingMessage, completedMsg);
 
-    const pendingEl = aiMessages?.querySelector(".ai-message.pending");
-    if (pendingEl) {
-      const newBubble = createAiMessageBubble(completedMsg, msgIdx, state.aiDrawer.messages.length, msgIdx, true);
-      pendingEl.replaceWith(newBubble);
-      aiMessages.scrollTop = aiMessages.scrollHeight;
-    } else {
-      renderAiMessages();
+    if (isViewingSameScope) {
+      const pendingEl = aiMessages?.querySelector(".ai-message.pending:not([data-agent-live='1'])");
+      const finalIdx = msgIdx !== -1 ? msgIdx : state.aiDrawer.messages.length - 1;
+      if (pendingEl) {
+        const newBubble = createAiMessageBubble(completedMsg, finalIdx, state.aiDrawer.messages.length, finalIdx, true);
+        pendingEl.replaceWith(newBubble);
+        aiMessages.scrollTop = aiMessages.scrollHeight;
+      } else {
+        renderAiMessages();
+      }
     }
   } catch (error) {
     clearAiPendingTimers(pendingMessage);
+    pendingMessage.pending = false;
     if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
-    const msgIdx = state.aiDrawer.messages.indexOf(pendingMessage);
     const errText = isAbortError(error) ? "已停止生成当前回答。" : (error.message || "AI 回复失败，请稍后再试。");
     const errMessage = {
       role: "assistant",
@@ -4837,39 +5076,41 @@ async function executeAiChatTurn(prompt, pastedImages = []) {
       results: [],
       model: aiModelDisplayName(),
     };
-    if (msgIdx !== -1) {
-      state.aiDrawer.messages[msgIdx] = errMessage;
-    } else {
-      state.aiDrawer.messages.push(errMessage);
-    }
-    if (isAbortError(error)) {
-      setStatus("已停止生成");
-    }
-    saveAiConversation();
-    archiveCurrentAiSession();
+    const isViewingSameScope = state.aiDrawer.key === turnKey;
+    const msgIdx = isViewingSameScope ? state.aiDrawer.messages.indexOf(pendingMessage) : -1;
+    commitScopedTurnResult(turnKey, pendingMessage, errMessage);
 
-    const pendingEl = aiMessages?.querySelector(".ai-message.pending");
-    if (pendingEl) {
-      const newBubble = createAiMessageBubble(errMessage, msgIdx, state.aiDrawer.messages.length, msgIdx, true);
-      pendingEl.replaceWith(newBubble);
-      aiMessages.scrollTop = aiMessages.scrollHeight;
-    } else {
-      renderAiMessages();
+    if (isViewingSameScope) {
+      if (isAbortError(error)) {
+        setStatus("已停止生成");
+      }
+      const pendingEl = aiMessages?.querySelector(".ai-message.pending:not([data-agent-live='1'])");
+      const finalIdx = msgIdx !== -1 ? msgIdx : state.aiDrawer.messages.length - 1;
+      if (pendingEl) {
+        const newBubble = createAiMessageBubble(errMessage, finalIdx, state.aiDrawer.messages.length, finalIdx, true);
+        pendingEl.replaceWith(newBubble);
+        aiMessages.scrollTop = aiMessages.scrollHeight;
+      } else {
+        renderAiMessages();
+      }
     }
   } finally {
     clearAiPendingTimers(pendingMessage);
-    isAiGenerating = false;
-    aiChatAbortController = null;
+    pendingMessage.pending = false;
+    if (activeAiRuns.get(turnKey)?.pendingMessage === pendingMessage) {
+      activeAiRuns.delete(turnKey);
+    }
+    syncGlobalGeneratingCompatFlags();
     syncAiPromptSendState();
     renderAiQueuedBar();
     autoResizeAiPromptInput();
     void flushPendingRealtimeRefresh();
-    scheduleDrainNextQueuedAiPrompt();
+    scheduleDrainNextQueuedAiPrompt(turnKey);
   }
 }
 
 function regenerateLastAiAnswer() {
-  if (isAiGenerating) return;
+  if (isAiOrAgentRunning()) return;
   let lastUserIndex = -1;
   for (let i = state.aiDrawer.messages.length - 1; i >= 0; i--) {
     if (state.aiDrawer.messages[i].role === "user") {
@@ -4888,14 +5129,20 @@ function regenerateLastAiAnswer() {
 }
 
 function setAgentGeneratingVisual(active) {
-  isAiGenerating = Boolean(active);
-  if (isAiGenerating) {
-    aiStopSuppressedDrain = false;
+  const agentKey = aiConversationKey("agent", null, "");
+  if (active) {
+    aiStopSuppressedByKey.set(agentKey, false);
+  } else {
+    const run = activeAiRuns.get(agentKey);
+    if (run && run.isAgent) {
+      activeAiRuns.delete(agentKey);
+    }
   }
+  syncGlobalGeneratingCompatFlags();
   syncAiPromptSendState();
   renderAiQueuedBar();
-  if (!isAiGenerating) {
-    scheduleDrainNextQueuedAiPrompt();
+  if (!active) {
+    scheduleDrainNextQueuedAiPrompt(agentKey);
   }
 }
 
@@ -4971,8 +5218,10 @@ async function executeAgentModeTurn(prompt, pastedImages = []) {
   if (!window.DriveAgentUi) return;
   const turnEpoch = aiAccountEpoch;
   const turnOwner = getAiSessionOwnerId();
-  if (!turnOwner) return;
+  const turnKey = aiConversationKey("agent", null, "");
+  if (!turnOwner || !turnKey) return;
 
+  pendingAgentApprovalByKey.delete(turnKey);
   const effort = window.DriveAgentUi.resolveEffectiveThinkingEffort();
   const permMode = window.DriveAgentUi.getPermissionMode();
   const history = state.aiDrawer.messages
@@ -4984,6 +5233,7 @@ async function executeAgentModeTurn(prompt, pastedImages = []) {
     role: "assistant",
     text: "",
     pending: true,
+    agentLive: true,
     liveSteps: [],
     livePhase: "thinking",
     liveStatusText: "网盘智能体正在连接全盘沙箱并分析任务...",
@@ -4994,6 +5244,17 @@ async function executeAgentModeTurn(prompt, pastedImages = []) {
     reasoningEffort: effort,
   };
   state.aiDrawer.messages.push(liveMsg);
+  activeAiRuns.set(turnKey, {
+    key: turnKey,
+    mode: "agent",
+    isAgent: true,
+    owner: turnOwner,
+    epoch: turnEpoch,
+    pendingMessage: liveMsg,
+    abortController: null,
+  });
+  aiStopSuppressedByKey.set(turnKey, false);
+  syncGlobalGeneratingCompatFlags();
   renderAiMessages();
 
   const updateLive = (kind = "all") => {
@@ -5001,173 +5262,216 @@ async function executeAgentModeTurn(prompt, pastedImages = []) {
     if (liveMsg.pendingApproval) {
       liveMsg.text = liveMsg.pendingApproval.preface || "已为您拟定以下网盘操作计划，请核对勾选后点击「同意执行」：";
     }
-    updateLiveAgentBubbleInPlace(liveMsg, kind);
+    if (state.aiDrawer.key === turnKey) {
+      updateLiveAgentBubbleInPlace(liveMsg, kind);
+    }
   };
 
   const cleanAgentImages = Array.isArray(pastedImages) && pastedImages.length
     ? pastedImages.map((im) => ({ name: im.name || "粘贴图片", dataUrl: im.dataUrl }))
     : undefined;
 
-  await window.DriveAgentUi.executeAgentStream({
-    url: "/api/agent/run",
-    body: {
-      prompt,
-      history,
-      ...(cleanAgentImages ? { images: cleanAgentImages } : {}),
-      model: getActiveAiModelEntry().id,
-      permissionMode: permMode,
-      thinkingEnabled: effort !== "off",
-      reasoningEffort: effort,
-      currentBrowsePath: state.searchActive || state.trashMode || state.starredMode ? "" : (state.path || ""),
-    },
-    liveMsg,
-    onLiveUpdate: updateLive,
-    onApproval: (planEv) => {
-      if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
-      liveMsg.pending = false;
-      liveMsg.pendingApproval = planEv;
-      liveMsg.modelLabel = planEv.modelLabel || liveMsg.modelLabel;
-      liveMsg.reasoningEffort = planEv.reasoningEffort || effort;
-      liveMsg.reasoning = planEv.reasoning || "";
-      liveMsg.text = planEv.preface || "已为您拟定以下网盘操作计划，可取消勾选不需要的项目，确认无误后点击「同意执行」：";
-      renderAiMessages();
-      setStatus("智能体已拟定操作清单，等待您确认后执行");
-    },
-    onFinish: (doneEv) => {
-      if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
-      const idx = state.aiDrawer.messages.indexOf(liveMsg);
-      const completed = {
-        role: "assistant",
-        text: doneEv.text || "智能体任务已完成。",
-        reasoning: doneEv.reasoning || liveMsg.reasoning || "",
+  try {
+    await window.DriveAgentUi.executeAgentStream({
+      url: "/api/agent/run",
+      body: {
+        prompt,
+        history,
+        ...(cleanAgentImages ? { images: cleanAgentImages } : {}),
         model: getActiveAiModelEntry().id,
-        modelLabel: doneEv.modelLabel || liveMsg.modelLabel,
-        thinking: (doneEv.reasoningEffort || effort) !== "off",
-        reasoningEffort: doneEv.reasoningEffort || effort,
-        agentMeta: {
-          txId: doneEv.txId || "",
-          undoable: Boolean(doneEv.undoable),
-          undone: false,
-          writeCount: Number(doneEv.writeCount || 0),
-          durationMs: Number(doneEv.durationMs || 0),
-          permissionMode: permMode,
-          createdFiles: Array.isArray(doneEv.createdFiles) ? doneEv.createdFiles : [],
-          steps: Array.isArray(doneEv.steps) ? doneEv.steps : (liveMsg.liveSteps || []),
-        },
-      };
-      if (idx !== -1) state.aiDrawer.messages[idx] = completed;
-      else state.aiDrawer.messages.push(completed);
-      saveAiConversation();
-      archiveCurrentAiSession();
-      renderAiMessages();
-      setStatus(doneEv.aborted ? "已手动中止智能体任务" : "网盘智能体执行完成");
-    },
-    onError: (err) => {
-      if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
-      const idx = state.aiDrawer.messages.indexOf(liveMsg);
-      const friendly = friendlyErrorMessage(err, err?.message || "智能体执行失败，请稍后重试");
-      const errMsg = {
-        role: "assistant",
-        text: friendly,
-        model: getActiveAiModelEntry().id,
-        modelLabel: liveMsg.modelLabel,
-        thinking: effort !== "off",
+        permissionMode: permMode,
+        thinkingEnabled: effort !== "off",
         reasoningEffort: effort,
-        agentMeta: {
-          txId: "",
-          undoable: false,
-          undone: false,
-          writeCount: 0,
-          steps: liveMsg.liveSteps || [],
-        },
-      };
-      if (idx !== -1) state.aiDrawer.messages[idx] = errMsg;
-      else state.aiDrawer.messages.push(errMsg);
-      saveAiConversation();
-      archiveCurrentAiSession();
-      renderAiMessages();
-      setStatus(friendly);
-    },
-  });
+        currentBrowsePath: state.searchActive || state.trashMode || state.starredMode ? "" : (state.path || ""),
+      },
+      liveMsg,
+      onLiveUpdate: updateLive,
+      onApproval: (planEv) => {
+        if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+        liveMsg.pending = false;
+        liveMsg.pendingApproval = planEv;
+        liveMsg.modelLabel = planEv.modelLabel || liveMsg.modelLabel;
+        liveMsg.reasoningEffort = planEv.reasoningEffort || effort;
+        liveMsg.reasoning = planEv.reasoning || "";
+        liveMsg.text = planEv.preface || "已为您拟定以下网盘操作计划，可取消勾选不需要的项目，确认无误后点击「同意执行」：";
+        pendingAgentApprovalByKey.set(turnKey, { owner: turnOwner, epoch: turnEpoch, message: liveMsg });
+        if (state.aiDrawer.key === turnKey) {
+          renderAiMessages();
+          setStatus("智能体已拟定操作清单，等待您确认后执行");
+        }
+      },
+      onFinish: (doneEv) => {
+        if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+        liveMsg.pending = false;
+        pendingAgentApprovalByKey.delete(turnKey);
+        const completed = {
+          role: "assistant",
+          text: doneEv.text || "智能体任务已完成。",
+          reasoning: doneEv.reasoning || liveMsg.reasoning || "",
+          model: getActiveAiModelEntry().id,
+          modelLabel: doneEv.modelLabel || liveMsg.modelLabel,
+          thinking: (doneEv.reasoningEffort || effort) !== "off",
+          reasoningEffort: doneEv.reasoningEffort || effort,
+          agentMeta: {
+            txId: doneEv.txId || "",
+            undoable: Boolean(doneEv.undoable),
+            undone: false,
+            writeCount: Number(doneEv.writeCount || 0),
+            durationMs: Number(doneEv.durationMs || 0),
+            permissionMode: permMode,
+            createdFiles: Array.isArray(doneEv.createdFiles) ? doneEv.createdFiles : [],
+            steps: Array.isArray(doneEv.steps) ? doneEv.steps : (liveMsg.liveSteps || []),
+          },
+        };
+        commitScopedTurnResult(turnKey, liveMsg, completed);
+        if (state.aiDrawer.key === turnKey) {
+          renderAiMessages();
+          setStatus(doneEv.aborted ? "已手动中止智能体任务" : "网盘智能体执行完成");
+        }
+      },
+      onError: (err) => {
+        if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+        liveMsg.pending = false;
+        pendingAgentApprovalByKey.delete(turnKey);
+        const friendly = friendlyErrorMessage(err, err?.message || "智能体执行失败，请稍后重试");
+        const errMsg = {
+          role: "assistant",
+          text: friendly,
+          model: getActiveAiModelEntry().id,
+          modelLabel: liveMsg.modelLabel,
+          thinking: effort !== "off",
+          reasoningEffort: effort,
+          agentMeta: {
+            txId: "",
+            undoable: false,
+            undone: false,
+            writeCount: 0,
+            steps: liveMsg.liveSteps || [],
+          },
+        };
+        commitScopedTurnResult(turnKey, liveMsg, errMsg);
+        if (state.aiDrawer.key === turnKey) {
+          renderAiMessages();
+          setStatus(friendly);
+        }
+      },
+    });
+  } finally {
+    if (activeAiRuns.get(turnKey)?.pendingMessage === liveMsg) {
+      activeAiRuns.delete(turnKey);
+    }
+    syncGlobalGeneratingCompatFlags();
+    syncAiPromptSendState();
+    renderAiQueuedBar();
+  }
 }
 
 async function approveAgentPlanTurn(liveMsg, planId, selectedActionIds, reject = false) {
   if (!window.DriveAgentUi) return;
   const turnEpoch = aiAccountEpoch;
   const turnOwner = getAiSessionOwnerId();
-  if (!turnOwner) return;
+  const turnKey = aiConversationKey("agent", null, "");
+  if (!turnOwner || !turnKey) return;
 
+  pendingAgentApprovalByKey.delete(turnKey);
   liveMsg.pendingApproval = null;
   liveMsg.pending = true;
+  liveMsg.agentLive = true;
   liveMsg.text = "";
   liveMsg.liveDisplayedText = "";
   liveMsg.liveStreamTarget = "";
   liveMsg.livePhase = "tool";
   liveMsg.liveStatusText = reject ? "正在取消本次写入计划..." : "已获得授权，正在逐条安全执行网盘操作...";
-  updateLiveAgentBubbleInPlace(liveMsg);
-
-  await window.DriveAgentUi.executeAgentStream({
-    url: "/api/agent/approve",
-    body: { planId, selectedActionIds, reject },
-    liveMsg,
-    onLiveUpdate: (kind = "all") => {
-      if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
-      updateLiveAgentBubbleInPlace(liveMsg, kind);
-    },
-    onApproval: (nextPlanEv) => {
-      if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
-      liveMsg.pending = false;
-      liveMsg.pendingApproval = nextPlanEv;
-      liveMsg.text = nextPlanEv.preface || "下一步涉及新的写入操作，请再次确认：";
-      renderAiMessages();
-    },
-    onFinish: (doneEv) => {
-      if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
-      const idx = state.aiDrawer.messages.indexOf(liveMsg);
-      const completed = {
-        role: "assistant",
-        text: doneEv.text || (reject ? "已取消本次写入操作，未对网盘做任何改动。" : "已完成所有已勾选的网盘操作。"),
-        reasoning: doneEv.reasoning || liveMsg.reasoning || "",
-        model: getActiveAiModelEntry().id,
-        modelLabel: doneEv.modelLabel || liveMsg.modelLabel,
-        thinking: (doneEv.reasoningEffort || liveMsg.reasoningEffort) !== "off",
-        reasoningEffort: doneEv.reasoningEffort || liveMsg.reasoningEffort || "medium",
-        agentMeta: {
-          txId: doneEv.txId || "",
-          undoable: Boolean(doneEv.undoable),
-          undone: false,
-          writeCount: Number(doneEv.writeCount || 0),
-          durationMs: Number(doneEv.durationMs || 0),
-          permissionMode: window.DriveAgentUi.getPermissionMode(),
-          createdFiles: Array.isArray(doneEv.createdFiles) ? doneEv.createdFiles : [],
-          steps: Array.isArray(doneEv.steps) ? doneEv.steps : (liveMsg.liveSteps || []),
-        },
-      };
-      if (idx !== -1) state.aiDrawer.messages[idx] = completed;
-      else state.aiDrawer.messages.push(completed);
-      saveAiConversation();
-      archiveCurrentAiSession();
-      renderAiMessages();
-      setStatus(reject ? "已取消写入操作" : "智能体操作已完成（支持一键撤销）");
-    },
-    onError: (err) => {
-      if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
-      const idx = state.aiDrawer.messages.indexOf(liveMsg);
-      const friendly = friendlyErrorMessage(err, err?.message || "审批执行失败");
-      const errMsg = {
-        role: "assistant",
-        text: friendly,
-        modelLabel: liveMsg.modelLabel,
-        agentMeta: { txId: "", undoable: false, undone: false, writeCount: 0, steps: liveMsg.liveSteps || [] },
-      };
-      if (idx !== -1) state.aiDrawer.messages[idx] = errMsg;
-      else state.aiDrawer.messages.push(errMsg);
-      saveAiConversation();
-      archiveCurrentAiSession();
-      renderAiMessages();
-      setStatus(friendly);
-    },
+  activeAiRuns.set(turnKey, {
+    key: turnKey,
+    mode: "agent",
+    isAgent: true,
+    owner: turnOwner,
+    epoch: turnEpoch,
+    pendingMessage: liveMsg,
+    abortController: null,
   });
+  syncGlobalGeneratingCompatFlags();
+  if (state.aiDrawer.key === turnKey) {
+    updateLiveAgentBubbleInPlace(liveMsg);
+  }
+
+  try {
+    await window.DriveAgentUi.executeAgentStream({
+      url: "/api/agent/approve",
+      body: { planId, selectedActionIds, reject },
+      liveMsg,
+      onLiveUpdate: (kind = "all") => {
+        if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+        if (state.aiDrawer.key === turnKey) {
+          updateLiveAgentBubbleInPlace(liveMsg, kind);
+        }
+      },
+      onApproval: (nextPlanEv) => {
+        if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+        liveMsg.pending = false;
+        liveMsg.pendingApproval = nextPlanEv;
+        liveMsg.text = nextPlanEv.preface || "下一步涉及新的写入操作，请再次确认：";
+        pendingAgentApprovalByKey.set(turnKey, { owner: turnOwner, epoch: turnEpoch, message: liveMsg });
+        if (state.aiDrawer.key === turnKey) {
+          renderAiMessages();
+        }
+      },
+      onFinish: (doneEv) => {
+        if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+        liveMsg.pending = false;
+        pendingAgentApprovalByKey.delete(turnKey);
+        const completed = {
+          role: "assistant",
+          text: doneEv.text || (reject ? "已取消本次写入操作，未对网盘做任何改动。" : "已完成所有已勾选的网盘操作。"),
+          reasoning: doneEv.reasoning || liveMsg.reasoning || "",
+          model: getActiveAiModelEntry().id,
+          modelLabel: doneEv.modelLabel || liveMsg.modelLabel,
+          thinking: (doneEv.reasoningEffort || liveMsg.reasoningEffort) !== "off",
+          reasoningEffort: doneEv.reasoningEffort || liveMsg.reasoningEffort || "medium",
+          agentMeta: {
+            txId: doneEv.txId || "",
+            undoable: Boolean(doneEv.undoable),
+            undone: false,
+            writeCount: Number(doneEv.writeCount || 0),
+            durationMs: Number(doneEv.durationMs || 0),
+            permissionMode: window.DriveAgentUi.getPermissionMode(),
+            createdFiles: Array.isArray(doneEv.createdFiles) ? doneEv.createdFiles : [],
+            steps: Array.isArray(doneEv.steps) ? doneEv.steps : (liveMsg.liveSteps || []),
+          },
+        };
+        commitScopedTurnResult(turnKey, liveMsg, completed);
+        if (state.aiDrawer.key === turnKey) {
+          renderAiMessages();
+          setStatus(reject ? "已取消写入操作" : "智能体操作已完成（支持一键撤销）");
+        }
+      },
+      onError: (err) => {
+        if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+        liveMsg.pending = false;
+        pendingAgentApprovalByKey.delete(turnKey);
+        const friendly = friendlyErrorMessage(err, err?.message || "审批执行失败");
+        const errMsg = {
+          role: "assistant",
+          text: friendly,
+          modelLabel: liveMsg.modelLabel,
+          agentMeta: { txId: "", undoable: false, undone: false, writeCount: 0, steps: liveMsg.liveSteps || [] },
+        };
+        commitScopedTurnResult(turnKey, liveMsg, errMsg);
+        if (state.aiDrawer.key === turnKey) {
+          renderAiMessages();
+          setStatus(friendly);
+        }
+      },
+    });
+  } finally {
+    if (activeAiRuns.get(turnKey)?.pendingMessage === liveMsg) {
+      activeAiRuns.delete(turnKey);
+    }
+    syncGlobalGeneratingCompatFlags();
+    syncAiPromptSendState();
+    renderAiQueuedBar();
+  }
 }
 
 async function dispatchAiPromptPayload(prompt, attachedImages = []) {
@@ -5202,7 +5506,8 @@ async function submitAiPrompt() {
       : "请仔细分析我附带的图片内容。")
     : "");
 
-  const running = isAiOrAgentRunning();
+  const curKey = getActiveDrawerScopeKey();
+  const running = isAiOrAgentRunning(curKey);
   if (running) {
     // Codex / Antigravity UX: pressing Enter with empty input while running NEVER accidentally aborts!
     if (!prompt) {
@@ -5218,50 +5523,13 @@ async function submitAiPrompt() {
     }
     syncAiPromptSendState();
 
-    // Agent mode: try live mid-run steering first, fallback cleanly to local queue if wrapping up
-    if (state.aiDrawer.mode === "agent" && window.DriveAgentUi?.isRunning?.()) {
-      const cleanAgentImages = attachedImages.length
-        ? attachedImages.map((im) => ({ name: im.name || "粘贴图片", dataUrl: im.dataUrl }))
-        : [];
-      const steerRes = await window.DriveAgentUi.steerActiveRun({ prompt, images: cleanAgentImages });
-      if (steerRes?.accepted) {
-        const lightAttachments = attachedImages.map((im) => ({
-          name: im.name,
-          thumbDataUrl: im.thumbDataUrl,
-          fullDataUrl: im.dataUrl,
-        }));
-        // Insert user's mid-run note right before the live assistant bubble so history stays chronological
-        const liveIdx = state.aiDrawer.messages.findIndex((m) => m && m.pending && m.agentLive);
-        const noteMsg = {
-          role: "user",
-          text: `【中途补充】${prompt}`,
-          ...(lightAttachments.length ? { attachments: lightAttachments } : {}),
-        };
-        if (liveIdx !== -1) {
-          state.aiDrawer.messages.splice(liveIdx, 0, noteMsg);
-        } else {
-          state.aiDrawer.messages.push(noteMsg);
-        }
-        saveAiConversation();
-        renderAiMessages();
-        setStatus("已发送中途补充，智能体将在下一步自动采纳");
-        return;
-      }
-      if (steerRes?.ok === false && steerRes?.error) {
-        setStatus(steerRes.error);
-      }
-      // Graceful fallback to queued auto-run right after current step wraps up
-      if (enqueueAiFollowup({ prompt, images: attachedImages, mode: "agent" })) {
-        aiStopSuppressedDrain = false;
-        setStatus("当前步骤即将收尾，已将补充指令排入队列自动接续");
-      }
-      return;
-    }
-
-    // Normal AI Chat mode: enqueue cleanly into Codex/Antigravity queue bar (auto-drains when reply finishes)
-    if (enqueueAiFollowup({ prompt, images: attachedImages, mode: state.aiDrawer.mode })) {
-      aiStopSuppressedDrain = false;
-      setStatus("已加入待发送追问队列，当前回答完成后自动提问");
+    // v2.1.4 Unified Queue UX: BOTH AI Chat & Agent display mid-run follow-ups cleanly in #aiQueuedBar!
+    // In Agent mode, each queued item also provides a 1-click 「立即插话」 button to live-steer if desired.
+    if (enqueueAiFollowup({ prompt, images: attachedImages, mode: state.aiDrawer.mode, scopeKey: curKey })) {
+      aiStopSuppressedByKey.set(curKey, false);
+      setStatus(state.aiDrawer.mode === "agent"
+        ? "已加入待执行任务队列，当前任务完成后自动执行（也可点「立即插话」）"
+        : "已加入待发送追问队列，当前回答完成后自动提问");
     }
     return;
   }
