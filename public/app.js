@@ -877,6 +877,14 @@ function cloneAiMessages(messages = []) {
       results: Array.isArray(message.results) ? message.results.map((item) => ({ ...item })) : [],
       multiDocs: Array.isArray(message.multiDocs) ? message.multiDocs.map((doc) => ({ ...doc })) : null,
       vision: message.vision && typeof message.vision === "object" ? { ...message.vision } : null,
+      ...(Array.isArray(message.attachments) && message.attachments.length
+        ? {
+            attachments: message.attachments.slice(0, 4).map((att) => ({
+              name: String(att?.name || "粘贴图片"),
+              thumbDataUrl: String(att?.thumbDataUrl || ""),
+            })).filter((att) => att.thumbDataUrl),
+          }
+        : {}),
       agentMeta: message.agentMeta && typeof message.agentMeta === "object"
         ? {
             ...message.agentMeta,
@@ -2006,6 +2014,159 @@ function startNewAiChat() {
   setStatus("已开启新对话，上下文已重置");
 }
 
+const AI_COMPOSER_MAX_IMAGES = 4;
+let pendingAiComposerImages = [];
+
+function openAiImageLightbox(src, title = "图片预览") {
+  if (!src) return;
+  let overlay = document.getElementById("aiImageLightbox");
+  if (!overlay) {
+    overlay = document.createElement("div");
+    overlay.id = "aiImageLightbox";
+    overlay.className = "ai-image-lightbox";
+    overlay.innerHTML = `<div class="ai-image-lightbox-inner"><img alt="" /><button type="button" class="ai-image-lightbox-close" aria-label="关闭预览">×</button></div>`;
+    overlay.addEventListener("click", (ev) => {
+      if (ev.target === overlay || ev.target.closest(".ai-image-lightbox-close")) {
+        overlay.classList.remove("is-open");
+      }
+    });
+    document.body.append(overlay);
+  }
+  const img = overlay.querySelector("img");
+  if (img) {
+    img.src = src;
+    img.alt = title;
+  }
+  overlay.classList.add("is-open");
+}
+
+function renderAiComposerImages() {
+  const strip = document.getElementById("aiComposerImages");
+  const attachBtn = document.getElementById("aiAttachImageBtn");
+  if (!strip) return;
+  if (!pendingAiComposerImages.length) {
+    strip.replaceChildren();
+    strip.classList.add("hidden");
+    attachBtn?.classList.remove("has-images");
+    syncAiPromptSendState();
+    return;
+  }
+  strip.classList.remove("hidden");
+  attachBtn?.classList.add("has-images");
+  const frag = document.createDocumentFragment();
+  pendingAiComposerImages.forEach((imgItem, idx) => {
+    const chip = document.createElement("div");
+    chip.className = "ai-composer-thumb";
+    const imgEl = document.createElement("img");
+    imgEl.src = imgItem.thumbDataUrl || imgItem.dataUrl;
+    imgEl.alt = imgItem.name || `图片 ${idx + 1}`;
+    imgEl.title = `${imgItem.name || "粘贴图片"}（点击放大预览）`;
+    imgEl.addEventListener("click", () => openAiImageLightbox(imgItem.dataUrl, imgItem.name));
+    const rmBtn = document.createElement("button");
+    rmBtn.type = "button";
+    rmBtn.className = "ai-composer-thumb-remove";
+    rmBtn.setAttribute("aria-label", "移除图片");
+    rmBtn.title = "移除这张图片";
+    rmBtn.textContent = "×";
+    rmBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      pendingAiComposerImages.splice(idx, 1);
+      renderAiComposerImages();
+    });
+    chip.append(imgEl, rmBtn);
+    frag.append(chip);
+  });
+  strip.replaceChildren(frag);
+  syncAiPromptSendState();
+}
+
+function clearAiComposerImages() {
+  pendingAiComposerImages = [];
+  renderAiComposerImages();
+}
+
+async function compressImageFileForComposer(file) {
+  const name = (file && file.name && file.name !== "image.png")
+    ? file.name
+    : `截图_${new Date().toTimeString().slice(0, 8).replace(/:/g, "")}.png`;
+  const rawDataUrl = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("读取图片失败"));
+    reader.readAsDataURL(file);
+  });
+  if (!rawDataUrl.startsWith("data:image/")) {
+    throw new Error("不支持的图片格式");
+  }
+  const img = await new Promise((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error("图片解码失败，请确认图片未损坏"));
+    el.src = rawDataUrl;
+  });
+
+  const drawScaled = (maxEdge, mime, quality) => {
+    const w = img.naturalWidth || img.width || 1;
+    const h = img.naturalHeight || img.height || 1;
+    const scale = Math.min(1, maxEdge / Math.max(w, h));
+    const cw = Math.max(1, Math.round(w * scale));
+    const ch = Math.max(1, Math.round(h * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = cw;
+    canvas.height = ch;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return rawDataUrl;
+    if (mime === "image/jpeg") {
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, cw, ch);
+    }
+    ctx.drawImage(img, 0, 0, cw, ch);
+    return canvas.toDataURL(mime, quality);
+  };
+
+  // High-clarity image for AI vision (max 1920px, <= 2.4MB base64)
+  let dataUrl = rawDataUrl;
+  const maxDim = Math.max(img.naturalWidth || 0, img.naturalHeight || 0);
+  if (maxDim > 1920 || rawDataUrl.length > 2.2 * 1024 * 1024) {
+    dataUrl = drawScaled(1920, "image/jpeg", 0.86);
+    if (dataUrl.length > 3.2 * 1024 * 1024) {
+      dataUrl = drawScaled(1440, "image/jpeg", 0.8);
+    }
+  }
+  // Tiny thumbnail for lightweight session history persistence (~10-20KB)
+  const thumbDataUrl = drawScaled(260, "image/jpeg", 0.72);
+  return { name, dataUrl, thumbDataUrl };
+}
+
+async function addAiComposerImageFiles(fileList) {
+  const files = Array.from(fileList || []).filter((f) => f && String(f.type || "").startsWith("image/"));
+  if (!files.length) return;
+  const remaining = AI_COMPOSER_MAX_IMAGES - pendingAiComposerImages.length;
+  if (remaining <= 0) {
+    setStatus(`单次最多附带 ${AI_COMPOSER_MAX_IMAGES} 张图片，请先移除不需要的图片`);
+    return;
+  }
+  const toAdd = files.slice(0, remaining);
+  let added = 0;
+  for (const f of toAdd) {
+    try {
+      const processed = await compressImageFileForComposer(f);
+      pendingAiComposerImages.push(processed);
+      added += 1;
+    } catch (err) {
+      setStatus(err?.message || "图片处理失败");
+    }
+  }
+  if (added > 0) {
+    renderAiComposerImages();
+    setStatus(
+      files.length > remaining
+        ? `已添加 ${added} 张图片（单次上限 ${AI_COMPOSER_MAX_IMAGES} 张，超出部分已忽略）`
+        : `已添加 ${added} 张图片，直接发送即可让 AI / 智能体识图分析`
+    );
+  }
+}
+
 function syncAiPromptSendState() {
   if (isAiGenerating) {
     aiPromptForm?.classList.add("has-text");
@@ -2013,13 +2174,13 @@ function syncAiPromptSendState() {
     aiPromptSendBtn?.removeAttribute("disabled");
     return;
   }
-  const hasText = Boolean(aiPromptInput?.value.trim());
-  aiPromptForm?.classList.toggle("has-text", hasText);
-  aiPromptSendBtn?.setAttribute("aria-disabled", hasText ? "false" : "true");
+  const hasContent = Boolean(aiPromptInput?.value.trim()) || pendingAiComposerImages.length > 0;
+  aiPromptForm?.classList.toggle("has-text", hasContent);
+  aiPromptSendBtn?.setAttribute("aria-disabled", hasContent ? "false" : "true");
 }
 
 function pulseAiSendButton() {
-  if (!aiPromptSendBtn || (!isAiGenerating && !aiPromptInput?.value.trim())) return;
+  if (!aiPromptSendBtn || (!isAiGenerating && !aiPromptInput?.value.trim() && !pendingAiComposerImages.length)) return;
   window.clearTimeout(aiPromptPressTimer);
   aiPromptSendBtn.classList.remove("is-pressing");
   void aiPromptSendBtn.offsetWidth;
@@ -2513,6 +2674,7 @@ function closeAiDrawer({ skipArchive = false, immediate = false } = {}) {
     aiDrawer?.classList.remove("closing", "ai-drawer-preopen", "ai-drawer-narrow");
     aiDrawer?.setAttribute("aria-hidden", "true");
     lastRenderedAiDrawerSig = "";
+    clearAiComposerImages();
     document.body.classList.remove("ai-drawer-open", "ai-drawer-animating");
     driveView?.classList.remove("ai-drawer-docked", "ai-content-compact", "ai-content-tight");
     unlockFileGridAfterDrawerTransition();
@@ -3608,6 +3770,21 @@ function createAiMessageBubble(message, index, total, lastCompletedAssistantInde
       if (planCard) bubble.append(planCard);
     }
   }
+  if (message.role === "user" && Array.isArray(message.attachments) && message.attachments.length) {
+    const attWrap = document.createElement("div");
+    attWrap.className = "ai-user-attachments";
+    message.attachments.forEach((att, aIdx) => {
+      if (!att?.thumbDataUrl) return;
+      const img = document.createElement("img");
+      img.className = "ai-user-attach-thumb";
+      img.src = att.thumbDataUrl;
+      img.alt = att.name || `附图 ${aIdx + 1}`;
+      img.title = `${att.name || "粘贴图片"}（点击放大查看）`;
+      img.addEventListener("click", () => openAiImageLightbox(att.fullDataUrl || att.thumbDataUrl, att.name));
+      attWrap.append(img);
+    });
+    if (attWrap.childElementCount) bubble.append(attWrap);
+  }
   if (message.text || message.reasoning) {
     bubble.append(renderAiMarkdown(message.text, message.reasoning));
   }
@@ -4265,7 +4442,7 @@ function renderAiDrawer() {
   lastRenderedAiDrawerSig = getAiDrawerRenderSignature();
 }
 
-async function requestAiAssistant({ mode, item, prompt, signal }) {
+async function requestAiAssistant({ mode, item, prompt, images = [], signal }) {
   const path = mode === "item" ? item?.path || "" : (state.aiDrawer?.forceGlobal ? "" : state.path || "");
   const paths = mode === "multi"
     ? normalizeAiMultiItems(state.aiDrawer.multiItems).map((it) => it.path)
@@ -4276,6 +4453,9 @@ async function requestAiAssistant({ mode, item, prompt, signal }) {
     .map((message) => ({ role: message.role, text: message.text }))
     .filter((message) => message.text);
   const effort = window.DriveAgentUi?.resolveEffectiveThinkingEffort?.() || (state.aiThinkingEnabled !== false ? "medium" : "off");
+  const cleanImages = Array.isArray(images) && images.length
+    ? images.map((im) => ({ name: im.name || "粘贴图片", dataUrl: im.dataUrl }))
+    : undefined;
   return api("/api/ai/chat", {
     method: "POST",
     signal,
@@ -4284,6 +4464,7 @@ async function requestAiAssistant({ mode, item, prompt, signal }) {
       model: getActiveAiModelEntry().id,
       path,
       ...(paths ? { paths } : {}),
+      ...(cleanImages ? { images: cleanImages } : {}),
       prompt,
       webSearchEnabled: state.aiWebSearchEnabled,
       thinkingEnabled: effort !== "off",
@@ -4293,7 +4474,7 @@ async function requestAiAssistant({ mode, item, prompt, signal }) {
   });
 }
 
-async function executeAiChatTurn(prompt) {
+async function executeAiChatTurn(prompt, pastedImages = []) {
   const turnEpoch = aiAccountEpoch;
   const turnOwner = getAiSessionOwnerId();
   if (!turnOwner) return;
@@ -4337,6 +4518,7 @@ async function executeAiChatTurn(prompt) {
       mode: state.aiDrawer.mode,
       item: state.aiDrawer.item,
       prompt,
+      images: pastedImages,
       signal: aiChatAbortController.signal,
     });
     clearAiPendingTimers(pendingMessage);
@@ -4517,7 +4699,7 @@ function updateLiveAgentBubbleInPlace(liveMsg, kind = "all") {
   }
 }
 
-async function executeAgentModeTurn(prompt) {
+async function executeAgentModeTurn(prompt, pastedImages = []) {
   if (!window.DriveAgentUi) return;
   const turnEpoch = aiAccountEpoch;
   const turnOwner = getAiSessionOwnerId();
@@ -4554,11 +4736,16 @@ async function executeAgentModeTurn(prompt) {
     updateLiveAgentBubbleInPlace(liveMsg, kind);
   };
 
+  const cleanAgentImages = Array.isArray(pastedImages) && pastedImages.length
+    ? pastedImages.map((im) => ({ name: im.name || "粘贴图片", dataUrl: im.dataUrl }))
+    : undefined;
+
   await window.DriveAgentUi.executeAgentStream({
     url: "/api/agent/run",
     body: {
       prompt,
       history,
+      ...(cleanAgentImages ? { images: cleanAgentImages } : {}),
       model: getActiveAiModelEntry().id,
       permissionMode: permMode,
       thinkingEnabled: effort !== "off",
@@ -4726,7 +4913,13 @@ async function submitAiPrompt() {
     }
     return;
   }
-  const prompt = aiPromptInput?.value.trim() || "";
+  const attachedImages = pendingAiComposerImages.slice(0, AI_COMPOSER_MAX_IMAGES);
+  const rawPrompt = aiPromptInput?.value.trim() || "";
+  const prompt = rawPrompt || (attachedImages.length
+    ? (state.aiDrawer.mode === "agent"
+      ? "请识别并分析我附带的图片内容，并给出清晰结果或网盘整理建议。"
+      : "请仔细分析我附带的图片内容。")
+    : "");
   if (!prompt) {
     aiPromptInput?.focus();
     syncAiPromptSendState();
@@ -4734,7 +4927,17 @@ async function submitAiPrompt() {
   }
   closeAiHistoryPanel();
   window.DriveAgentUi?.closeAllPopovers?.();
-  state.aiDrawer.messages.push({ role: "user", text: prompt });
+  const lightAttachments = attachedImages.map((im) => ({
+    name: im.name,
+    thumbDataUrl: im.thumbDataUrl,
+    fullDataUrl: im.dataUrl,
+  }));
+  state.aiDrawer.messages.push({
+    role: "user",
+    text: prompt,
+    ...(lightAttachments.length ? { attachments: lightAttachments } : {}),
+  });
+  clearAiComposerImages();
   saveAiConversation();
   archiveCurrentAiSession();
   if (aiPromptInput) {
@@ -4743,10 +4946,10 @@ async function submitAiPrompt() {
   }
   syncAiPromptSendState();
   if (state.aiDrawer.mode === "agent") {
-    await executeAgentModeTurn(prompt);
+    await executeAgentModeTurn(prompt, attachedImages);
     return;
   }
-  await executeAiChatTurn(prompt);
+  await executeAiChatTurn(prompt, attachedImages);
 }
 
 function renderAccessInfo(data) {
@@ -12684,6 +12887,54 @@ aiPromptInput?.addEventListener("keydown", (event) => {
   pulseAiSendButton();
   void submitAiPrompt();
 });
+aiPromptInput?.addEventListener("paste", (event) => {
+  const items = Array.from(event.clipboardData?.items || []);
+  const imageFiles = items
+    .filter((it) => it.kind === "file" && String(it.type || "").startsWith("image/"))
+    .map((it) => it.getAsFile())
+    .filter(Boolean);
+  if (imageFiles.length) {
+    event.preventDefault();
+    void addAiComposerImageFiles(imageFiles);
+  }
+});
+document.getElementById("aiAttachImageBtn")?.addEventListener("click", () => {
+  document.getElementById("aiImageFileInput")?.click();
+});
+document.getElementById("aiImageFileInput")?.addEventListener("change", (event) => {
+  const files = event.target?.files;
+  if (files && files.length) {
+    void addAiComposerImageFiles(files);
+  }
+  if (event.target) event.target.value = "";
+});
+(() => {
+  const promptWrap = aiPromptForm?.querySelector(".ai-prompt-wrap");
+  if (!promptWrap) return;
+  let dragDepth = 0;
+  promptWrap.addEventListener("dragenter", (event) => {
+    if (!Array.from(event.dataTransfer?.types || []).includes("Files")) return;
+    event.preventDefault();
+    dragDepth += 1;
+    promptWrap.classList.add("is-dragover");
+  });
+  promptWrap.addEventListener("dragover", (event) => {
+    if (!Array.from(event.dataTransfer?.types || []).includes("Files")) return;
+    event.preventDefault();
+    promptWrap.classList.add("is-dragover");
+  });
+  promptWrap.addEventListener("dragleave", () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) promptWrap.classList.remove("is-dragover");
+  });
+  promptWrap.addEventListener("drop", (event) => {
+    event.preventDefault();
+    dragDepth = 0;
+    promptWrap.classList.remove("is-dragover");
+    const files = Array.from(event.dataTransfer?.files || []).filter((f) => String(f.type || "").startsWith("image/"));
+    if (files.length) void addAiComposerImageFiles(files);
+  });
+})();
 aiPromptSendBtn?.addEventListener("pointerdown", pulseAiSendButton);
 selectModeBtn.addEventListener("click", () => toggleSelectionMode());
 selectAllBtn.addEventListener("click", toggleAllSelection);

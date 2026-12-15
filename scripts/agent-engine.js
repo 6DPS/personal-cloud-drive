@@ -14,7 +14,7 @@ const PENDING_PLAN_TTL_MS = 30 * 60 * 1000;
 const MAX_READ_DOC_CHARS = 12000;
 const MAX_AGENT_VISION_IMAGES = 4;
 const MAX_AGENT_VISION_IMAGE_BYTES = 4 * 1024 * 1024;
-const ALLOWED_GENERATED_EXTS = new Set([".xlsx", ".docx", ".md", ".txt", ".csv", ".json"]);
+const ALLOWED_GENERATED_EXTS = new Set([".xlsx", ".docx", ".pptx", ".pdf", ".md", ".txt", ".csv", ".json"]);
 
 const READ_ONLY_TOOLS = new Set([
   "list_directory",
@@ -263,15 +263,16 @@ function getAgentToolDefinitions() {
       type: "function",
       function: {
         name: "generate_file",
-        description: "在网盘指定路径生成并保存新文件！支持原生 .xlsx（Excel 表格，传 headers+rows 或 sheets）、.docx（Word 文档，传 title+Markdown 风格 content）、.md、.txt、.csv、.json。遇同名自动追加后缀绝不覆盖原文件。",
+        description: "在网盘指定路径生成并保存真实可打开的新文件！支持 8 种格式：.xlsx（Excel 多 Sheet 表格，传 headers+rows 或 sheets）、.docx（Word 文档，传 title+Markdown 正文）、.pptx（16:9 演示文稿 PPT，传 title+slides 数组或 Markdown 分节正文）、.pdf（高清中文排版 PDF，传 title+Markdown 正文/表格）、.md、.txt、.csv、.json。遇同名自动追加后缀绝不覆盖原文件。",
         parameters: {
           type: "object",
           properties: {
-            path: { type: "string", description: "保存的目标相对路径，必须带受支持扩展名，如 '荣誉证书汇总台账.xlsx' 或 '项目交付/整理报告.docx'" },
-            title: { type: "string", description: "文档或工作表标题" },
-            content: { type: "string", description: "正文内容（用于 .docx / .md / .txt / .csv / .json，.docx 支持 # 标题、列表和 Markdown 表格）" },
-            headers: { type: "array", items: { type: "string" }, description: "表格表头列（用于 .xlsx / .csv）" },
-            rows: { type: "array", items: { type: "array", items: { type: "string" } }, description: "表格数据二维数组（用于 .xlsx / .csv）" },
+            path: { type: "string", description: "保存的目标相对路径，必须带受支持扩展名，如 '荣誉证书汇总台账.xlsx'、'项目交付/整理报告.docx'、'季度汇报.pptx' 或 '项目方案.pdf'" },
+            title: { type: "string", description: "文档、幻灯片或工作表标题" },
+            subtitle: { type: "string", description: "可选副标题（用于 .pptx 封面页）" },
+            content: { type: "string", description: "正文内容（用于 .docx / .pdf / .pptx / .md / .txt / .csv / .json；支持 # 标题、列表、代码块、引用和 Markdown 表格；.pptx 也可通过 # / ## 标题或 --- 分页）" },
+            headers: { type: "array", items: { type: "string" }, description: "表格表头列（用于 .xlsx / .csv / .pdf / .pptx）" },
+            rows: { type: "array", items: { type: "array", items: { type: "string" } }, description: "表格数据二维数组（用于 .xlsx / .csv / .pdf / .pptx）" },
             sheets: {
               type: "array",
               description: "多工作表数组（用于 .xlsx，每项含 name, headers, rows）",
@@ -281,6 +282,26 @@ function getAgentToolDefinitions() {
                   name: { type: "string" },
                   headers: { type: "array", items: { type: "string" } },
                   rows: { type: "array", items: { type: "array", items: { type: "string" } } },
+                },
+              },
+            },
+            slides: {
+              type: "array",
+              description: "结构化幻灯片数组（用于 .pptx，最多 40 页；每页含 title、可选 subtitle、bullets 要点数组、可选 table:{headers,rows}）",
+              items: {
+                type: "object",
+                properties: {
+                  kind: { type: "string", description: "可选 'cover'（封面页）或 'content'（正文页）" },
+                  title: { type: "string" },
+                  subtitle: { type: "string" },
+                  bullets: { type: "array", items: { type: "string" } },
+                  table: {
+                    type: "object",
+                    properties: {
+                      headers: { type: "array", items: { type: "string" } },
+                      rows: { type: "array", items: { type: "array", items: { type: "string" } } },
+                    },
+                  },
                 },
               },
             },
@@ -322,22 +343,27 @@ function getAgentToolDefinitions() {
   ];
 }
 
-function buildAgentSystemPrompt({ currentBrowsePath = "", permissionMode = "review" } = {}) {
+function buildAgentSystemPrompt({ currentBrowsePath = "", permissionMode = "review", attachedImageCount = 0 } = {}) {
   const browseHint = currentBrowsePath
     ? `用户左侧网盘当前正在浏览的目录是「${currentBrowsePath}」（如果用户口语说“当前这个文件夹/这里”，指的就是「${currentBrowsePath}」；如果用户说全盘/整理某指定目录，则直接操作全盘对应路径）。`
     : `用户左侧网盘当前正位于根目录「全部文件」。`;
 
   return [
-    "你是「DPSir 智云盘专属网盘智能体（Drive Agent）」，只服务于当前登录用户的私有网盘空间。",
-    "【严格边界与安全铁律】",
-    "1. 你只能通过提供的 14 个网盘工具操作当前用户的网盘文件，严禁涉及任何宿主机系统、命令行、其他账号或网盘外操作。",
-    "2. 未解锁的加密文件夹对你完全不可见、不可修改；如果扫描时遇到已跳过的加密目录，如实告知用户即可。",
-    "3. 永远不覆盖已有文件、永远不物理硬删（删除只能通过 move_to_trash 移入回收站）。",
-    "【高效执行规范】",
-    "1. 先查后做：执行整理、移动、重命名、汇总制表前，务必先用 list_directory / search_files / read_document / inspect_images 核实真实路径和内容，严禁凭空编造不存在的文件名。",
-    "2. 当用户要求汇总表格或撰写文档落盘时，直接调用 generate_file 生成真实 .xlsx 或 .docx 文件保存到网盘，不要只贴文字让用户自己复制。",
-    "3. 批量归类/重命名时，尽量在调研完成后**在同一轮一次性输出所有需要的写入工具调用**，这样在审批模式下用户可以一张清单一次性审阅并勾选确认，减少来回打扰。",
-    "4. 如果你的写入工具调用已经返回执行结果（或被用户部分取消），请用简洁清晰的中文向用户汇报实际完成了哪些操作、生成了什么文件、有哪些项被跳过或撤销可用。",
+    "你是「DPSir 智云盘专属网盘智能体（Drive Agent）」，服务于当前登录用户的私有网盘办公与知识管理空间。",
+    "【严格系统权限红线（绝不可逾越）】",
+    "1. 系统操作仅限于提供的 14 个网盘工具且严格锁定在当前登录账号的网盘沙箱内，严禁涉及任何宿主机系统、命令行、其他账号数据或越权操作。",
+    "2. 未解锁的加密文件夹对你完全不可见、不可读取、不可修改；扫描时若自动跳过加密目录，如实告知用户即可。",
+    "3. 永远不覆盖已有文件（遇同名自动另存新副本）、永远不物理硬删（删除只能通过 move_to_trash 安全移入回收站）。",
+    "【充分发挥满血大模型办公与执行能力】",
+    "1. 在严格守住上述系统权限红线的前提下，请充分释放你作为旗舰大模型的全部推理、分析、策划、写作、排版、制表、PPT 设计、代码与办公执行能力——不要自我设限、不要敷衍缩水；无论是深度撰写报告/公文/方案、直接生成专业多页 PPT（.pptx）、导出高清排版 PDF（.pdf）、制作多 Sheet 台账（.xlsx）、解读用户粘贴的截图素材并整理落盘，还是直接解答专业办公问题，都请高质量独立完成。",
+    "2. 先查后做：涉及网盘已有文件整理、移动、重命名、汇总制表前，务必先用 list_directory / search_files / read_document / inspect_images 核实真实路径和内容，严禁凭空编造网盘中不存在的文件。",
+    "3. 当用户要求生成文档、表格、演示文稿或报告落盘时，直接调用 generate_file 生成真实文件（支持 .xlsx / .docx / .pptx / .pdf / .csv / .md / .txt / .json）保存到网盘，不要只贴文字让用户自己复制。制作 .pptx 时优先用结构化 slides 数组呈现清晰封面、要点页与数据表页。",
+    "4. 批量归类/重命名/建目录时，尽量在调研完成后**在同一轮一次性输出所有需要的写入工具调用**，这样在审批模式下用户可以一张清单一次性审阅并勾选确认，减少来回打扰。",
+    "5. 前端原生支持离线渲染 ECharts 统计图（```echarts 纯 JSON）与 Mermaid 流程图（```mermaid），在汇报统计结果或结构方案时可按需自主嵌入。",
+    "6. 写入工具执行完毕后，请用清晰详实的中文向用户汇报实际完成了哪些操作、生成了什么文件（含路径与大小）、分享链接完整地址，以及是否可一键撤销。",
+    ...(attachedImageCount > 0
+      ? [`【用户本轮附图】用户直接在输入框附带了 ${attachedImageCount} 张图片（仅供本轮识别分析，未自动写入网盘），请直接结合图片画面内容完成用户的分析、提取、制表、建目录或文档生成任务。`]
+      : []),
     `【当前上下文】${browseHint} 当前权限档位：${permissionMode === "review" ? "每次确认" : (permissionMode === "auto" ? "智能自动" : "极速托管")}。`,
   ].join("\n");
 }
@@ -925,10 +951,12 @@ function createAgentRuntime(deps) {
       const dest = await ensureNonOverwritingTarget(parentRel, fileName);
       const buffer = await buildAgentDocumentBuffer(dest.name, {
         title: args.title || path.parse(dest.name).name,
+        subtitle: args.subtitle || "",
         content: args.content || "",
         headers: args.headers || null,
         rows: args.rows || null,
         sheets: args.sheets || null,
+        slides: Array.isArray(args.slides) ? args.slides : null,
       });
       await fsp.writeFile(dest.abs, buffer);
       txOps.push({ type: "create_file_or_copy", rel: dest.rel });
@@ -1365,6 +1393,7 @@ function createAgentRuntime(deps) {
   async function startRun({
     prompt,
     history = [],
+    images = [],
     modelId = "",
     permissionMode = "review",
     thinkingEnabled = true,
@@ -1372,7 +1401,10 @@ function createAgentRuntime(deps) {
     currentBrowsePath = "",
     emit,
   }) {
-    const cleanPrompt = String(prompt || "").trim();
+    const validImages = Array.isArray(images)
+      ? images.filter((img) => img && typeof img.dataUrl === "string" && img.dataUrl.startsWith("data:image/"))
+      : [];
+    const cleanPrompt = String(prompt || "").trim() || (validImages.length ? "请仔细识别并分析我附带的这张图片内容，并结合我的网盘给出清晰整理结果。" : "");
     if (!cleanPrompt) {
       throw Object.assign(new Error("请输入智能体任务指令"), { status: 400 });
     }
@@ -1383,21 +1415,56 @@ function createAgentRuntime(deps) {
 
     emit({ type: "start", runId, permissionMode: normPerm });
 
+    let effectiveModelId = modelId;
+    let userMessageContent = cleanPrompt;
+    let attachedImageCount = 0;
+
+    if (validImages.length > 0) {
+      const visionChoice = aiProvider.resolveVisionModelChoice(aiConfig, modelId);
+      if (visionChoice.supported) {
+        if (visionChoice.fallback && visionChoice.modelId) {
+          effectiveModelId = visionChoice.modelId;
+          emit({
+            type: "thinking",
+            round: 1,
+            message: `检测到 ${validImages.length} 张附图，已自动协同视觉模型（${visionChoice.modelLabel || visionChoice.modelId}）精准读图与执行...`,
+          });
+        }
+        attachedImageCount = validImages.length;
+        userMessageContent = [
+          { type: "text", text: cleanPrompt },
+          ...validImages.map((img) => ({
+            type: "image_url",
+            image_url: { url: img.dataUrl },
+          })),
+        ];
+      } else {
+        userMessageContent = `${cleanPrompt}\n\n[系统提示：用户附带了 ${validImages.length} 张图片，但当前配置的模型通道暂不支持多模态视觉输入，请如实提示用户切换支持视觉的模型后重试。]`;
+      }
+    }
+
     const messages = [
-      { role: "system", content: buildAgentSystemPrompt({ currentBrowsePath: normalizeDriveRelPath(currentBrowsePath), permissionMode: normPerm }) },
+      {
+        role: "system",
+        content: buildAgentSystemPrompt({
+          currentBrowsePath: normalizeDriveRelPath(currentBrowsePath),
+          permissionMode: normPerm,
+          attachedImageCount,
+        }),
+      },
     ];
     for (const h of Array.isArray(history) ? history.slice(-10) : []) {
       if (!h || (h.role !== "user" && h.role !== "assistant")) continue;
       const content = String(h.content || "").trim();
       if (content) messages.push({ role: h.role, content: content.slice(0, 4000) });
     }
-    messages.push({ role: "user", content: cleanPrompt });
+    messages.push({ role: "user", content: userMessageContent });
 
     try {
       await runAgentLoop({
         runId,
         messages,
-        modelId,
+        modelId: effectiveModelId,
         permissionMode: normPerm,
         thinkingEnabled,
         reasoningEffort,

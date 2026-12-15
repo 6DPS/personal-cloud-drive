@@ -953,17 +953,15 @@ function parseAnthropicResponse(data = {}) {
 
 function buildSystemPrompt({ modelLabel, providerLabel, mode, webSearchEnabled, webSearchSupported, context, isAnthropicOrGemini = false, imageCount = 0 }) {
   const lines = [
-    `你是个人云网盘里的智能 AI 助手（当前模型：${modelLabel}，通道：${providerLabel}）。`,
-    "用户只是问候、询问你能做什么或询问使用方式时，可以直接自然回复。",
-    "涉及文件、文件夹、资料查找、搜索、摘要、总结和内容分析时，请直接运用你的推理与语义理解能力，以服务端本次提供的网盘数据和文件列表为依据进行直接分析与回答。",
-    "如果网盘上下文没有提供某些信息，请直接说明不能从当前目录确认，不要编造不存在的文件。",
-    "回答使用中文，适合深度摘要、资料定位、智能搜索、重点提取和连续追问。",
-    "输出请使用清晰优雅的 Markdown：短标题、分点列表、必要的小结；根据问题复杂度自行决定详略。",
+    `你是个人云网盘里的满血智能 AI 助手（当前模型：${modelLabel}，通道：${providerLabel}）。`,
+    "在遵守系统权限与数据真实性边界的前提下，请充分发挥你作为大模型的全部原生推理、办公、写作、策划、编程、数据分析、翻译与多模态理解能力——用户进行常规知识问答、公文写作、论文润色、方案设计、代码编写、表格梳理或看图解读等各类工作任务时，请自由、详实、高质量地完成，不要人为缩水或以“仅限网盘检索”为由拒绝正常办公请求。",
+    "涉及网盘文件、文件夹、资料查找、摘要与内容分析时，请严格以服务端本次实时提供的网盘数据和文件内容为依据，不要编造网盘中不存在的文件或未读取的细节。",
+    "回答默认使用中文（除非用户要求其他语言），输出使用清晰优雅的 Markdown；根据任务复杂度自行决定详略，不做无意义的字数截断。",
     "如果需要数学公式，请使用标准 LaTeX：行内公式用 \\(...\\) 或 $...$，独立公式用 \\[...\\] 或 $$...$$。",
-    "前端已原生支持离线渲染 ECharts 统计图与 Mermaid 结构图：当且仅当用户要求画图，或文件内容包含清晰的数值对比/趋势/占比/多维指标、技术路线/系统架构/业务流程/思维导图且用图表更直观时，可自主嵌入可视化代码块（普通纯文字问答无需强行画图，图表数据必须严格来自已读取的真实文件，严禁编造）：\n- 统计图使用 ```echarts 代码块，内部必须是严格合法的纯 JSON（所有键和字符串使用双引号，严禁注释、尾逗号或 JS 函数），可包含 title、tooltip、legend、xAxis、yAxis、radar、series 等标准配置；\n- 流程图/架构图/时序图/思维导图/甘特图使用 ```mermaid 代码块，含括号或特殊符号的节点标签请用双引号包裹，例如 A[\"节点名称 (说明)\"]。",
+    "前端已原生支持离线渲染 ECharts 统计图与 Mermaid 结构图：当且仅当用户要求画图，或文件内容包含清晰的数值对比/趋势/占比/多维指标、技术路线/系统架构/业务流程/思维导图且用图表更直观时，可自主嵌入可视化代码块（普通纯文字问答无需强行画图，涉及网盘数据图表时必须严格来自已读取的真实文件，严禁编造）：\n- 统计图使用 ```echarts 代码块，内部必须是严格合法的纯 JSON（所有键和字符串使用双引号，严禁注释、尾逗号或 JS 函数），可包含 title、tooltip、legend、xAxis、yAxis、radar、series 等标准配置；\n- 流程图/架构图/时序图/思维导图/甘特图使用 ```mermaid 代码块，含括号或特殊符号的节点标签请用双引号包裹，例如 A[\"节点名称 (说明)\"]。",
     ...(imageCount > 0
       ? [
-          `服务端已将用户网盘中的 ${imageCount} 张原始图片直接传入本轮对话。请直接基于你看到的真实画面（物体、场景、构图、色彩、实验曲线、数据数值、界面细节、公式、手写体及文字等）进行客观精准的深度分析；严禁声称无法查看图片。`,
+          `服务端已将 ${imageCount} 张原始图片（来自网盘或用户输入框直接粘贴/上传）直接传入本轮对话。请直接基于你看到的真实画面（物体、场景、构图、色彩、实验曲线、数据数值、界面细节、公式、手写体及文字等）进行客观精准的深度分析；严禁声称无法查看图片。`,
         ]
       : []),
     "列文件用途或资料清单时，优先用项目符号列表，并明确指出文件名或路径。",
@@ -2755,7 +2753,26 @@ function openAiMessagesToAnthropic(messages = []) {
       }
       continue;
     }
-    out.push({ role: "user", content: typeof m.content === "string" ? m.content : JSON.stringify(m.content || "") });
+    if (Array.isArray(m.content)) {
+      const blocks = [];
+      for (const part of m.content) {
+        if (!part) continue;
+        if (part.type === "text" && part.text) {
+          blocks.push({ type: "text", text: String(part.text) });
+        } else if (part.type === "image_url" && part.image_url?.url) {
+          const matched = String(part.image_url.url).match(/^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i);
+          if (matched) {
+            blocks.push({
+              type: "image",
+              source: { type: "base64", media_type: matched[1], data: matched[2] },
+            });
+          }
+        }
+      }
+      out.push({ role: "user", content: blocks.length ? blocks : "" });
+    } else {
+      out.push({ role: "user", content: typeof m.content === "string" ? m.content : JSON.stringify(m.content || "") });
+    }
   }
   return { systemPrompt, messages: out };
 }
@@ -2821,10 +2838,26 @@ function openAiMessagesToGemini(messages = []) {
       }
       continue;
     }
-    contents.push({
-      role: "user",
-      parts: [{ text: typeof m.content === "string" ? m.content : JSON.stringify(m.content || "") }],
-    });
+    if (Array.isArray(m.content)) {
+      const parts = [];
+      for (const part of m.content) {
+        if (!part) continue;
+        if (part.type === "text" && part.text) {
+          parts.push({ text: String(part.text) });
+        } else if (part.type === "image_url" && part.image_url?.url) {
+          const matched = String(part.image_url.url).match(/^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i);
+          if (matched) {
+            parts.push({ inlineData: { mimeType: matched[1], data: matched[2] } });
+          }
+        }
+      }
+      contents.push({ role: "user", parts: parts.length ? parts : [{ text: "" }] });
+    } else {
+      contents.push({
+        role: "user",
+        parts: [{ text: typeof m.content === "string" ? m.content : JSON.stringify(m.content || "") }],
+      });
+    }
   }
   return { systemPrompt, contents };
 }

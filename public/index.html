@@ -43,7 +43,7 @@
         } catch (e) {}
       })();
     </script>
-    <link rel="stylesheet" href="/styles.css?v=20261215_v205" />
+    <link rel="stylesheet" href="/styles.css?v=20261215_v210" />
     <link rel="stylesheet" href="/theme-dark.css?v=20261214_v1423" />
   </head>
   <body>
@@ -1282,6 +1282,7 @@
             <div id="aiThinkingPopover" class="ai-model-popover ai-thinking-popover hidden" role="listbox" aria-label="选择模型思考强度"></div>
             <div id="aiAgentPermPopover" class="ai-model-popover ai-agent-perm-popover hidden" role="listbox" aria-label="选择智能体操作权限"></div>
             <div class="ai-prompt-wrap">
+              <div id="aiComposerImages" class="ai-composer-images hidden" aria-label="已附带的图片"></div>
               <label class="ai-prompt-box">
                 <span id="aiPromptHint">输入你的问题</span>
                 <textarea id="aiPromptInput" rows="1" placeholder="例如：帮我找毕业设计相关资料"></textarea>
@@ -1311,12 +1312,22 @@
                     </svg>
                   </button>
                 </div>
-                <button id="aiPromptSendBtn" class="ai-send-btn" type="submit" aria-label="发送提问" title="发送提问 (Enter 发送，Shift+Enter 换行)">
-                  <svg class="send-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <line x1="12" y1="19" x2="12" y2="5"></line>
-                    <polyline points="5 12 12 5 19 12"></polyline>
-                  </svg>
-                </button>
+                <div class="ai-composer-actions">
+                  <input id="aiImageFileInput" type="file" accept="image/*" multiple hidden />
+                  <button id="aiAttachImageBtn" class="ai-attach-img-btn" type="button" aria-label="添加或粘贴图片" title="添加图片进行分析（支持 Ctrl+V 粘贴截图或拖入图片，最多 4 张）">
+                    <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <rect x="3" y="4" width="18" height="16" rx="3"></rect>
+                      <circle cx="8.5" cy="9.5" r="1.5"></circle>
+                      <path d="M21 15l-5-5L5 20"></path>
+                    </svg>
+                  </button>
+                  <button id="aiPromptSendBtn" class="ai-send-btn" type="submit" aria-label="发送提问" title="发送提问 (Enter 发送，Shift+Enter 换行)">
+                    <svg class="send-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <line x1="12" y1="19" x2="12" y2="5"></line>
+                      <polyline points="5 12 12 5 19 12"></polyline>
+                    </svg>
+                  </button>
+                </div>
               </div>
             </div>
           </form>
@@ -1740,9 +1751,9 @@
     <script src="/vendor/dompurify/purify.min.js"></script>
     <script src="/vendor/katex/katex.min.js"></script>
     <script src="/vendor/katex/contrib/auto-render.min.js"></script>
-    <script src="/ai-charts.js?v=20261215_v205"></script>
-    <script src="/agent.js?v=20261215_v205"></script>
-    <script src="/app.js?v=20261215_v205"></script>
+    <script src="/ai-charts.js?v=20261215_v210"></script>
+    <script src="/agent.js?v=20261215_v210"></script>
+    <script src="/app.js?v=20261215_v210"></script>
     <script src="/login-fx.js"></script>
   </body>
 </html>

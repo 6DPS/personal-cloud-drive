@@ -335,9 +335,17 @@ app.use(
 
 const defaultJsonParser = express.json({ limit: "1mb" });
 const aiSessionsJsonParser = express.json({ limit: "25mb" });
+const aiMediaJsonParser = express.json({ limit: "20mb" });
 app.use((req, res, next) => {
   const normalizedPath = req.path.replace(/\/+$/, "");
-  if (normalizedPath === "/api/user/avatar" || normalizedPath === "/api/ai/sessions") return next();
+  if (
+    normalizedPath === "/api/user/avatar" ||
+    normalizedPath === "/api/ai/sessions" ||
+    normalizedPath === "/api/ai/chat" ||
+    normalizedPath === "/api/agent/run"
+  ) {
+    return next();
+  }
   return defaultJsonParser(req, res, next);
 });
 app.use((req, res, next) => {
@@ -983,6 +991,19 @@ function sanitizeAiSessionsPayload(rawList) {
               : [],
           }
         : null;
+      const attachments = Array.isArray(m.attachments)
+        ? m.attachments.slice(0, 4).map((att) => {
+            if (!att || typeof att !== "object") return null;
+            const thumb = typeof att.thumbDataUrl === "string" && /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(att.thumbDataUrl) && att.thumbDataUrl.length <= 80000
+              ? att.thumbDataUrl
+              : "";
+            if (!thumb) return null;
+            return {
+              name: String(att.name || "粘贴图片").slice(0, 120),
+              thumbDataUrl: thumb,
+            };
+          }).filter(Boolean)
+        : null;
       messages.push({
         role,
         isInitial: Boolean(m.isInitial),
@@ -992,6 +1013,7 @@ function sanitizeAiSessionsPayload(rawList) {
         multiDocs,
         vision,
         agentMeta,
+        ...(attachments && attachments.length ? { attachments } : {}),
         model: m.model ? String(m.model).slice(0, 120) : "",
         modelLabel: m.modelLabel ? String(m.modelLabel).slice(0, 120) : "",
         thinking: Boolean(m.thinking),
@@ -6729,7 +6751,56 @@ app.get("/api/search", requireAuth, async (req, res, next) => {
   }
 });
 
-app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
+function isBufferValidImageHeader(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return false;
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return true;
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return true;
+  if (buf.toString("ascii", 0, 3) === "GIF") return true;
+  if (buf[0] === 0x42 && buf[1] === 0x4d) return true;
+  if (buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP") return true;
+  return false;
+}
+
+const AI_COMPOSER_MAX_IMAGES = 4;
+const AI_COMPOSER_MAX_SINGLE_IMAGE_BYTES = 4 * 1024 * 1024;
+const AI_COMPOSER_MAX_TOTAL_IMAGE_BYTES = 10 * 1024 * 1024;
+
+function sanitizeComposerPastedImages(rawImages) {
+  if (!Array.isArray(rawImages) || !rawImages.length) return [];
+  const out = [];
+  let totalBytes = 0;
+  for (let i = 0; i < rawImages.length && out.length < AI_COMPOSER_MAX_IMAGES; i += 1) {
+    const item = rawImages[i];
+    const rawDataUrl = typeof item === "string" ? item : String(item?.dataUrl || "");
+    const matched = rawDataUrl.match(/^data:(image\/(?:png|jpeg|jpg|webp|gif|bmp));base64,([A-Za-z0-9+/=\s]+)$/i);
+    if (!matched) continue;
+    const rawMime = matched[1].toLowerCase() === "image/jpg" ? "image/jpeg" : matched[1].toLowerCase();
+    const b64 = matched[2].replace(/\s+/g, "");
+    let buf;
+    try {
+      buf = Buffer.from(b64, "base64");
+    } catch {
+      continue;
+    }
+    if (!buf.length || buf.length > AI_COMPOSER_MAX_SINGLE_IMAGE_BYTES) continue;
+    if (totalBytes + buf.length > AI_COMPOSER_MAX_TOTAL_IMAGE_BYTES) break;
+    if (!isBufferValidImageHeader(buf)) continue;
+    const mimeType = detectImageMimeFromMagic(buf, rawMime);
+    const cleanB64 = buf.toString("base64");
+    totalBytes += buf.length;
+    out.push({
+      index: out.length + 1,
+      name: String(item?.name || `粘贴图片_${out.length + 1}`).slice(0, 120),
+      mimeType,
+      base64: cleanB64,
+      dataUrl: `data:${mimeType};base64,${cleanB64}`,
+      bytes: buf.length,
+    });
+  }
+  return out;
+}
+
+app.post("/api/ai/chat", requireAuth, aiMediaJsonParser, async (req, res, next) => {
   const requestStartedAt = Date.now();
   let mode = "global";
   let webSearchEnabled = false;
@@ -6740,10 +6811,12 @@ app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
   let contextChars = 0;
   try {
     mode = req.body.mode === "item" ? "item" : (req.body.mode === "multi" ? "multi" : "global");
-    const prompt = normalizeSearchText(req.body.prompt || "");
+    const userImages = sanitizeComposerPastedImages(req.body.images);
+    const rawPrompt = normalizeSearchText(req.body.prompt || "");
+    const prompt = rawPrompt || (userImages.length ? "请仔细观察并分析我附带的图片内容。" : "");
     promptChars = prompt.length;
     if (!prompt) {
-      throw Object.assign(new Error("请输入 AI 问题"), { status: 400 });
+      throw Object.assign(new Error("请输入 AI 问题或粘贴图片"), { status: 400 });
     }
 
     const targetPath = req.body.path || "";
@@ -6754,7 +6827,14 @@ app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
         ? await buildAiMultiContext(req, req.body.paths, prompt, req.body.model || "")
         : await buildAiGlobalContext(req, prompt, targetPath, req.body.model || ""));
     contextMs = Date.now() - contextStartedAt;
-    contextChars = String(contextData.context || "").length;
+    const combinedImages = [
+      ...(Array.isArray(contextData.images) ? contextData.images : []),
+      ...userImages,
+    ].slice(0, AI_MULTI_MAX_VISION_IMAGES);
+    const finalContext = userImages.length > 0
+      ? `【用户本轮附图】用户通过输入框直接附带了 ${userImages.length} 张图片（${userImages.map((im) => im.name).join("、")}），已随本轮对话原图直传，请直接结合图片画面与下方网盘上下文进行深入分析。\n\n${contextData.context || ""}`
+      : (contextData.context || "");
+    contextChars = String(finalContext).length;
     const messages = normalizeAiMessages(req.body.messages, prompt);
     messagesCount = messages.length;
     webSearchEnabled = req.body.webSearchEnabled === true;
@@ -6763,14 +6843,14 @@ app.post("/api/ai/chat", requireAuth, async (req, res, next) => {
     const requestedEffort = req.body.reasoningEffort ? String(req.body.reasoningEffort).trim().toLowerCase() : "";
     const thinkingEnabled = requestedEffort ? requestedEffort !== "off" : (req.body.thinkingEnabled !== false);
     const effectiveEffort = aiProvider.normalizeReasoningEffort(requestedEffort || (thinkingEnabled ? "medium" : "off"), thinkingEnabled);
-    const isDeepBatchRead = mode === "multi" || Boolean(contextData.isFolderDeepRead);
+    const isDeepBatchRead = mode === "multi" || Boolean(contextData.isFolderDeepRead) || combinedImages.length > 0;
     const effectiveTimeoutMs = isDeepBatchRead ? AI_MULTI_TIMEOUT_MS : AI_TIMEOUT_MS;
     try {
       aiResponse = await callDeepSeek({
         mode,
-        context: contextData.context,
+        context: finalContext,
         messages,
-        images: Array.isArray(contextData.images) ? contextData.images : [],
+        images: combinedImages,
         webSearchEnabled,
         thinkingEnabled,
         reasoningEffort: effectiveEffort,
@@ -6980,7 +7060,7 @@ function initAgentSse(res) {
   };
 }
 
-app.post("/api/agent/run", requireAuth, async (req, res) => {
+app.post("/api/agent/run", requireAuth, aiMediaJsonParser, async (req, res) => {
   const sendSse = initAgentSse(res);
   let activeRunId = "";
   let wroteFiles = false;
@@ -6998,9 +7078,11 @@ app.post("/api/agent/run", requireAuth, async (req, res) => {
     const runtime = buildAgentRuntimeForRequest(req);
     const requestedEffort = req.body.reasoningEffort ? String(req.body.reasoningEffort).trim().toLowerCase() : "";
     const thinkingEnabled = requestedEffort ? requestedEffort !== "off" : (req.body.thinkingEnabled !== false);
+    const userImages = sanitizeComposerPastedImages(req.body.images);
     await runtime.startRun({
       prompt: req.body.prompt || "",
       history: Array.isArray(req.body.history) ? req.body.history : [],
+      images: userImages,
       modelId: req.body.model || "",
       permissionMode: req.body.permissionMode || "review",
       thinkingEnabled,
