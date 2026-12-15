@@ -18176,3 +18176,190 @@ html[data-theme="dark"] .ai-drawer-shell.is-agent-mode .ai-queued-chip-btn.prima
   border-color: rgba(96, 165, 250, 0.38);
   color: #bfdbfe;
 }
+
+/* ============================================================================
+   v2.2.0 普通 AI 对话「一键保存到网盘」弹窗与按钮样式
+   ============================================================================ */
+.ai-msg-action-btn.save-drive-btn:hover {
+  color: #1d4ed8;
+  border-color: rgba(29, 78, 216, 0.36);
+  background: rgba(239, 246, 255, 0.9);
+}
+
+[data-theme="dark"] .ai-msg-action-btn.save-drive-btn:hover {
+  color: #93c5fd;
+  border-color: rgba(96, 165, 250, 0.42);
+  background: rgba(30, 58, 138, 0.28);
+}
+
+.ai-save-drive-modal {
+  z-index: 165 !important;
+}
+
+.ai-save-drive-card {
+  width: min(468px, calc(100vw - 28px));
+  padding: 20px 22px 18px !important;
+  border-radius: 20px !important;
+  background: #ffffff;
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.22);
+}
+
+.ai-save-drive-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.ai-save-drive-head h3 {
+  margin: 0;
+  font-size: 16.5px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.ai-save-drive-close {
+  width: 32px !important;
+  height: 32px !important;
+  min-width: 32px !important;
+  min-height: 32px !important;
+  padding: 0 !important;
+  border-radius: 999px !important;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  color: #475569;
+  cursor: pointer;
+}
+
+.ai-save-drive-close:hover {
+  background: #e2e8f0;
+  color: #0f172a;
+}
+
+.ai-save-drive-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ai-save-drive-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ai-save-drive-field > span {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #475569;
+}
+
+.ai-save-drive-field input,
+.ai-save-drive-field select {
+  width: 100%;
+  height: 38px;
+  padding: 0 12px;
+  border-radius: 11px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #0f172a;
+  font-size: 13.5px;
+  outline: none;
+  transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
+}
+
+.ai-save-drive-field input:focus,
+.ai-save-drive-field select:focus {
+  border-color: #1d4ed8;
+  background: #ffffff;
+  box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.12);
+}
+
+.ai-save-drive-pills {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.ai-save-fmt-pill {
+  height: 36px !important;
+  min-height: 36px !important;
+  padding: 0 8px !important;
+  border-radius: 11px !important;
+  border: 1px solid #cbd5e1 !important;
+  background: #f8fafc !important;
+  color: #334155 !important;
+  font-size: 12.5px !important;
+  font-weight: 600 !important;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ai-save-fmt-pill.is-active {
+  background: linear-gradient(135deg, #1d4ed8, #0284c7) !important;
+  border-color: #1d4ed8 !important;
+  color: #ffffff !important;
+  box-shadow: 0 4px 12px rgba(29, 78, 216, 0.24);
+}
+
+.ai-save-drive-hint {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  color: #64748b;
+}
+
+.ai-save-drive-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.ai-save-drive-foot button {
+  min-height: 38px;
+  padding: 0 18px;
+  border-radius: 999px;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+[data-theme="dark"] .ai-save-drive-card {
+  background: #161d2b;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.56);
+}
+
+[data-theme="dark"] .ai-save-drive-head h3 {
+  color: #f8fafc;
+}
+
+[data-theme="dark"] .ai-save-drive-close {
+  background: rgba(51, 65, 85, 0.6);
+  border-color: rgba(148, 163, 184, 0.22);
+  color: #cbd5e1;
+}
+
+[data-theme="dark"] .ai-save-drive-field > span {
+  color: #cbd5e1;
+}
+
+[data-theme="dark"] .ai-save-drive-field input,
+[data-theme="dark"] .ai-save-drive-field select {
+  background: #0f172a;
+  border-color: rgba(148, 163, 184, 0.24);
+  color: #f1f5f9;
+}
+
+[data-theme="dark"] .ai-save-fmt-pill {
+  background: #0f172a !important;
+  border-color: rgba(148, 163, 184, 0.24) !important;
+  color: #cbd5e1 !important;
+}
+
+[data-theme="dark"] .ai-save-drive-hint {
+  color: #94a3b8;
+}

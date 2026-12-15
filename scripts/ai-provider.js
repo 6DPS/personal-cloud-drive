@@ -1077,7 +1077,50 @@ function resolveVisionCandidateChain(config, requestedModelId = "", maxCandidate
   };
 }
 
-function isVisionFailoverError(error) {
+function resolveTextCandidateChain(config, requestedModelId = "", maxCandidates = 3) {
+  const chosen = resolveModelEntry(config, requestedModelId);
+  const originalLabel = chosen.label || chosen.id;
+  const models = Array.isArray(config?.models) && config.models.length
+    ? config.models
+    : (String(config?.provider || "").toLowerCase() === "ark" ? DEFAULT_ARK_MODELS : [chosen]);
+
+  const priorityPatterns = [
+    /deepseek-v4-pro|deepseek-v3|deepseek-reasoner/i,
+    /doubao-seed-2-1-pro/i,
+    /glm-5-4|glm-5(?!-3)/i,
+    /kimi-k3/i,
+    /deepseek-v4-1-flash|deepseek-chat/i,
+    /doubao-seed-2-1-turbo/i,
+    /glm-5-3/i,
+    /doubao-seed-2-1-lite/i,
+  ];
+  const scoreModel = (m) => {
+    const idx = priorityPatterns.findIndex((re) => re.test(String(m?.id || "")));
+    return idx === -1 ? priorityPatterns.length : idx;
+  };
+
+  const ordered = [];
+  const seen = new Set();
+  const pushUnique = (entry) => {
+    if (!entry || !entry.id || seen.has(entry.id)) return;
+    seen.add(entry.id);
+    ordered.push(entry);
+  };
+
+  pushUnique(chosen);
+  const sortedRest = [...models].filter((m) => m && m.id).sort((a, b) => scoreModel(a) - scoreModel(b));
+  for (const m of sortedRest) {
+    pushUnique(m);
+  }
+
+  const cap = Math.max(1, Math.min(Number(maxCandidates) || 3, ordered.length));
+  return {
+    originalLabel,
+    candidates: ordered.slice(0, cap),
+  };
+}
+
+function isModelFailoverError(error, { hasImages = false } = {}) {
   if (!error) return false;
   const code = String(error.code || "").toUpperCase();
   const status = Number(error.status || error.statusCode || 0);
@@ -1091,18 +1134,26 @@ function isVisionFailoverError(error) {
     "AI_PROVIDER_UNAVAILABLE",
     "AI_PROVIDER_NETWORK",
     "AI_TIMEOUT",
-    "AI_BAD_REQUEST",
     "AI_EMPTY_RESPONSE",
   ].includes(code)) {
     return true;
   }
-  if ([400, 402, 403, 404, 429, 500, 502, 503, 504].includes(status)) {
+  if (code === "AI_BAD_REQUEST" || status === 400) {
+    if (hasImages) return true;
+    const msg = String(error.message || "");
+    return /unsupported|not support|model|endpoint|tool|function|parameter|不兼容|不支持|未开通/i.test(msg);
+  }
+  if ([402, 403, 404, 429, 500, 502, 503, 504].includes(status)) {
     return true;
   }
   return false;
 }
 
-function formatVisionFailoverReason(error) {
+function isVisionFailoverError(error) {
+  return isModelFailoverError(error, { hasImages: true });
+}
+
+function formatModelFailoverReason(error, { hasImages = false } = {}) {
   const code = String(error?.code || "").toUpperCase();
   const status = Number(error?.status || error?.statusCode || 0);
   const msg = String(error?.message || "");
@@ -1119,7 +1170,7 @@ function formatVisionFailoverReason(error) {
     return "模型响应超时";
   }
   if (code === "AI_BAD_REQUEST" || status === 400) {
-    return "暂不兼容当前图片请求格式";
+    return hasImages ? "暂不兼容当前图片请求格式" : "暂不兼容当前请求参数";
   }
   if (code === "AI_PROVIDER_UNAVAILABLE" || code === "AI_PROVIDER_NETWORK" || status >= 500) {
     return "模型服务暂时不可用";
@@ -1127,12 +1178,23 @@ function formatVisionFailoverReason(error) {
   return msg ? msg.slice(0, 48) : "调用异常";
 }
 
-function buildVisionFailoverNotice(failoverTrail = [], activeModelLabel = "") {
+function formatVisionFailoverReason(error) {
+  return formatModelFailoverReason(error, { hasImages: true });
+}
+
+function buildModelFailoverNotice(failoverTrail = [], activeModelLabel = "", { isVision = false } = {}) {
   if (!Array.isArray(failoverTrail) || !failoverTrail.length) return "";
   const desc = failoverTrail
     .map((item) => `**${item.fromLabel || item.fromId}**（${item.reason || "暂不可用"}）`)
     .join("、");
-  return `> ℹ️ **视觉模型已自动切换**：因 ${desc} 不可用，系统已自动切换至 **${activeModelLabel || "备选视觉模型"}** 完成本次识图分析。`;
+  if (isVision) {
+    return `> ℹ️ **视觉模型已自动切换**：因 ${desc} 不可用，系统已自动切换至 **${activeModelLabel || "备选视觉模型"}** 完成本次识图分析。`;
+  }
+  return `> ℹ️ **AI 模型已自动切换**：因 ${desc} 不可用，系统已自动切换至 **${activeModelLabel || "备选模型"}** 完成本次回答。`;
+}
+
+function buildVisionFailoverNotice(failoverTrail = [], activeModelLabel = "") {
+  return buildModelFailoverNotice(failoverTrail, activeModelLabel, { isVision: true });
 }
 
 function resolveVisionModelChoice(config, requestedModelId = "") {
@@ -2157,6 +2219,13 @@ async function callAiChat({
       visionOriginalLabel = visionChain.originalLabel;
       visionInitialAutoSwitched = Boolean(visionChain.autoSwitched);
     }
+  } else {
+    const textChain = resolveTextCandidateChain(config, modelId, 3);
+    if (textChain.candidates.length) {
+      candidateList = textChain.candidates;
+      chosen = candidateList[0];
+      visionOriginalLabel = textChain.originalLabel;
+    }
   }
 
   const failoverTrail = [];
@@ -2164,7 +2233,8 @@ async function callAiChat({
 
   for (let candIdx = 0; candIdx < candidateList.length; candIdx += 1) {
     chosen = candidateList[candIdx];
-    const hasMoreVisionCandidates = activeImages.length > 0 && candIdx + 1 < candidateList.length;
+    const hasMoreCandidates = candIdx + 1 < candidateList.length;
+    const hasMoreVisionCandidates = activeImages.length > 0 && hasMoreCandidates;
     visionMeta = activeImages.length > 0
       ? {
           enabled: true,
@@ -2206,7 +2276,7 @@ async function callAiChat({
     ];
     const apiMessages = attachImagesToOpenAiMessages(baseTextApiMessages, activeImages);
 
-    const maxAttempts = hasMoreVisionCandidates ? 1 : 2;
+    const maxAttempts = hasMoreCandidates ? 1 : 2;
     let candErr = null;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
@@ -2415,7 +2485,7 @@ async function callAiChat({
       }
       const effectiveEffort = normalizeReasoningEffort(reasoningEffort, thinkingEnabled);
       const failoverNotice = failoverTrail.length
-        ? buildVisionFailoverNotice(failoverTrail, chosen.label || chosen.id)
+        ? buildModelFailoverNotice(failoverTrail, chosen.label || chosen.id, { isVision: activeImages.length > 0 })
         : "";
       const finalText = failoverNotice
         ? `${failoverNotice}\n\n${result.text || ""}`
@@ -2423,6 +2493,16 @@ async function callAiChat({
       if (visionMeta && failoverNotice) {
         visionMeta.failoverNotice = failoverNotice;
       }
+      const failoverMeta = failoverTrail.length
+        ? {
+            switched: true,
+            isVision: activeImages.length > 0,
+            fromModelLabel: visionOriginalLabel,
+            toModelLabel: chosen.label || chosen.id,
+            trail: failoverTrail,
+            notice: failoverNotice,
+          }
+        : null;
       return {
         ...result,
         text: finalText,
@@ -2433,6 +2513,7 @@ async function callAiChat({
         provider: config.provider,
         providerLabel: config.providerLabel,
         ...(visionMeta ? { vision: visionMeta } : {}),
+        ...(failoverMeta ? { failover: failoverMeta } : {}),
       };
     } catch (error) {
       lastError = error;
@@ -2445,15 +2526,15 @@ async function callAiChat({
     }
     }
 
-    if (candErr && hasMoreVisionCandidates && isVisionFailoverError(candErr)) {
-      const reason = formatVisionFailoverReason(candErr);
+    if (candErr && hasMoreCandidates && isModelFailoverError(candErr, { hasImages: activeImages.length > 0 })) {
+      const reason = formatModelFailoverReason(candErr, { hasImages: activeImages.length > 0 });
       const nextCand = candidateList[candIdx + 1];
       failoverTrail.push({
         fromId: chosen.id,
         fromLabel: chosen.label || chosen.id,
         reason,
       });
-      onIssue?.("vision-failover", {
+      onIssue?.(activeImages.length > 0 ? "vision-failover" : "model-failover", {
         fromModel: chosen.id,
         toModel: nextCand.id,
         reason,
@@ -3515,8 +3596,12 @@ module.exports = {
   isVisionCapableModel,
   resolveVisionModelChoice,
   resolveVisionCandidateChain,
+  resolveTextCandidateChain,
+  isModelFailoverError,
   isVisionFailoverError,
+  formatModelFailoverReason,
   formatVisionFailoverReason,
+  buildModelFailoverNotice,
   buildVisionFailoverNotice,
   stripAiToolCallMarkup,
   extractTextAndReasoning,

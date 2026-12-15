@@ -22,6 +22,7 @@ const { recognize: recognizeImageText } = require("tesseract.js");
 const XLSX = require("xlsx");
 const aiProvider = require("./scripts/ai-provider");
 const agentEngine = require("./scripts/agent-engine");
+const { buildAgentDocumentBuffer } = require("./scripts/agent-doc-builder");
 
 const app = express();
 
@@ -4390,6 +4391,8 @@ async function buildAiGlobalContext(req, prompt, scopePath, requestedModelId = "
 }
 
 const AI_VISION_MAX_IMAGE_BYTES = Number(process.env.AI_VISION_MAX_IMAGE_BYTES || 10 * 1024 * 1024);
+const AI_VISION_MAX_RAW_BYTES = Number(process.env.AI_VISION_MAX_RAW_BYTES || 25 * 1024 * 1024);
+const AI_VISION_COMPRESS_THRESHOLD_BYTES = Number(process.env.AI_VISION_COMPRESS_THRESHOLD_BYTES || Math.floor(3.8 * 1024 * 1024));
 const AI_VISION_MAX_TOTAL_BYTES = Number(process.env.AI_VISION_MAX_TOTAL_BYTES || 24 * 1024 * 1024);
 const AI_VISION_EXT_MIME = {
   ".png": "image/png",
@@ -4415,15 +4418,102 @@ function detectImageMimeFromMagic(buf, fallbackMime = "image/png") {
   return fallbackMime;
 }
 
+async function compressImageForVisionOffline(sourcePath, { maxDim = 2048, quality = 86, timeoutMs = 8000 } = {}) {
+  if (process.platform !== "win32") return null;
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "dpsir-img-zip-"));
+  const dstPath = path.join(tmpDir, "resized.jpg");
+  const psScript = [
+    "Add-Type -AssemblyName System.Drawing",
+    "$src = $env:DPSIR_IMG_SRC",
+    "$dst = $env:DPSIR_IMG_DST",
+    "$maxDim = [int]$env:DPSIR_IMG_MAXDIM",
+    "$qual = [long]$env:DPSIR_IMG_QUALITY",
+    "$img = [System.Drawing.Image]::FromFile($src)",
+    "try {",
+    "  $w = $img.Width; $h = $img.Height",
+    "  $scale = 1.0",
+    "  if ($w -gt $maxDim -or $h -gt $maxDim) { $scale = [Math]::Min($maxDim / [double]$w, $maxDim / [double]$h) }",
+    "  $nw = [Math]::Max(1, [int][Math]::Round($w * $scale))",
+    "  $nh = [Math]::Max(1, [int][Math]::Round($h * $scale))",
+    "  $bmp = New-Object System.Drawing.Bitmap($nw, $nh)",
+    "  try {",
+    "    $g = [System.Drawing.Graphics]::FromImage($bmp)",
+    "    try {",
+    "      $g.Clear([System.Drawing.Color]::White)",
+    "      $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality",
+    "      $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic",
+    "      $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality",
+    "      $g.DrawImage($img, 0, 0, $nw, $nh)",
+    "    } finally { $g.Dispose() }",
+    "    $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1",
+    "    $enc = [System.Drawing.Imaging.Encoder]::Quality",
+    "    $ep = New-Object System.Drawing.Imaging.EncoderParameters(1)",
+    "    $ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter($enc, $qual)",
+    "    $bmp.Save($dst, $codec, $ep)",
+    "  } finally { $bmp.Dispose() }",
+    "} finally { $img.Dispose() }",
+  ].join("; ");
+
+  try {
+    await new Promise((resolve, reject) => {
+      execFile(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psScript],
+        {
+          timeout: timeoutMs,
+          windowsHide: true,
+          env: {
+            ...process.env,
+            DPSIR_IMG_SRC: sourcePath,
+            DPSIR_IMG_DST: dstPath,
+            DPSIR_IMG_MAXDIM: String(maxDim),
+            DPSIR_IMG_QUALITY: String(quality),
+          },
+        },
+        (err) => (err ? reject(err) : resolve())
+      );
+    });
+    const outBuf = await fsp.readFile(dstPath);
+    if (outBuf && outBuf.length >= 16) return outBuf;
+    return null;
+  } catch (err) {
+    console.warn("离线等比压缩高清图失败（已安全降级）：", sourcePath, err.message);
+    return null;
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 async function readImageForAiVision(target, stat, displayName, index = 1) {
   if (!isVisionImageFile(target)) return null;
-  if (!stat || !stat.isFile() || stat.size < 12 || stat.size > AI_VISION_MAX_IMAGE_BYTES) return null;
+  if (!stat || !stat.isFile() || stat.size < 12 || stat.size > AI_VISION_MAX_RAW_BYTES) return null;
   if (!(await hasValidImageMagicHeader(target))) return null;
   try {
     const ext = path.extname(target).toLowerCase();
-    const buf = await fsp.readFile(target);
-    if (!buf.length || buf.length > AI_VISION_MAX_IMAGE_BYTES) return null;
-    const mimeType = detectImageMimeFromMagic(buf, AI_VISION_EXT_MIME[ext] || "image/png");
+    let buf = null;
+    let compressed = false;
+
+    if (stat.size > AI_VISION_COMPRESS_THRESHOLD_BYTES) {
+      buf = await compressImageForVisionOffline(target, { maxDim: 2048, quality: 86, timeoutMs: 8000 });
+      if (buf && buf.length > AI_VISION_COMPRESS_THRESHOLD_BYTES) {
+        const retryBuf = await compressImageForVisionOffline(target, { maxDim: 1500, quality: 76, timeoutMs: 8000 });
+        if (retryBuf && retryBuf.length < buf.length) buf = retryBuf;
+      }
+      if (buf && buf.length >= 16 && buf.length <= AI_VISION_MAX_IMAGE_BYTES) {
+        compressed = true;
+      } else if (stat.size <= AI_VISION_MAX_IMAGE_BYTES) {
+        buf = await fsp.readFile(target);
+      } else {
+        return null;
+      }
+    } else {
+      buf = await fsp.readFile(target);
+    }
+
+    if (!buf || !buf.length || buf.length > AI_VISION_MAX_IMAGE_BYTES) return null;
+    const mimeType = compressed
+      ? "image/jpeg"
+      : detectImageMimeFromMagic(buf, AI_VISION_EXT_MIME[ext] || "image/png");
     const base64 = buf.toString("base64");
     return {
       index,
@@ -4432,6 +4522,8 @@ async function readImageForAiVision(target, stat, displayName, index = 1) {
       base64,
       dataUrl: `data:${mimeType};base64,${base64}`,
       bytes: buf.length,
+      originalBytes: stat.size,
+      compressed,
     };
   } catch (err) {
     console.warn("读取多模态视觉图片失败：", target, err.message);
@@ -6937,6 +7029,105 @@ app.post("/api/ai/chat", requireAuth, aiMediaJsonParser, async (req, res, next) 
   }
 });
 
+app.post("/api/ai/save-to-drive", requireAuth, express.json({ limit: "6mb" }), async (req, res, next) => {
+  try {
+    const userId = req.user.id;
+    const rawContent = String(req.body?.content || "").trim();
+    if (!rawContent) {
+      return res.status(400).json({ error: "保存内容不能为空" });
+    }
+    const rawFormat = String(req.body?.format || "docx").trim().toLowerCase().replace(/^\./, "");
+    const formatMap = { docx: ".docx", pdf: ".pdf", md: ".md" };
+    const ext = formatMap[rawFormat];
+    if (!ext) {
+      return res.status(400).json({ error: "仅支持保存为 .docx（Word）、.pdf 或 .md 格式" });
+    }
+
+    const targetDir = normalizeRelative(req.body?.targetDir || "");
+    if (targetDir) {
+      rejectHiddenDrivePath(targetDir);
+      ensureFolderAccess(req, targetDir, true);
+    }
+    const parentAbs = resolveDrivePathForUser(userId, targetDir);
+    const parentStat = await fsp.stat(parentAbs).catch(() => null);
+    if (!parentStat || !parentStat.isDirectory()) {
+      return res.status(404).json({ error: "目标文件夹不存在" });
+    }
+
+    const rawTitle = String(req.body?.title || "").trim().slice(0, 120);
+    const fallbackStamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "");
+    const rawFileBase = String(req.body?.fileName || rawTitle || `AI分析整理_${fallbackStamp}`)
+      .replace(/\.(docx|pdf|md|txt)$/i, "")
+      .trim();
+    const cleanBase = safeName(rawFileBase || `AI分析整理_${fallbackStamp}`);
+
+    // Non-overwriting unique target path
+    let candidateName = `${cleanBase}${ext}`;
+    let candidateRel = webPath(targetDir, candidateName);
+    let candidateAbs = resolveDrivePathForUser(userId, candidateRel);
+    let seq = 2;
+    while (fs.existsSync(candidateAbs) && seq < 500) {
+      candidateName = `${cleanBase} (${seq})${ext}`;
+      candidateRel = webPath(targetDir, candidateName);
+      candidateAbs = resolveDrivePathForUser(userId, candidateRel);
+      seq += 1;
+    }
+
+    const style = String(req.body?.style || "modern").trim().toLowerCase();
+    const theme = String(req.body?.theme || (style === "academic" ? "academic" : "tech")).trim().toLowerCase();
+
+    const resolveDriveImage = async (rawImgPath) => {
+      try {
+        const imgRel = normalizeRelative(String(rawImgPath || ""));
+        if (!imgRel) return null;
+        rejectHiddenDrivePath(imgRel);
+        if (findLockedFolderForRequest(req, imgRel)) return null;
+        const imgAbs = resolveDrivePathForUser(userId, imgRel);
+        const st = await fsp.stat(imgAbs).catch(() => null);
+        if (!st || !st.isFile() || !isVisionImageFile(imgAbs) || st.size > AI_VISION_MAX_RAW_BYTES) return null;
+        const img = await readImageForAiVision(imgAbs, st, imgRel, 1);
+        if (!img || !img.base64) return null;
+        return {
+          buffer: Buffer.from(img.base64, "base64"),
+          mimeType: img.mimeType || "image/jpeg",
+          dataUrl: img.dataUrl,
+        };
+      } catch {
+        return null;
+      }
+    };
+
+    const buffer = await buildAgentDocumentBuffer(candidateName, {
+      title: rawTitle || cleanBase,
+      subtitle: String(req.body?.subtitle || "").trim(),
+      content: rawContent,
+      style,
+      theme,
+      resolveDriveImage,
+    });
+
+    const ownerUser = accountsStore.users.find((u) => u.id === userId) || currentUser();
+    if (ownerUser) {
+      await ensureUserStorageQuota(ownerUser, buffer.length);
+    }
+
+    await withKeyedLock(`drive:${userId}:save`, async () => {
+      await fsp.writeFile(candidateAbs, buffer);
+    });
+    adjustUserStorageUsage(userId, buffer.length);
+    notifyFileChange(userId);
+
+    res.json({
+      ok: true,
+      path: candidateRel,
+      name: candidateName,
+      size: buffer.length,
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
 // ==========================================
 // 网盘专属智能体（Drive Agent）独立沙箱 API
 // 严格限定在当前登录账号网盘根目录内运行，绝不涉及宿主机或其他账号
@@ -6960,6 +7151,10 @@ function buildAgentRuntimeForRequest(req) {
     isVisionImageFile,
     moveToTrash,
     restoreTrashItem: async (uid, trashId) => restoreFromTrash(uid, trashId),
+    listTrashForAgent: async (uid) => {
+      const items = await readTrashMeta(uid);
+      return Array.isArray(items) ? items : [];
+    },
     getStarredSet: async (uid) => {
       const store = getStarredStore(uid);
       return new Set(store.keys());
@@ -7037,6 +7232,41 @@ function buildAgentRuntimeForRequest(req) {
         const filtered = shares.filter((s) => !(s.id === shareId && s.userId === uid));
         await writeShares(filtered);
       });
+    },
+    listSharesForAgent: async (uid, agentReq, { includeExpired = true } = {}) => {
+      const shares = await readShares();
+      const now = Date.now();
+      const lanAddresses = lanAccessAddresses();
+      const firstLanBase = lanAddresses?.[0]?.url ? String(lanAddresses[0].url).replace(/\/+$/, "") : "";
+      const publicBase = PUBLIC_ACCESS_URL ? String(PUBLIC_ACCESS_URL).replace(/\/+$/, "") : "";
+      const rawHost = String(agentReq?.headers?.["x-forwarded-host"] || agentReq?.headers?.host || "").split(",")[0].trim();
+      const rawProto = String(agentReq?.headers?.["x-forwarded-proto"] || (agentReq?.socket?.encrypted ? "https" : "http")).split(",")[0].trim();
+      const requestOriginBase = rawHost && !/^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(rawHost)
+        ? `${rawProto === "https" ? "https" : "http"}://${rawHost}`
+        : "";
+      return shares
+        .filter((s) => s && s.userId === uid)
+        .map((s) => {
+          const expired = Boolean(s.expiresAt && Date.parse(s.expiresAt) < now);
+          const relUrl = `/s/${s.id}`;
+          const publicUrl = publicBase ? `${publicBase}${relUrl}` : "";
+          const lanUrl = firstLanBase ? `${firstLanBase}${relUrl}` : (requestOriginBase ? `${requestOriginBase}${relUrl}` : "");
+          return {
+            id: s.id,
+            name: s.name || s.relPath || "分享项目",
+            relPath: s.relPath || "",
+            isDirectory: Boolean(s.isDirectory),
+            hasPassword: Boolean(s.hasPassword),
+            expired,
+            expiresAt: s.expiresAt || "",
+            createdAt: s.createdAt || "",
+            downloads: Number(s.downloads) || 0,
+            url: publicUrl || lanUrl || relUrl,
+            lanUrl,
+            publicUrl,
+          };
+        })
+        .filter((s) => includeExpired || !s.expired);
     },
     moveFileSafe,
     safeName,

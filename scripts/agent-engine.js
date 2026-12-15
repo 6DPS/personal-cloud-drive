@@ -8,12 +8,14 @@ const { buildAgentDocumentBuffer } = require("./agent-doc-builder");
 
 const MAX_AGENT_ROUNDS = 12;
 const MAX_WRITE_ACTIONS_PER_BATCH = 80;
+const MAX_READ_ONLY_CONCURRENCY = 3;
 const AGENT_STEP_TIMEOUT_MS = Number(process.env.AGENT_STEP_TIMEOUT_MS || 90000);
 const AGENT_TOTAL_TIMEOUT_MS = Number(process.env.AGENT_TOTAL_TIMEOUT_MS || 360000);
 const PENDING_PLAN_TTL_MS = 30 * 60 * 1000;
 const MAX_READ_DOC_CHARS = 12000;
+const MAX_READ_DOC_CHARS_CAP = 16000;
 const MAX_AGENT_VISION_IMAGES = 4;
-const MAX_AGENT_VISION_IMAGE_BYTES = 4 * 1024 * 1024;
+const MAX_AGENT_VISION_IMAGE_BYTES = 25 * 1024 * 1024;
 const ALLOWED_GENERATED_EXTS = new Set([".xlsx", ".docx", ".pptx", ".pdf", ".md", ".txt", ".csv", ".json"]);
 
 const READ_ONLY_TOOLS = new Set([
@@ -23,6 +25,8 @@ const READ_ONLY_TOOLS = new Set([
   "inspect_images",
   "analyze_storage",
   "get_file_metadata",
+  "list_shares",
+  "list_trash",
 ]);
 
 const LOSSLESS_WRITE_TOOLS = new Set([
@@ -32,11 +36,13 @@ const LOSSLESS_WRITE_TOOLS = new Set([
   "rename_item",
   "toggle_star",
   "generate_file",
+  "restore_from_trash",
 ]);
 
 const SENSITIVE_WRITE_TOOLS = new Set([
   "move_to_trash",
   "create_share_link",
+  "revoke_share",
 ]);
 
 const ALL_WRITE_TOOLS = new Set([...LOSSLESS_WRITE_TOOLS, ...SENSITIVE_WRITE_TOOLS]);
@@ -96,6 +102,23 @@ function formatBytesShort(bytes = 0) {
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+async function runWithConcurrency(items, limit, worker) {
+  const list = Array.isArray(items) ? items : [];
+  if (!list.length) return [];
+  const maxConc = Math.max(1, Math.min(Number(limit) || 1, list.length));
+  const results = new Array(list.length);
+  let cursor = 0;
+  const runners = Array.from({ length: maxConc }, async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= list.length) break;
+      results[idx] = await worker(list[idx], idx);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
 function getAgentToolDefinitions() {
   return [
     {
@@ -132,11 +155,13 @@ function getAgentToolDefinitions() {
       type: "function",
       function: {
         name: "read_document",
-        description: "读取网盘内单个文档的正文内容（支持 Word/PDF/Excel/PPT/Markdown/TXT/CSV/JSON/代码文件）。",
+        description: "读取网盘内单个文档的正文内容（支持 Word/PDF/Excel/PPT/Markdown/TXT/CSV/JSON/代码文件）。长文档支持通过 offset 分段翻页完整阅读。",
         parameters: {
           type: "object",
           properties: {
             path: { type: "string", description: "相对网盘根目录的文件路径" },
+            offset: { type: "number", description: "起始字符偏移量（默认 0；当上一次返回 hasMore=true 时可传入 nextOffset 继续向后翻页阅读）" },
+            maxChars: { type: "number", description: "本次最多读取字符数，默认 12000，上限 16000" },
           },
           required: ["path"],
         },
@@ -146,7 +171,7 @@ function getAgentToolDefinitions() {
       type: "function",
       function: {
         name: "inspect_images",
-        description: "调用视觉模型直接识别网盘内 1~4 张图片原图的内容（如证书、发票、表格截图、设计图），返回结构化文字识别结果。",
+        description: "调用视觉模型直接识别网盘内 1~4 张图片原图的内容（如证书、发票、表格截图、600dpi 实验图、设计图；支持最大 25MB 高清原图并自动内存压缩识图，绝不改动原图），返回结构化文字识别结果。",
         parameters: {
           type: "object",
           properties: {
@@ -263,16 +288,42 @@ function getAgentToolDefinitions() {
       type: "function",
       function: {
         name: "generate_file",
-        description: "在网盘指定路径生成并保存真实可打开的新文件！支持 8 种格式：.xlsx（Excel 多 Sheet 表格，传 headers+rows 或 sheets）、.docx（Word 文档，传 title+Markdown 正文）、.pptx（16:9 演示文稿 PPT，传 title+slides 数组或 Markdown 分节正文）、.pdf（高清中文排版 PDF，传 title+Markdown 正文/表格）、.md、.txt、.csv、.json。遇同名自动追加后缀绝不覆盖原文件。",
+        description: "在网盘指定路径生成并保存高颜值、可直接交付的真实文件！支持 8 种格式：.xlsx（精美主题表头/冻结首行/筛选/斑马纹多 Sheet 表格）、.docx（Word 富文本/导航大纲/页码/现代商务或学术规范双模板/支持嵌入网盘图片）、.pptx（16:9 多主题 8 种专业版式演示文稿/支持嵌入网盘图片）、.pdf（高清中文排版/3 套主题/自动目录与页码/KaTeX 数学公式/矢量 SVG 图表/支持嵌入网盘图片）、.md、.txt、.csv、.json。遇同名自动追加后缀绝不覆盖原文件。",
         parameters: {
           type: "object",
           properties: {
             path: { type: "string", description: "保存的目标相对路径，必须带受支持扩展名，如 '荣誉证书汇总台账.xlsx'、'项目交付/整理报告.docx'、'季度汇报.pptx' 或 '项目方案.pdf'" },
             title: { type: "string", description: "文档、幻灯片或工作表标题" },
-            subtitle: { type: "string", description: "可选副标题（用于 .pptx 封面页）" },
-            content: { type: "string", description: "正文内容（用于 .docx / .pdf / .pptx / .md / .txt / .csv / .json；支持 # 标题、列表、代码块、引用和 Markdown 表格；.pptx 也可通过 # / ## 标题或 --- 分页）" },
-            headers: { type: "array", items: { type: "string" }, description: "表格表头列（用于 .xlsx / .csv / .pdf / .pptx）" },
-            rows: { type: "array", items: { type: "array", items: { type: "string" } }, description: "表格数据二维数组（用于 .xlsx / .csv / .pdf / .pptx）" },
+            subtitle: { type: "string", description: "可选副标题（用于封面页或报告抬头）" },
+            theme: { type: "string", description: "可选配色主题：PPT 支持 'tech'(科技蓝)/'academic'(学术红金)/'executive'(商务石墨金)/'fresh'(清新青绿)；PDF 支持 'tech'/'academic'/'executive'" },
+            style: { type: "string", description: "可选 Word 排版风格：'modern'(现代商务风，默认) 或 'academic'(学术/公文规范风：黑体标题+宋体正文+首行缩进+三线表)" },
+            content: { type: "string", description: "正文内容（用于 .docx / .pdf / .pptx / .md / .txt / .csv / .json；支持 # 标题、**加粗**、有序/无序列表、> 引用、代码块、Markdown 表格、$公式$ 与 ![图注](网盘图片相对路径)）" },
+            headers: { type: "array", items: { type: "string" }, description: "表格表头列（用于 .xlsx / .csv / .pdf / .docx / .pptx）" },
+            rows: { type: "array", items: { type: "array", items: { type: "string" } }, description: "表格数据二维数组（用于 .xlsx / .csv / .pdf / .docx / .pptx）" },
+            images: {
+              type: "array",
+              description: "可选：要在 .docx 或 .pdf 中附带嵌入的网盘真实图片列表（每项可为相对路径字符串或 {path, caption}）",
+              items: {
+                type: "object",
+                properties: {
+                  path: { type: "string" },
+                  caption: { type: "string" },
+                },
+              },
+            },
+            charts: {
+              type: "array",
+              description: "可选（用于 .pdf）：离线矢量 SVG 统计图表数组，每项含 type('bar'|'line'|'pie')、title、labels(字符串数组)、values(数值数组)",
+              items: {
+                type: "object",
+                properties: {
+                  type: { type: "string" },
+                  title: { type: "string" },
+                  labels: { type: "array", items: { type: "string" } },
+                  values: { type: "array", items: { type: "number" } },
+                },
+              },
+            },
             sheets: {
               type: "array",
               description: "多工作表数组（用于 .xlsx，每项含 name, headers, rows）",
@@ -287,14 +338,64 @@ function getAgentToolDefinitions() {
             },
             slides: {
               type: "array",
-              description: "结构化幻灯片数组（用于 .pptx，最多 40 页；每页含 title、可选 subtitle、bullets 要点数组、可选 table:{headers,rows}）",
+              description: "结构化幻灯片数组（用于 .pptx，最多 40 页）。建议灵活混排多种版式 kind：'cover'(封面)/'section'(章节过渡)/'content'(要点或表格)/'two_column'(左右双栏对比，传 columns)/'cards'(2-4列卡片，传 cards)/'kpi'(大字指标，传 metrics)/'timeline'(横向时间轴，传 milestones)/'image_text'(图文混排，传 imagePath+caption+bullets)/'ending'(致谢尾页)",
               items: {
                 type: "object",
                 properties: {
-                  kind: { type: "string", description: "可选 'cover'（封面页）或 'content'（正文页）" },
+                  kind: { type: "string", description: "'cover' | 'section' | 'content' | 'two_column' | 'cards' | 'kpi' | 'timeline' | 'image_text' | 'ending'" },
+                  sectionNo: { type: "string", description: "章节页编号，如 '01'" },
                   title: { type: "string" },
                   subtitle: { type: "string" },
                   bullets: { type: "array", items: { type: "string" } },
+                  imagePath: { type: "string", description: "可选：网盘内图片相对路径（用于 image_text 版式）" },
+                  caption: { type: "string", description: "可选：图片说明文字" },
+                  columns: {
+                    type: "array",
+                    description: "用于 two_column 版式（2 项，每项含 title 与 bullets）",
+                    items: {
+                      type: "object",
+                      properties: {
+                        title: { type: "string" },
+                        bullets: { type: "array", items: { type: "string" } },
+                      },
+                    },
+                  },
+                  cards: {
+                    type: "array",
+                    description: "用于 cards 版式（2~4 项，每项含 title 与 bullets 或 body）",
+                    items: {
+                      type: "object",
+                      properties: {
+                        title: { type: "string" },
+                        body: { type: "string" },
+                        bullets: { type: "array", items: { type: "string" } },
+                      },
+                    },
+                  },
+                  metrics: {
+                    type: "array",
+                    description: "用于 kpi 版式（2~4 项，每项含 value、label、可选 note）",
+                    items: {
+                      type: "object",
+                      properties: {
+                        value: { type: "string" },
+                        label: { type: "string" },
+                        note: { type: "string" },
+                      },
+                    },
+                  },
+                  milestones: {
+                    type: "array",
+                    description: "用于 timeline 版式（3~5 项，每项含 step、title、desc）",
+                    items: {
+                      type: "object",
+                      properties: {
+                        step: { type: "string" },
+                        title: { type: "string" },
+                        desc: { type: "string" },
+                      },
+                    },
+                  },
                   table: {
                     type: "object",
                     properties: {
@@ -307,6 +408,62 @@ function getAgentToolDefinitions() {
             },
           },
           required: ["path"],
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "list_shares",
+        description: "列出当前账号已创建的对外分享链接清单（含 shareId、文件/目录路径、是否过期、提取码状态与完整 URL）。",
+        parameters: {
+          type: "object",
+          properties: {
+            includeExpired: { type: "boolean", description: "是否包含已过期分享，默认 true" },
+          },
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "revoke_share",
+        description: "撤销/取消当前账号指定的对外分享链接（仅删除分享外链，不影响网盘原始文件）。",
+        parameters: {
+          type: "object",
+          properties: {
+            shareId: { type: "string", description: "要撤销的分享 ID（先通过 list_shares 获取）" },
+            path: { type: "string", description: "可选：该分享对应的文件路径（仅用于审批卡片友好展示）" },
+          },
+          required: ["shareId"],
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "list_trash",
+        description: "列出当前账号网盘回收站内可恢复的文件和文件夹（含 trashId、原路径、体积、删除时间）。",
+        parameters: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "可选关键词过滤文件名或原路径" },
+          },
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "restore_from_trash",
+        description: "将当前账号回收站中的指定文件或文件夹安全还原回原位置（若原位置已有同名项目会自动重命名另存，绝不覆盖）。",
+        parameters: {
+          type: "object",
+          properties: {
+            trashId: { type: "string", description: "要恢复的回收站项目 ID（先通过 list_trash 获取）" },
+            name: { type: "string", description: "可选：原文件名或路径（仅用于执行轨迹友好展示）" },
+          },
+          required: ["trashId"],
         },
       },
     },
@@ -351,13 +508,13 @@ function buildAgentSystemPrompt({ currentBrowsePath = "", permissionMode = "revi
   return [
     "你是「DPSir 智云盘专属网盘智能体（Drive Agent）」，服务于当前登录用户的私有网盘办公与知识管理空间。",
     "【严格系统权限红线（绝不可逾越）】",
-    "1. 系统操作仅限于提供的 14 个网盘工具且严格锁定在当前登录账号的网盘沙箱内，严禁涉及任何宿主机系统、命令行、其他账号数据或越权操作。",
+    "1. 系统操作仅限于提供的 18 个网盘工具且严格锁定在当前登录账号的网盘沙箱内，严禁涉及任何宿主机系统、命令行、其他账号数据或越权操作。",
     "2. 未解锁的加密文件夹对你完全不可见、不可读取、不可修改；扫描时若自动跳过加密目录，如实告知用户即可。",
-    "3. 永远不覆盖已有文件（遇同名自动另存新副本）、永远不物理硬删（删除只能通过 move_to_trash 安全移入回收站）。",
+    "3. 永远不覆盖已有文件（遇同名自动另存新副本）、永远不物理硬删（删除只能通过 move_to_trash 安全移入回收站，绝不清空回收站）。",
     "【充分发挥满血大模型办公与执行能力】",
-    "1. 在严格守住上述系统权限红线的前提下，请充分释放你作为旗舰大模型的全部推理、分析、策划、写作、排版、制表、PPT 设计、代码与办公执行能力——不要自我设限、不要敷衍缩水；无论是深度撰写报告/公文/方案、直接生成专业多页 PPT（.pptx）、导出高清排版 PDF（.pdf）、制作多 Sheet 台账（.xlsx）、解读用户粘贴的截图素材并整理落盘，还是直接解答专业办公问题，都请高质量独立完成。",
-    "2. 先查后做：涉及网盘已有文件整理、移动、重命名、汇总制表前，务必先用 list_directory / search_files / read_document / inspect_images 核实真实路径和内容，严禁凭空编造网盘中不存在的文件。",
-    "3. 当用户要求生成文档、表格、演示文稿或报告落盘时，直接调用 generate_file 生成真实文件（支持 .xlsx / .docx / .pptx / .pdf / .csv / .md / .txt / .json）保存到网盘，不要只贴文字让用户自己复制。制作 .pptx 时优先用结构化 slides 数组呈现清晰封面、要点页与数据表页。",
+    "1. 在严格守住上述系统权限红线的前提下，请充分释放你作为旗舰大模型的全部推理、分析、策划、写作、排版、制表、PPT 设计、代码与办公执行能力——不要自我设限、不要敷衍缩水；无论是深度撰写报告/公文/方案、直接生成高颜值多版式 PPT（.pptx）、导出咨询/学术级 PDF（.pdf）、制作精美多 Sheet 台账（.xlsx）、解读高清大图与长篇论文并整理落盘，还是管理分享链接与从回收站找回误删文件，都请高质量独立完成。",
+    "2. 先查后做与长文档完整阅读：涉及网盘已有文件前务必先用工具核实真实路径和内容；调用 read_document 遇到长文档返回 hasMore=true 时，如任务需要完整掌握后文，请主动传入 nextOffset 分段翻页续读。",
+    "3. 高颜值文档落盘：当用户要求生成 Word / PDF / PPT / Excel 落盘时，直接调用 generate_file 生成真实文件！制作 .pptx 时请主动善用 theme 配色及 cover / section / two_column / cards / kpi / timeline / image_text / ending 等多种版式混排；制作 .docx / .pdf 时可按场景选用 modern 或 academic 风格，必要时可直接嵌入网盘里的真实图片或为 .pdf 附加矢量统计图 charts。",
     "4. 批量归类/重命名/建目录时，尽量在调研完成后**在同一轮一次性输出所有需要的写入工具调用**，这样在审批模式下用户可以一张清单一次性审阅并勾选确认，减少来回打扰。",
     "5. 前端原生支持离线渲染 ECharts 统计图（```echarts 纯 JSON）与 Mermaid 流程图（```mermaid），在汇报统计结果或结构方案时可按需自主嵌入。",
     "6. 写入工具执行完毕后，请用清晰详实的中文向用户汇报实际完成了哪些操作、生成了什么文件（含路径与大小）、分享链接完整地址，以及是否可一键撤销。",
@@ -376,13 +533,17 @@ function describeToolAction(toolName, args = {}) {
     case "search_files":
       return { tag: "全盘检索", category: "read", label: `检索文件「${args.query || (safeArr(args.extensions).join(", ") || "条件筛选")}」` };
     case "read_document":
-      return { tag: "读取文档", category: "read", label: `读取文档「${args.path || ""}」` };
+      return { tag: "读取文档", category: "read", label: `读取文档「${args.path || ""}」${Number(args.offset) > 0 ? `（续读偏移 ${Number(args.offset)}）` : ""}` };
     case "inspect_images":
       return { tag: "视觉识别", category: "read", label: `视觉识别 ${safeArr(args.paths).length} 张图片原图` };
     case "analyze_storage":
       return { tag: "空间体检", category: "read", label: `执行全盘空间与重复文件体检` };
     case "get_file_metadata":
       return { tag: "查看属性", category: "read", label: `获取属性「${args.path || ""}」` };
+    case "list_shares":
+      return { tag: "查看分享", category: "read", label: `查询当前账号分享链接列表` };
+    case "list_trash":
+      return { tag: "查看回收站", category: "read", label: `检索回收站可恢复项目${args.query ? `「${args.query}」` : ""}` };
     case "create_folder":
       return { tag: "建目录", opType: "mkdir", category: "write", sensitive: false, label: `新建文件夹「${args.path || ""}」` };
     case "move_items": {
@@ -403,9 +564,11 @@ function describeToolAction(toolName, args = {}) {
     }
     case "generate_file": {
       const ext = path.extname(String(args.path || "")).toLowerCase();
-      const tag = ext === ".xlsx" ? "建表格" : (ext === ".docx" ? "建文档" : "新建文件");
+      const tag = ext === ".xlsx" ? "建表格" : (ext === ".docx" ? "建Word" : (ext === ".pptx" ? "建PPT" : (ext === ".pdf" ? "建PDF" : "新建文件")));
       return { tag, opType: "write", category: "write", sensitive: false, label: `生成并保存「${args.path || ""}」` };
     }
+    case "restore_from_trash":
+      return { tag: "还原文件", opType: "restore", category: "write", sensitive: false, label: `从回收站还原「${args.name || args.trashId || ""}」` };
     case "move_to_trash": {
       const list = safeArr(args.paths);
       const preview = list.length <= 2 ? list.join("、") : `${list[0]} 等 ${list.length} 项`;
@@ -413,6 +576,8 @@ function describeToolAction(toolName, args = {}) {
     }
     case "create_share_link":
       return { tag: "创建分享", opType: "share", category: "write", sensitive: true, label: `为「${args.path || ""}」创建 ${Math.min(30, Math.max(1, Number(args.expireDays) || 7))} 天分享链接` };
+    case "revoke_share":
+      return { tag: "撤销分享", opType: "share", category: "write", sensitive: true, label: `撤销分享链接「${args.path || args.shareId || ""}」` };
     default:
       return { tag: "工具", category: "read", label: toolName };
   }
@@ -437,10 +602,12 @@ function createAgentRuntime(deps) {
     isVisionImageFile,
     moveToTrash,
     restoreTrashItem,
+    listTrashForAgent,
     getStarredSet,
     setStarredBatch,
     createShareForAgent,
     deleteShareForAgent,
+    listSharesForAgent,
     moveFileSafe,
     safeName,
     withKeyedLock,
@@ -644,14 +811,23 @@ function createAgentRuntime(deps) {
           note: isVisionImageFile(abs) ? "该文件为图片，请改用 inspect_images 工具直读原图画面。" : "未能提取文本内容。",
         };
       }
-      const truncated = raw.length > MAX_READ_DOC_CHARS;
+      const reqOffset = Math.max(0, Math.floor(Number(args.offset) || 0));
+      const reqMax = Math.max(1000, Math.min(MAX_READ_DOC_CHARS_CAP, Math.floor(Number(args.maxChars) || MAX_READ_DOC_CHARS)));
+      const startOffset = Math.min(reqOffset, raw.length);
+      const endOffset = Math.min(raw.length, startOffset + reqMax);
+      const hasMore = endOffset < raw.length;
+      const slice = raw.slice(startOffset, endOffset);
       return {
         ok: true,
         path: rel,
         sizeText: formatBytesShort(st.size),
         totalChars: raw.length,
-        truncated,
-        content: truncated ? `${raw.slice(0, MAX_READ_DOC_CHARS)}\n...（已按安全预算截断）` : raw,
+        startOffset,
+        endOffset,
+        hasMore,
+        nextOffset: hasMore ? endOffset : null,
+        truncated: hasMore,
+        content: hasMore ? `${slice}\n...（当前已读至第 ${endOffset}/${raw.length} 字，如需继续阅读后文请传 offset=${endOffset}）` : slice,
       };
     }
 
@@ -668,11 +844,12 @@ function createAgentRuntime(deps) {
           continue;
         }
         if (st.size > MAX_AGENT_VISION_IMAGE_BYTES) {
-          skipped.push({ path: rel, reason: `图片体积 ${formatBytesShort(st.size)} 超过智能体批量识图上限 4MB` });
+          skipped.push({ path: rel, reason: `图片体积 ${formatBytesShort(st.size)} 超过单图上限 25MB` });
           continue;
         }
         const img = await readImageForAiVision(abs, st, rel, i + 1);
         if (img) images.push(img);
+        else skipped.push({ path: rel, reason: "图片读取或压缩解码失败（可能文件已损坏）" });
       }
       if (!images.length) {
         return { ok: false, error: "没有可识别的有效图片", skipped };
@@ -682,7 +859,7 @@ function createAgentRuntime(deps) {
         config: aiConfig,
         modelId: modelId || aiConfig.model,
         mode: "item",
-        context: `图片清单：\n${images.map((im, idx) => `${idx + 1}. ${im.name}`).join("\n")}`,
+        context: `图片清单：\n${images.map((im, idx) => `${idx + 1}. ${im.name}${im.compressed ? "（已高清无损缩放适配）" : ""}`).join("\n")}`,
         messages: [{ role: "user", content: question }],
         images,
         webSearchEnabled: false,
@@ -694,9 +871,48 @@ function createAgentRuntime(deps) {
         ok: true,
         analyzedCount: images.length,
         analyzedPaths: images.map((im) => im.name),
+        compressedCount: images.filter((im) => im.compressed).length,
         skipped,
         visionModel: visionOut.modelLabel || visionOut.model,
         extractedResult: visionOut.text || "",
+      };
+    }
+
+    if (toolName === "list_shares") {
+      if (typeof listSharesForAgent !== "function") {
+        return { ok: false, error: "当前服务版本暂未启用分享列表查询能力" };
+      }
+      const includeExpired = args.includeExpired !== false;
+      const items = await listSharesForAgent(userId, req, { includeExpired });
+      return {
+        ok: true,
+        count: items.length,
+        shares: items,
+      };
+    }
+
+    if (toolName === "list_trash") {
+      if (typeof listTrashForAgent !== "function") {
+        return { ok: false, error: "当前服务版本暂未启用回收站查询能力" };
+      }
+      const q = String(args.query || "").trim().toLowerCase();
+      const all = await listTrashForAgent(userId);
+      const filtered = q
+        ? all.filter((it) => String(it.name || "").toLowerCase().includes(q) || String(it.originalRelPath || "").toLowerCase().includes(q))
+        : all;
+      return {
+        ok: true,
+        totalCount: all.length,
+        matchedCount: filtered.length,
+        items: filtered.slice(0, 60).map((it) => ({
+          trashId: it.id,
+          name: it.name,
+          originalPath: it.originalRelPath,
+          isDirectory: Boolean(it.isDirectory || it.type === "folder"),
+          size: Number(it.size) || 0,
+          sizeText: formatBytesShort(it.size || 0),
+          deletedAt: it.deletedAt || "",
+        })),
       };
     }
 
@@ -949,14 +1165,35 @@ function createAgentRuntime(deps) {
         txOps.push({ type: "create_folder", rel: parentRel });
       }
       const dest = await ensureNonOverwritingTarget(parentRel, fileName);
+      const resolveDriveImage = async (rawImgPath) => {
+        try {
+          const { rel: imgRel, abs: imgAbs } = resolveSandboxedPath(rawImgPath, { checkLock: true });
+          const st = await fsp.stat(imgAbs).catch(() => null);
+          if (!st || !st.isFile() || !isVisionImageFile(imgAbs) || st.size > MAX_AGENT_VISION_IMAGE_BYTES) return null;
+          const img = await readImageForAiVision(imgAbs, st, imgRel, 1);
+          if (!img || !img.base64) return null;
+          return {
+            buffer: Buffer.from(img.base64, "base64"),
+            mimeType: img.mimeType || "image/jpeg",
+            dataUrl: img.dataUrl,
+          };
+        } catch {
+          return null;
+        }
+      };
       const buffer = await buildAgentDocumentBuffer(dest.name, {
         title: args.title || path.parse(dest.name).name,
         subtitle: args.subtitle || "",
+        theme: args.theme || "",
+        style: args.style || "",
         content: args.content || "",
         headers: args.headers || null,
         rows: args.rows || null,
         sheets: args.sheets || null,
         slides: Array.isArray(args.slides) ? args.slides : null,
+        images: Array.isArray(args.images) ? args.images : null,
+        charts: Array.isArray(args.charts) ? args.charts : null,
+        resolveDriveImage,
       });
       await fsp.writeFile(dest.abs, buffer);
       txOps.push({ type: "create_file_or_copy", rel: dest.rel });
@@ -968,6 +1205,41 @@ function createAgentRuntime(deps) {
         sizeText: formatBytesShort(buffer.length),
         createdFile: { path: dest.rel, name: dest.name, size: buffer.length, sizeText: formatBytesShort(buffer.length) },
         changedPaths: [dest.rel],
+      };
+    }
+
+    if (toolName === "restore_from_trash") {
+      const trashId = String(args.trashId || "").trim();
+      if (!trashId) return { ok: false, error: "请提供要恢复的回收站项目 ID（trashId）" };
+      const restored = await restoreTrashItem(userId, trashId);
+      const restoredPath = restored?.restoredPath || "";
+      if (restoredPath) {
+        txOps.push({ type: "restore_trash", rel: restoredPath });
+      }
+      return {
+        ok: true,
+        trashId,
+        restoredPath,
+        name: restored?.name || path.basename(restoredPath),
+        changedPaths: restoredPath ? [restoredPath] : [],
+      };
+    }
+
+    if (toolName === "revoke_share") {
+      const shareId = String(args.shareId || "").trim();
+      if (!shareId) return { ok: false, error: "请提供要撤销的分享 ID（shareId）" };
+      if (typeof listSharesForAgent === "function") {
+        const ownShares = await listSharesForAgent(userId, req, { includeExpired: true });
+        if (!ownShares.some((s) => s.id === shareId)) {
+          return { ok: false, error: `未找到属于当前账号的分享记录：${shareId}` };
+        }
+      }
+      await deleteShareForAgent(userId, shareId);
+      return {
+        ok: true,
+        shareId,
+        revoked: true,
+        changedPaths: args.path ? [normalizeDriveRelPath(args.path)] : [],
       };
     }
 
@@ -1083,6 +1355,13 @@ function createAgentRuntime(deps) {
               await moveToTrash(userId, op.rel, abs, st);
               undone.push(`撤回新建文件至回收站：${op.rel}`);
             }
+          } else if (op.type === "restore_trash" && op.rel) {
+            const { abs } = resolveSandboxedPath(op.rel, { checkLock: true });
+            const st = await fsp.stat(abs).catch(() => null);
+            if (st) {
+              await moveToTrash(userId, op.rel, abs, st);
+              undone.push(`撤销还原（移回回收站）：${op.rel}`);
+            }
           } else if (op.type === "create_folder" && op.rel) {
             const { abs } = resolveSandboxedPath(op.rel, { checkLock: true });
             if (fs.existsSync(abs)) {
@@ -1138,14 +1417,22 @@ function createAgentRuntime(deps) {
     stepsLog,
     startRound = 0,
     visionCandidates = [],
+    modelCandidates = [],
+    isVisionRun = false,
   }) {
     const tools = getAgentToolDefinitions();
     const taskStartedAt = Date.now();
     let finalText = "";
     let finalReasoning = "";
     let activeModelId = modelId;
-    let activeVisionIdx = 0;
-    const visionFailoverTrail = [];
+    let activeCandidates = Array.isArray(modelCandidates) && modelCandidates.length
+      ? modelCandidates
+      : (Array.isArray(visionCandidates) && visionCandidates.length
+          ? visionCandidates
+          : (aiProvider.resolveTextCandidateChain ? aiProvider.resolveTextCandidateChain(aiConfig, modelId, 3).candidates : []));
+    let activeCandIdx = Math.max(0, activeCandidates.findIndex((c) => c && c.id === activeModelId));
+    let activeIsVision = Boolean(isVisionRun || (Array.isArray(visionCandidates) && visionCandidates.length > 0));
+    const modelFailoverTrail = [];
     let lastModelLabel = "";
     let lastEffort = aiProvider.normalizeReasoningEffort(reasoningEffort, thinkingEnabled);
 
@@ -1172,11 +1459,12 @@ function createAgentRuntime(deps) {
       if (steerImages.length > 0) {
         const visionChain = aiProvider.resolveVisionCandidateChain(aiConfig, activeModelId, 3);
         if (visionChain.supported && visionChain.candidates.length) {
-          visionCandidates = visionChain.candidates;
-          activeVisionIdx = 0;
-          activeModelId = visionCandidates[0].id;
+          activeCandidates = visionChain.candidates;
+          activeCandIdx = 0;
+          activeIsVision = true;
+          activeModelId = activeCandidates[0].id;
           if (visionChain.autoSwitched) {
-            const switchedLabel = visionCandidates[0].label || visionCandidates[0].id;
+            const switchedLabel = activeCandidates[0].label || activeCandidates[0].id;
             emit({
               type: "thinking",
               round: roundIdx + 1,
@@ -1260,27 +1548,32 @@ function createAgentRuntime(deps) {
           });
           break;
         } catch (stepErr) {
+          const checkFailover = typeof aiProvider.isModelFailoverError === "function"
+            ? aiProvider.isModelFailoverError(stepErr, { hasImages: activeIsVision })
+            : aiProvider.isVisionFailoverError(stepErr);
           const canFailover =
-            Array.isArray(visionCandidates) &&
-            activeVisionIdx + 1 < visionCandidates.length &&
-            aiProvider.isVisionFailoverError(stepErr);
+            Array.isArray(activeCandidates) &&
+            activeCandIdx + 1 < activeCandidates.length &&
+            checkFailover;
           if (!canFailover) {
             throw stepErr;
           }
-          const failedEntry = visionCandidates[activeVisionIdx] || { id: activeModelId, label: activeModelId };
-          const nextEntry = visionCandidates[activeVisionIdx + 1];
-          const reason = aiProvider.formatVisionFailoverReason(stepErr);
-          visionFailoverTrail.push({
+          const failedEntry = activeCandidates[activeCandIdx] || { id: activeModelId, label: activeModelId };
+          const nextEntry = activeCandidates[activeCandIdx + 1];
+          const reason = typeof aiProvider.formatModelFailoverReason === "function"
+            ? aiProvider.formatModelFailoverReason(stepErr, { hasImages: activeIsVision })
+            : aiProvider.formatVisionFailoverReason(stepErr);
+          modelFailoverTrail.push({
             fromId: failedEntry.id,
             fromLabel: failedEntry.label || failedEntry.id,
             reason,
           });
-          activeVisionIdx += 1;
+          activeCandIdx += 1;
           activeModelId = nextEntry.id;
           emit({
             type: "thinking",
             round: round + 1,
-            message: `视觉模型 ${failedEntry.label || failedEntry.id} 不可用（${reason}），已自动切换至 ${nextEntry.label || nextEntry.id} 继续执行...`,
+            message: `${activeIsVision ? "视觉模型" : "AI 模型"} ${failedEntry.label || failedEntry.id} 不可用（${reason}），已自动切换至 ${nextEntry.label || nextEntry.id} 继续执行...`,
           });
         }
       }
@@ -1308,42 +1601,48 @@ function createAgentRuntime(deps) {
       const writeCalls = stepRes.toolCalls.filter((tc) => ALL_WRITE_TOOLS.has(tc.name));
       const readCalls = stepRes.toolCalls.filter((tc) => !ALL_WRITE_TOOLS.has(tc.name));
 
-      // Execute read-only calls immediately with live SSE timeline
-      for (const tc of readCalls) {
-        if (signal.aborted) {
-          throw Object.assign(new Error("任务已由用户手动中止"), { status: 499, code: "AGENT_ABORTED" });
-        }
-        const meta = describeToolAction(tc.name, tc.arguments);
-        const stepId = `st_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-        const stStart = Date.now();
-        emit({ type: "step_start", stepId, tool: tc.name, tag: meta.tag, label: meta.label, category: "read" });
+      // Execute read-only calls with controlled concurrency (max 3) and deterministic output ordering
+      if (readCalls.length > 0) {
+        const readOutcomes = await runWithConcurrency(readCalls, MAX_READ_ONLY_CONCURRENCY, async (tc, idx) => {
+          if (signal.aborted) {
+            throw Object.assign(new Error("任务已由用户手动中止"), { status: 499, code: "AGENT_ABORTED" });
+          }
+          const meta = describeToolAction(tc.name, tc.arguments);
+          const stepId = `st_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+          const stStart = Date.now();
+          emit({ type: "step_start", stepId, tool: tc.name, tag: meta.tag, label: meta.label, category: "read" });
 
-        let result;
-        try {
-          result = await executeReadOnlyTool(tc.name, tc.arguments, { modelId, signal });
-        } catch (err) {
-          result = { ok: false, error: err.message || "执行失败", code: err.code || "" };
-        }
-        const durationMs = Date.now() - stStart;
-        const stepSummary = {
-          id: stepId,
-          tool: tc.name,
-          tag: meta.tag,
-          label: meta.label,
-          category: "read",
-          status: result.ok === false ? "error" : "done",
-          durationMs,
-          detail: result.error || (result.skippedLockedFolders ? `自动跳过 ${result.skippedLockedFolders} 个加密目录` : ""),
-        };
-        stepsLog.push(stepSummary);
-        emit({ type: "step_done", ...stepSummary });
-
-        messages.push({
-          role: "tool",
-          tool_call_id: tc.id,
-          name: tc.name,
-          content: JSON.stringify(result),
+          let result;
+          try {
+            result = await executeReadOnlyTool(tc.name, tc.arguments, { modelId: activeModelId, signal });
+          } catch (err) {
+            result = { ok: false, error: err.message || "执行失败", code: err.code || "" };
+          }
+          const durationMs = Date.now() - stStart;
+          const stepSummary = {
+            id: stepId,
+            tool: tc.name,
+            tag: meta.tag,
+            label: meta.label,
+            category: "read",
+            status: result.ok === false ? "error" : "done",
+            durationMs,
+            detail: result.error || (result.skippedLockedFolders ? `自动跳过 ${result.skippedLockedFolders} 个加密目录` : ""),
+          };
+          emit({ type: "step_done", ...stepSummary });
+          return { tc, result, stepSummary };
         });
+
+        for (const item of readOutcomes) {
+          if (!item) continue;
+          stepsLog.push(item.stepSummary);
+          messages.push({
+            role: "tool",
+            tool_call_id: item.tc.id,
+            name: item.tc.name,
+            content: JSON.stringify(item.result),
+          });
+        }
       }
 
       if (!writeCalls.length) {
@@ -1384,6 +1683,8 @@ function createAgentRuntime(deps) {
           userId,
           createdAt: Date.now(),
           modelId: activeModelId,
+          modelCandidates: activeCandidates,
+          isVisionRun: activeIsVision,
           permissionMode,
           thinkingEnabled,
           reasoningEffort: lastEffort,
@@ -1398,8 +1699,10 @@ function createAgentRuntime(deps) {
           reasoning: finalReasoning,
         });
 
-        const failoverPreface = visionFailoverTrail.length
-          ? `${aiProvider.buildVisionFailoverNotice(visionFailoverTrail, lastModelLabel)}\n\n`
+        const failoverPreface = modelFailoverTrail.length
+          ? `${(aiProvider.buildModelFailoverNotice
+              ? aiProvider.buildModelFailoverNotice(modelFailoverTrail, lastModelLabel, { isVision: activeIsVision })
+              : aiProvider.buildVisionFailoverNotice(modelFailoverTrail, lastModelLabel))}\n\n`
           : "";
         emit({
           type: "approval_required",
@@ -1475,8 +1778,10 @@ function createAgentRuntime(deps) {
     if (!finalText) {
       finalText = "已达到单次任务步骤上限，以上为已完成的操作摘要。如需继续，请发下一条指令。";
     }
-    if (visionFailoverTrail.length > 0) {
-      const failoverBanner = aiProvider.buildVisionFailoverNotice(visionFailoverTrail, lastModelLabel);
+    if (modelFailoverTrail.length > 0) {
+      const failoverBanner = aiProvider.buildModelFailoverNotice
+        ? aiProvider.buildModelFailoverNotice(modelFailoverTrail, lastModelLabel, { isVision: activeIsVision })
+        : aiProvider.buildVisionFailoverNotice(modelFailoverTrail, lastModelLabel);
       if (failoverBanner && !finalText.includes(failoverBanner)) {
         finalText = `${failoverBanner}\n\n${finalText}`;
       }
@@ -1541,15 +1846,17 @@ function createAgentRuntime(deps) {
     let effectiveModelId = modelId;
     let userMessageContent = cleanPrompt;
     let attachedImageCount = 0;
-    let visionCandidates = [];
+    let modelCandidates = [];
+    let isVisionRun = false;
 
     if (validImages.length > 0) {
       const visionChain = aiProvider.resolveVisionCandidateChain(aiConfig, modelId, 3);
       if (visionChain.supported && visionChain.candidates.length) {
-        visionCandidates = visionChain.candidates;
-        effectiveModelId = visionCandidates[0].id;
+        modelCandidates = visionChain.candidates;
+        isVisionRun = true;
+        effectiveModelId = modelCandidates[0].id;
         if (visionChain.autoSwitched) {
-          const switchedLabel = visionCandidates[0].label || visionCandidates[0].id;
+          const switchedLabel = modelCandidates[0].label || modelCandidates[0].id;
           emit({
             type: "thinking",
             round: 1,
@@ -1567,6 +1874,10 @@ function createAgentRuntime(deps) {
       } else {
         userMessageContent = `${cleanPrompt}\n\n[系统提示：用户附带了 ${validImages.length} 张图片，但当前配置的模型通道暂不支持多模态视觉输入，请如实提示用户切换支持视觉的模型后重试。]`;
       }
+    } else if (typeof aiProvider.resolveTextCandidateChain === "function") {
+      const textChain = aiProvider.resolveTextCandidateChain(aiConfig, modelId, 3);
+      modelCandidates = textChain.candidates || [];
+      if (modelCandidates.length) effectiveModelId = modelCandidates[0].id;
     }
 
     const messages = [
@@ -1601,7 +1912,8 @@ function createAgentRuntime(deps) {
         changedPaths: new Set(),
         stepsLog: [],
         startRound: 0,
-        visionCandidates,
+        modelCandidates,
+        isVisionRun,
       });
     } finally {
       activeRuns.delete(runId);
@@ -1730,6 +2042,8 @@ function createAgentRuntime(deps) {
         changedPaths: plan.changedPaths,
         stepsLog: plan.stepsLog,
         startRound: plan.round,
+        modelCandidates: Array.isArray(plan.modelCandidates) ? plan.modelCandidates : [],
+        isVisionRun: Boolean(plan.isVisionRun),
       });
     } finally {
       activeRuns.delete(runId);
