@@ -1421,13 +1421,14 @@ function createAgentRuntime(deps) {
 
     if (validImages.length > 0) {
       const visionChoice = aiProvider.resolveVisionModelChoice(aiConfig, modelId);
-      if (visionChoice.supported) {
-        if (visionChoice.fallback && visionChoice.modelId) {
-          effectiveModelId = visionChoice.modelId;
+      if (visionChoice.supported && visionChoice.entry?.id) {
+        if (visionChoice.autoSwitched) {
+          effectiveModelId = visionChoice.entry.id;
+          const switchedLabel = visionChoice.entry.label || visionChoice.entry.id;
           emit({
             type: "thinking",
             round: 1,
-            message: `检测到 ${validImages.length} 张附图，已自动协同视觉模型（${visionChoice.modelLabel || visionChoice.modelId}）精准读图与执行...`,
+            message: `检测到 ${validImages.length} 张附图（当前模型 ${visionChoice.originalLabel || "纯文本"} 不支持视觉），已自动协同视觉模型（${switchedLabel}）精准读图与执行...`,
           });
         }
         attachedImageCount = validImages.length;

@@ -2024,18 +2024,37 @@ function openAiImageLightbox(src, title = "图片预览") {
     overlay = document.createElement("div");
     overlay.id = "aiImageLightbox";
     overlay.className = "ai-image-lightbox";
-    overlay.innerHTML = `<div class="ai-image-lightbox-inner"><img alt="" /><button type="button" class="ai-image-lightbox-close" aria-label="关闭预览">×</button></div>`;
+    overlay.innerHTML = `
+      <div class="ai-image-lightbox-bar">
+        <span class="ai-image-lightbox-title"></span>
+        <button type="button" class="ai-image-lightbox-close" aria-label="关闭预览" title="关闭预览 (Esc)">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <div class="ai-image-lightbox-inner"><img alt="" /></div>`;
     overlay.addEventListener("click", (ev) => {
       if (ev.target === overlay || ev.target.closest(".ai-image-lightbox-close")) {
         overlay.classList.remove("is-open");
       }
     });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && overlay.classList.contains("is-open")) {
+        overlay.classList.remove("is-open");
+      }
+    });
     document.body.append(overlay);
   }
-  const img = overlay.querySelector("img");
+  const img = overlay.querySelector(".ai-image-lightbox-inner img");
+  const titleEl = overlay.querySelector(".ai-image-lightbox-title");
   if (img) {
     img.src = src;
     img.alt = title;
+  }
+  if (titleEl) {
+    titleEl.textContent = title || "图片预览";
   }
   overlay.classList.add("is-open");
 }
@@ -2067,7 +2086,7 @@ function renderAiComposerImages() {
     rmBtn.className = "ai-composer-thumb-remove";
     rmBtn.setAttribute("aria-label", "移除图片");
     rmBtn.title = "移除这张图片";
-    rmBtn.textContent = "×";
+    rmBtn.innerHTML = `<svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="4" x2="12" y2="12"></line><line x1="12" y1="4" x2="4" y2="12"></line></svg>`;
     rmBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       pendingAiComposerImages.splice(idx, 1);
