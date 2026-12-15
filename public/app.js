@@ -1260,6 +1260,7 @@ function syncGlobalGeneratingCompatFlags() {
 function abortAllActiveAiRuns() {
   for (const run of activeAiRuns.values()) {
     try {
+      run.discarded = true;
       clearAiPendingTimers(run.pendingMessage);
       if (run.pendingMessage) run.pendingMessage.pending = false;
       if (run.abortController) run.abortController.abort();
@@ -1496,6 +1497,7 @@ function resetAllAiStateForAccountSwitch({ skipArchive = false, clearLocalOwner 
   if (aiHistoryList) aiHistoryList.replaceChildren();
   if (aiPromptInput) aiPromptInput.value = "";
   abortAllActiveAiRuns();
+  window.AiCharts?.closeLightbox?.();
   if (typeof clearAiPromptQueue === "function") clearAiPromptQueue(null);
   if (aiPromptSendBtn) {
     aiPromptSendBtn.classList.remove("is-generating");
@@ -2089,12 +2091,14 @@ function startNewAiChat() {
   if (curKey) pendingAgentApprovalByKey.delete(curKey);
   const activeRun = curKey ? activeAiRuns.get(curKey) : null;
   if (activeRun) {
+    activeRun.discarded = true;
     if (activeRun.isAgent && window.DriveAgentUi?.isRunning?.()) {
       void window.DriveAgentUi.stopActiveRun();
     } else if (activeRun.abortController) {
       activeRun.abortController.abort();
     }
     clearAiPendingTimers(activeRun.pendingMessage);
+    if (activeRun.pendingMessage) activeRun.pendingMessage.pending = false;
     activeAiRuns.delete(curKey);
     syncGlobalGeneratingCompatFlags();
   }
@@ -2350,6 +2354,7 @@ function recallQueuedPromptToComposer(id, scopeKey = getActiveDrawerScopeKey()) 
   const idx = list.findIndex((item) => item.id === id);
   if (idx === -1) return;
   const [entry] = list.splice(idx, 1);
+  if (!list.length) pendingAiQueuesByKey.delete(scopeKey);
   renderAiQueuedBar();
   if (aiPromptInput) {
     const existing = aiPromptInput.value.trim();
@@ -2381,6 +2386,7 @@ async function interruptAndSendQueuedPrompt(id, scopeKey = getActiveDrawerScopeK
   const idx = list.findIndex((item) => item.id === id);
   if (idx === -1) return;
   const [entry] = list.splice(idx, 1);
+  if (!list.length) pendingAiQueuesByKey.delete(scopeKey);
   renderAiQueuedBar();
   if (isAiOrAgentRunning(scopeKey)) {
     aiInterruptSendByKey.set(scopeKey, entry);
@@ -2406,6 +2412,7 @@ async function steerQueuedAgentPromptNow(id, scopeKey = getActiveDrawerScopeKey(
   const steerRes = await window.DriveAgentUi.steerActiveRun({ prompt: entry.prompt, images: cleanAgentImages });
   if (steerRes?.accepted) {
     list.splice(idx, 1);
+    if (!list.length) pendingAiQueuesByKey.delete(scopeKey);
     renderAiQueuedBar();
     const lightAttachments = entry.images.map((im) => ({
       name: im.name,
@@ -4993,7 +5000,7 @@ async function executeAiChatTurn(prompt, pastedImages = []) {
   state.aiDrawer.messages.push(pendingMessage);
 
   const abortController = new AbortController();
-  activeAiRuns.set(turnKey, {
+  const runRecord = {
     key: turnKey,
     mode: turnMode,
     isAgent: false,
@@ -5001,7 +5008,9 @@ async function executeAiChatTurn(prompt, pastedImages = []) {
     epoch: turnEpoch,
     pendingMessage,
     abortController,
-  });
+    discarded: false,
+  };
+  activeAiRuns.set(turnKey, runRecord);
   aiStopSuppressedByKey.set(turnKey, false);
   syncGlobalGeneratingCompatFlags();
 
@@ -5036,7 +5045,7 @@ async function executeAiChatTurn(prompt, pastedImages = []) {
     });
     clearAiPendingTimers(pendingMessage);
     pendingMessage.pending = false;
-    if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+    if (runRecord.discarded || turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
     const completedMsg = {
       role: "assistant",
       text: response.text,
@@ -5068,7 +5077,7 @@ async function executeAiChatTurn(prompt, pastedImages = []) {
   } catch (error) {
     clearAiPendingTimers(pendingMessage);
     pendingMessage.pending = false;
-    if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+    if (runRecord.discarded || turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
     const errText = isAbortError(error) ? "已停止生成当前回答。" : (error.message || "AI 回复失败，请稍后再试。");
     const errMessage = {
       role: "assistant",
@@ -5244,7 +5253,7 @@ async function executeAgentModeTurn(prompt, pastedImages = []) {
     reasoningEffort: effort,
   };
   state.aiDrawer.messages.push(liveMsg);
-  activeAiRuns.set(turnKey, {
+  const runRecord = {
     key: turnKey,
     mode: "agent",
     isAgent: true,
@@ -5252,13 +5261,15 @@ async function executeAgentModeTurn(prompt, pastedImages = []) {
     epoch: turnEpoch,
     pendingMessage: liveMsg,
     abortController: null,
-  });
+    discarded: false,
+  };
+  activeAiRuns.set(turnKey, runRecord);
   aiStopSuppressedByKey.set(turnKey, false);
   syncGlobalGeneratingCompatFlags();
   renderAiMessages();
 
   const updateLive = (kind = "all") => {
-    if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+    if (runRecord.discarded || turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
     if (liveMsg.pendingApproval) {
       liveMsg.text = liveMsg.pendingApproval.preface || "已为您拟定以下网盘操作计划，请核对勾选后点击「同意执行」：";
     }
@@ -5287,7 +5298,7 @@ async function executeAgentModeTurn(prompt, pastedImages = []) {
       liveMsg,
       onLiveUpdate: updateLive,
       onApproval: (planEv) => {
-        if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+        if (runRecord.discarded || turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
         liveMsg.pending = false;
         liveMsg.pendingApproval = planEv;
         liveMsg.modelLabel = planEv.modelLabel || liveMsg.modelLabel;
@@ -5301,7 +5312,7 @@ async function executeAgentModeTurn(prompt, pastedImages = []) {
         }
       },
       onFinish: (doneEv) => {
-        if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+        if (runRecord.discarded || turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
         liveMsg.pending = false;
         pendingAgentApprovalByKey.delete(turnKey);
         const completed = {
@@ -5330,7 +5341,7 @@ async function executeAgentModeTurn(prompt, pastedImages = []) {
         }
       },
       onError: (err) => {
-        if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+        if (runRecord.discarded || turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
         liveMsg.pending = false;
         pendingAgentApprovalByKey.delete(turnKey);
         const friendly = friendlyErrorMessage(err, err?.message || "智能体执行失败，请稍后重试");
@@ -5382,7 +5393,7 @@ async function approveAgentPlanTurn(liveMsg, planId, selectedActionIds, reject =
   liveMsg.liveStreamTarget = "";
   liveMsg.livePhase = "tool";
   liveMsg.liveStatusText = reject ? "正在取消本次写入计划..." : "已获得授权，正在逐条安全执行网盘操作...";
-  activeAiRuns.set(turnKey, {
+  const runRecord = {
     key: turnKey,
     mode: "agent",
     isAgent: true,
@@ -5390,7 +5401,9 @@ async function approveAgentPlanTurn(liveMsg, planId, selectedActionIds, reject =
     epoch: turnEpoch,
     pendingMessage: liveMsg,
     abortController: null,
-  });
+    discarded: false,
+  };
+  activeAiRuns.set(turnKey, runRecord);
   syncGlobalGeneratingCompatFlags();
   if (state.aiDrawer.key === turnKey) {
     updateLiveAgentBubbleInPlace(liveMsg);
@@ -5402,13 +5415,13 @@ async function approveAgentPlanTurn(liveMsg, planId, selectedActionIds, reject =
       body: { planId, selectedActionIds, reject },
       liveMsg,
       onLiveUpdate: (kind = "all") => {
-        if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+        if (runRecord.discarded || turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
         if (state.aiDrawer.key === turnKey) {
           updateLiveAgentBubbleInPlace(liveMsg, kind);
         }
       },
       onApproval: (nextPlanEv) => {
-        if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+        if (runRecord.discarded || turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
         liveMsg.pending = false;
         liveMsg.pendingApproval = nextPlanEv;
         liveMsg.text = nextPlanEv.preface || "下一步涉及新的写入操作，请再次确认：";
@@ -5418,7 +5431,7 @@ async function approveAgentPlanTurn(liveMsg, planId, selectedActionIds, reject =
         }
       },
       onFinish: (doneEv) => {
-        if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+        if (runRecord.discarded || turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
         liveMsg.pending = false;
         pendingAgentApprovalByKey.delete(turnKey);
         const completed = {
@@ -5447,7 +5460,7 @@ async function approveAgentPlanTurn(liveMsg, planId, selectedActionIds, reject =
         }
       },
       onError: (err) => {
-        if (turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
+        if (runRecord.discarded || turnEpoch !== aiAccountEpoch || getAiSessionOwnerId() !== turnOwner) return;
         liveMsg.pending = false;
         pendingAgentApprovalByKey.delete(turnKey);
         const friendly = friendlyErrorMessage(err, err?.message || "审批执行失败");

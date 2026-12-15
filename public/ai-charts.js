@@ -4,14 +4,16 @@
   const ECHARTS_URL = "/vendor/echarts/echarts.min.js";
   const MERMAID_URL = "/vendor/mermaid/mermaid.min.js";
   const DPSIR_PALETTE = [
-    "#2563eb",
-    "#06b6d4",
-    "#10b981",
-    "#8b5cf6",
-    "#f59e0b",
-    "#ef4444",
-    "#0ea5e9",
-    "#14b8a6",
+    "#2563eb", // Flagship Blue
+    "#0d9488", // Editorial Teal
+    "#6366f1", // Refined Indigo
+    "#f59e0b", // Warm Amber
+    "#e11d48", // Coral Rose
+    "#0284c7", // Crisp Sky
+    "#8b5cf6", // Soft Violet
+    "#10b981", // Mint Emerald
+    "#ea580c", // Burnt Orange
+    "#475569", // Cool Slate
   ];
 
   let echartsLoadPromise = null;
@@ -21,6 +23,38 @@
 
   function isDarkTheme() {
     return document.documentElement.getAttribute("data-theme") === "dark";
+  }
+
+  function hexToRgba(hex, alpha = 1) {
+    const clean = String(hex || "").trim().replace(/^#/, "");
+    let r = 37, g = 99, b = 235;
+    if (clean.length === 3) {
+      r = parseInt(clean[0] + clean[0], 16);
+      g = parseInt(clean[1] + clean[1], 16);
+      b = parseInt(clean[2] + clean[2], 16);
+    } else if (clean.length === 6) {
+      r = parseInt(clean.slice(0, 2), 16);
+      g = parseInt(clean.slice(2, 4), 16);
+      b = parseInt(clean.slice(4, 6), 16);
+    }
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) {
+      return `rgba(37, 99, 235, ${alpha})`;
+    }
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  }
+
+  function makeLinearGradient(x, y, x2, y2, topColor, bottomColor) {
+    return {
+      type: "linear",
+      x,
+      y,
+      x2,
+      y2,
+      colorStops: [
+        { offset: 0, color: topColor },
+        { offset: 1, color: bottomColor },
+      ],
+    };
   }
 
   function loadScriptOnce(src, globalName) {
@@ -170,55 +204,131 @@
     return "";
   }
 
-  function normalizeAxisTheme(axis, textColor, lineColor, splitLineColor) {
+  function isHorizontalBarOption(option, seriesList) {
+    const hasBar = seriesList.some((s) => s && s.type === "bar");
+    if (!hasBar) return false;
+    const yAxes = Array.isArray(option.yAxis) ? option.yAxis : (option.yAxis ? [option.yAxis] : []);
+    const xAxes = Array.isArray(option.xAxis) ? option.xAxis : (option.xAxis ? [option.xAxis] : []);
+    const yIsCategory = yAxes.some((a) => a && (a.type === "category" || Array.isArray(a.data)));
+    const xIsValue = xAxes.every((a) => !a || a.type !== "category");
+    return yIsCategory && xIsValue;
+  }
+
+  function estimateEchartsHeight(option, isLightbox = false) {
+    if (isLightbox) return 0; // Lightbox fills container via CSS
+    const seriesList = Array.isArray(option.series) ? option.series : (option.series ? [option.series] : []);
+    if (isHorizontalBarOption(option, seriesList)) {
+      const yAxes = Array.isArray(option.yAxis) ? option.yAxis : [option.yAxis];
+      const count = Array.isArray(yAxes[0]?.data) ? yAxes[0].data.length : 0;
+      if (count >= 7) {
+        return Math.min(400, Math.max(290, count * 34 + 78));
+      }
+    }
+    const hasPie = seriesList.some((s) => s && s.type === "pie");
+    if (hasPie) return 300;
+    const hasRadar = seriesList.some((s) => s && s.type === "radar");
+    if (hasRadar) return 310;
+    return 288;
+  }
+
+  function normalizeAxisTheme(axis, textColor, lineColor, splitLineColor, isXAxis = false, isLightbox = false) {
     if (!axis) return axis;
     if (Array.isArray(axis)) {
-      return axis.map((a) => normalizeAxisTheme(a, textColor, lineColor, splitLineColor));
+      return axis.map((a) => normalizeAxisTheme(a, textColor, lineColor, splitLineColor, isXAxis, isLightbox));
     }
     if (typeof axis !== "object") return axis;
+
+    const rawLabel = axis.axisLabel && typeof axis.axisLabel === "object" ? axis.axisLabel : {};
+    const smartLabelPatch = {};
+    if (isXAxis && Array.isArray(axis.data) && axis.data.length > 0) {
+      const labels = axis.data.map((item) => (typeof item === "object" && item !== null ? String(item.value ?? "") : String(item ?? "")));
+      const maxLen = labels.reduce((m, s) => Math.max(m, s.length), 0);
+      const totalChars = labels.reduce((sum, s) => sum + s.length, 0);
+      if (rawLabel.rotate === undefined && !isLightbox) {
+        if ((labels.length >= 5 && maxLen >= 5) || labels.length >= 8 || totalChars > 34) {
+          smartLabelPatch.rotate = maxLen >= 8 ? 30 : 22;
+          smartLabelPatch.interval = 0;
+        }
+      }
+      if (rawLabel.formatter === undefined && maxLen > 10 && !isLightbox) {
+        smartLabelPatch.width = 76;
+        smartLabelPatch.overflow = "truncate";
+        smartLabelPatch.ellipsis = "…";
+      }
+    } else if (!isXAxis && Array.isArray(axis.data) && axis.data.length > 0) {
+      const labels = axis.data.map((item) => (typeof item === "object" && item !== null ? String(item.value ?? "") : String(item ?? "")));
+      const maxLen = labels.reduce((m, s) => Math.max(m, s.length), 0);
+      if (rawLabel.formatter === undefined && maxLen > 12 && !isLightbox) {
+        smartLabelPatch.width = 96;
+        smartLabelPatch.overflow = "truncate";
+        smartLabelPatch.ellipsis = "…";
+      }
+    }
+
+    const isCategory = axis.type === "category" || Array.isArray(axis.data);
     return {
       ...axis,
       axisLabel: {
         color: textColor,
-        fontSize: 11.5,
-        ...(axis.axisLabel || {}),
+        fontSize: isLightbox ? 12.5 : 11.5,
+        margin: 10,
+        hideOverlap: true,
+        ...smartLabelPatch,
+        ...rawLabel,
+      },
+      axisTick: {
+        show: false,
+        ...(axis.axisTick || {}),
       },
       axisLine: {
-        lineStyle: { color: lineColor },
+        show: isCategory,
         ...(axis.axisLine || {}),
+        lineStyle: {
+          color: lineColor,
+          width: 1,
+          ...(axis.axisLine?.lineStyle || {}),
+        },
       },
       splitLine: {
-        lineStyle: { color: splitLineColor, type: "dashed" },
+        show: !isCategory,
         ...(axis.splitLine || {}),
+        lineStyle: {
+          color: splitLineColor,
+          type: "dashed",
+          width: 1,
+          ...(axis.splitLine?.lineStyle || {}),
+        },
       },
       nameTextStyle: {
         color: textColor,
-        fontSize: 11.5,
+        fontSize: isLightbox ? 12 : 11.5,
         ...(axis.nameTextStyle || {}),
       },
     };
   }
 
-  function applyThemeToEchartsOption(rawOption, dark) {
+  function applyThemeToEchartsOption(rawOption, dark, { isLightbox = false } = {}) {
     const option = JSON.parse(JSON.stringify(rawOption));
+    const cardBg = dark ? "#171a21" : "#ffffff";
     const textColor = dark ? "#cbd5e1" : "#475569";
-    const strongColor = dark ? "#f1f5f9" : "#1e293b";
+    const strongColor = dark ? "#f8fafc" : "#0f172a";
     const lineColor = dark ? "rgba(255,255,255,0.16)" : "#cbd5e1";
-    const splitLineColor = dark ? "rgba(255,255,255,0.08)" : "#e8eef7";
+    const splitLineColor = dark ? "rgba(255,255,255,0.08)" : "#e9eff8";
     const tooltipBg = dark ? "rgba(15, 23, 42, 0.94)" : "rgba(255, 255, 255, 0.96)";
-    const tooltipBorder = dark ? "rgba(56, 189, 248, 0.3)" : "#d8e5f4";
+    const tooltipBorder = dark ? "rgba(96, 165, 250, 0.28)" : "rgba(37, 99, 235, 0.16)";
+    const palette = Array.isArray(option.color) && option.color.length ? option.color : DPSIR_PALETTE;
 
     option.backgroundColor = "transparent";
-    if (!Array.isArray(option.color) || !option.color.length) {
-      option.color = DPSIR_PALETTE;
-    }
+    option.color = palette;
+    option.animationDuration = option.animationDuration ?? 620;
+    option.animationEasing = option.animationEasing || "cubicOut";
     option.textStyle = {
       fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
       color: textColor,
       ...(option.textStyle || {}),
     };
 
-    // Header already displays the main title; keep subtext if any, otherwise hide duplicate title
+    // Header already displays the main title; keep subtext hidden to avoid double titles
     if (option.title) {
       if (Array.isArray(option.title)) {
         option.title = option.title.map((t) => ({ ...t, show: false }));
@@ -229,84 +339,277 @@
 
     const seriesList = Array.isArray(option.series) ? option.series : (option.series ? [option.series] : []);
     const hasPieOrRadar = seriesList.some((s) => s && (s.type === "pie" || s.type === "radar" || s.type === "funnel" || s.type === "gauge"));
+    const hasBar = seriesList.some((s) => s && s.type === "bar");
+    const hasLine = seriesList.some((s) => s && s.type === "line");
+    const isHorizontalBar = isHorizontalBarOption(option, seriesList);
 
+    const rawTooltip = option.tooltip && typeof option.tooltip === "object" ? option.tooltip : {};
     option.tooltip = {
       trigger: hasPieOrRadar ? "item" : "axis",
       confine: true,
+      padding: [8, 12],
+      borderRadius: 10,
       backgroundColor: tooltipBg,
       borderColor: tooltipBorder,
       borderWidth: 1,
-      textStyle: { color: strongColor, fontSize: 12.5 },
-      ...(option.tooltip || {}),
+      extraCssText: dark
+        ? "box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45); backdrop-filter: blur(8px);"
+        : "box-shadow: 0 10px 26px rgba(15, 23, 42, 0.12); backdrop-filter: blur(8px);",
+      ...rawTooltip,
+      axisPointer: rawTooltip.axisPointer || (hasBar && !hasLine
+        ? { type: "shadow", shadowStyle: { color: dark ? "rgba(148,163,184,0.08)" : "rgba(37,99,235,0.06)" } }
+        : { type: "line", lineStyle: { color: dark ? "rgba(96,165,250,0.45)" : "rgba(37,99,235,0.35)", type: "dashed", width: 1.2 } }),
+      textStyle: {
+        color: strongColor,
+        fontSize: isLightbox ? 13 : 12.2,
+        ...(rawTooltip.textStyle || {}),
+      },
+    };
+
+    // Estimate legend item count to enable clean scroll mode automatically
+    let legendItemCount = seriesList.length;
+    if (hasPieOrRadar) {
+      const pieSeries = seriesList.find((s) => s && (s.type === "pie" || s.type === "funnel"));
+      if (pieSeries && Array.isArray(pieSeries.data)) legendItemCount = pieSeries.data.length;
+    }
+
+    const styleLegend = (lg = {}) => {
+      const needsScroll = legendItemCount > 5 || (Array.isArray(lg.data) && lg.data.length > 5);
+      return {
+        type: needsScroll ? "scroll" : "plain",
+        top: 2,
+        left: "center",
+        itemWidth: 11,
+        itemHeight: 8,
+        itemGap: 12,
+        icon: "roundRect",
+        pageIconSize: 11,
+        pageIconColor: dark ? "#93c5fd" : "#2563eb",
+        pageIconInactiveColor: dark ? "#475569" : "#cbd5e1",
+        pageTextStyle: { color: textColor, fontSize: 11 },
+        ...lg,
+        textStyle: {
+          color: textColor,
+          fontSize: isLightbox ? 12.5 : 11.5,
+          ...(lg?.textStyle || {}),
+        },
+      };
     };
 
     if (option.legend) {
-      const styleLegend = (lg) => ({
-        top: 2,
-        left: "center",
-        itemWidth: 12,
-        itemHeight: 8,
-        textStyle: { color: textColor, fontSize: 11.5, ...(lg?.textStyle || {}) },
-        ...lg,
-      });
       option.legend = Array.isArray(option.legend) ? option.legend.map(styleLegend) : styleLegend(option.legend);
     } else if (seriesList.length > 1 || hasPieOrRadar) {
-      option.legend = {
-        top: 2,
-        left: "center",
-        itemWidth: 12,
-        itemHeight: 8,
-        textStyle: { color: textColor, fontSize: 11.5 },
-      };
+      option.legend = styleLegend({});
     }
 
     if (option.xAxis) {
-      option.xAxis = normalizeAxisTheme(option.xAxis, textColor, lineColor, splitLineColor);
+      option.xAxis = normalizeAxisTheme(option.xAxis, textColor, lineColor, splitLineColor, true, isLightbox);
     }
     if (option.yAxis) {
-      option.yAxis = normalizeAxisTheme(option.yAxis, textColor, lineColor, splitLineColor);
+      option.yAxis = normalizeAxisTheme(option.yAxis, textColor, lineColor, splitLineColor, false, isLightbox);
     }
+
     if (!hasPieOrRadar && (option.xAxis || option.yAxis)) {
+      const xAxes = Array.isArray(option.xAxis) ? option.xAxis : [option.xAxis];
+      const hasRotatedX = xAxes.some((a) => a && Number(a.axisLabel?.rotate || 0) !== 0);
+      const hasLegend = Boolean(option.legend && option.legend.show !== false);
+      const rawGrid = option.grid && typeof option.grid === "object" ? option.grid : {};
       option.grid = {
-        left: 16,
-        right: 18,
-        top: 38,
-        bottom: 16,
+        left: isLightbox ? 24 : 14,
+        right: isLightbox ? 28 : 18,
+        top: hasLegend ? (isLightbox ? 48 : 42) : (isLightbox ? 30 : 24),
+        bottom: hasRotatedX ? (isLightbox ? 28 : 18) : (isLightbox ? 24 : 14),
         containLabel: true,
-        ...(option.grid || {}),
+        ...rawGrid,
       };
     }
+
     if (option.radar) {
-      const styleRadar = (r) => ({
+      const styleRadar = (r = {}) => ({
         center: ["50%", "55%"],
-        radius: "62%",
-        axisName: { color: textColor, fontSize: 11.5, ...(r?.axisName || {}) },
-        splitLine: { lineStyle: { color: splitLineColor }, ...(r?.splitLine || {}) },
-        splitArea: { areaStyle: { color: dark ? ["rgba(255,255,255,0.02)", "rgba(255,255,255,0.04)"] : ["rgba(37,99,235,0.02)", "rgba(255,255,255,0.6)"] }, ...(r?.splitArea || {}) },
-        axisLine: { lineStyle: { color: lineColor }, ...(r?.axisLine || {}) },
+        radius: isLightbox ? "66%" : "60%",
+        splitNumber: 4,
         ...r,
+        axisName: {
+          color: textColor,
+          fontSize: isLightbox ? 12.5 : 11.5,
+          ...(r?.axisName || {}),
+        },
+        splitLine: {
+          ...(r?.splitLine || {}),
+          lineStyle: { color: splitLineColor, ...(r?.splitLine?.lineStyle || {}) },
+        },
+        splitArea: {
+          ...(r?.splitArea || {}),
+          areaStyle: {
+            color: dark
+              ? ["rgba(255,255,255,0.015)", "rgba(255,255,255,0.04)"]
+              : ["rgba(37,99,235,0.025)", "rgba(255,255,255,0.75)"],
+            ...(r?.splitArea?.areaStyle || {}),
+          },
+        },
+        axisLine: {
+          ...(r?.axisLine || {}),
+          lineStyle: { color: lineColor, ...(r?.axisLine?.lineStyle || {}) },
+        },
       });
       option.radar = Array.isArray(option.radar) ? option.radar.map(styleRadar) : styleRadar(option.radar);
     }
 
+    const lineSeriesCount = seriesList.filter((s) => s && s.type === "line").length;
+    const barSeriesCount = seriesList.filter((s) => s && s.type === "bar").length;
+
     if (Array.isArray(option.series)) {
-      option.series = option.series.map((s) => {
+      option.series = option.series.map((s, idx) => {
         if (!s || typeof s !== "object") return s;
+        const baseHex = typeof s.itemStyle?.color === "string" && s.itemStyle.color.startsWith("#")
+          ? s.itemStyle.color
+          : palette[idx % palette.length];
+
         if (s.type === "bar") {
+          const dataLen = Array.isArray(s.data) ? s.data.length : 0;
+          const autoRadius = isHorizontalBar ? [0, 7, 7, 0] : [7, 7, 0, 0];
+          const hasCustomColor = Boolean(s.itemStyle?.color) || (Array.isArray(s.data) && s.data.some((d) => d && typeof d === "object" && d.itemStyle?.color));
+          const gradColor = hasCustomColor
+            ? s.itemStyle?.color
+            : (isHorizontalBar
+              ? makeLinearGradient(0, 0, 1, 0, hexToRgba(baseHex, 0.72), hexToRgba(baseHex, 0.98))
+              : makeLinearGradient(0, 0, 0, 1, hexToRgba(baseHex, 0.98), hexToRgba(baseHex, 0.72)));
+          const showAutoLabel = s.label?.show !== false && barSeriesCount <= 2 && dataLen > 0 && dataLen <= 10 && !s.stack;
           return {
-            barMaxWidth: 42,
-            itemStyle: { borderRadius: [5, 5, 0, 0], ...(s.itemStyle || {}) },
+            barMaxWidth: isHorizontalBar ? 26 : 38,
+            barGap: "24%",
             ...s,
+            itemStyle: {
+              borderRadius: autoRadius,
+              ...(gradColor ? { color: gradColor } : {}),
+              ...(s.itemStyle || {}),
+            },
+            label: showAutoLabel
+              ? {
+                  show: true,
+                  position: isHorizontalBar ? "right" : "top",
+                  color: textColor,
+                  fontSize: isLightbox ? 12 : 11,
+                  fontWeight: 600,
+                  distance: 5,
+                  ...(s.label || {}),
+                }
+              : s.label,
+            emphasis: {
+              focus: "series",
+              ...(s.emphasis || {}),
+              itemStyle: {
+                shadowBlur: 12,
+                shadowColor: hexToRgba(baseHex, 0.32),
+                ...(s.emphasis?.itemStyle || {}),
+              },
+            },
           };
         }
+
+        if (s.type === "line") {
+          const wantArea = s.areaStyle !== false && lineSeriesCount <= 3 && !s.areaStyle;
+          return {
+            smooth: s.smooth === undefined ? 0.34 : s.smooth,
+            symbol: s.symbol || "circle",
+            symbolSize: s.symbolSize ?? (isLightbox ? 8 : 6.5),
+            showSymbol: s.showSymbol !== undefined ? s.showSymbol : (Array.isArray(s.data) && s.data.length <= 24),
+            ...s,
+            lineStyle: {
+              width: 2.6,
+              cap: "round",
+              join: "round",
+              ...(s.lineStyle || {}),
+            },
+            itemStyle: {
+              borderColor: cardBg,
+              borderWidth: 2,
+              ...(s.itemStyle || {}),
+            },
+            ...(wantArea
+              ? {
+                  areaStyle: {
+                    color: makeLinearGradient(0, 0, 0, 1, hexToRgba(baseHex, dark ? 0.28 : 0.2), hexToRgba(baseHex, 0.01)),
+                  },
+                }
+              : {}),
+            emphasis: {
+              focus: "series",
+              scale: true,
+              ...(s.emphasis || {}),
+            },
+          };
+        }
+
         if (s.type === "pie") {
+          const dataLen = Array.isArray(s.data) ? s.data.length : 0;
           return {
-            center: s.center || ["50%", "56%"],
-            radius: s.radius || ["36%", "66%"],
-            label: { color: textColor, fontSize: 11.5, ...(s.label || {}) },
+            center: s.center || (isLightbox ? ["50%", "55%"] : ["50%", "60%"]),
+            radius: s.radius || (isLightbox ? ["42%", "68%"] : ["36%", "56%"]),
+            padAngle: s.padAngle ?? 2,
+            avoidLabelOverlap: s.avoidLabelOverlap ?? true,
             ...s,
+            itemStyle: {
+              borderRadius: 7,
+              borderColor: cardBg,
+              borderWidth: 2,
+              ...(s.itemStyle || {}),
+            },
+            label: {
+              color: textColor,
+              fontSize: isLightbox ? 12.5 : 11.5,
+              fontWeight: isLightbox ? 500 : 600,
+              formatter: isLightbox ? (dataLen <= 10 ? "{b}: {d}%" : "{b}") : "{d}%",
+              ...(s.label || {}),
+            },
+            labelLine: {
+              smooth: 0.25,
+              length: isLightbox ? 16 : 9,
+              length2: isLightbox ? 14 : 8,
+              lineStyle: { color: lineColor },
+              ...(s.labelLine || {}),
+            },
+            emphasis: {
+              scale: true,
+              scaleSize: 6,
+              ...(s.emphasis || {}),
+              itemStyle: {
+                shadowBlur: 14,
+                shadowColor: dark ? "rgba(0,0,0,0.45)" : "rgba(15,23,42,0.16)",
+                ...(s.emphasis?.itemStyle || {}),
+              },
+            },
           };
         }
+
+        if (s.type === "radar") {
+          return {
+            symbol: "circle",
+            symbolSize: 6,
+            ...s,
+            lineStyle: { width: 2.2, ...(s.lineStyle || {}) },
+            areaStyle: { opacity: 0.16, ...(s.areaStyle || {}) },
+          };
+        }
+
+        if (s.type === "scatter") {
+          return {
+            symbolSize: s.symbolSize ?? 10,
+            ...s,
+            itemStyle: {
+              opacity: 0.84,
+              borderColor: cardBg,
+              borderWidth: 1.5,
+              ...(s.itemStyle || {}),
+            },
+            emphasis: {
+              scale: 1.35,
+              ...(s.emphasis || {}),
+            },
+          };
+        }
+
         return s;
       });
     }
@@ -353,6 +656,29 @@
     window.setTimeout(() => URL.revokeObjectURL(url), 1500);
   }
 
+  async function copySourceText(text) {
+    if (!text) return false;
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {}
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
   async function renderSvgElementToPngBlob(svgEl, dark) {
     const clone = svgEl.cloneNode(true);
     const rect = svgEl.getBoundingClientRect();
@@ -384,8 +710,9 @@
       image.src = imgUrl;
     });
 
-    const scale = 2;
-    const pad = 20;
+    // 3x Ultra-HD export for crisp PPT slides & Word reports
+    const scale = 3;
+    const pad = 24;
     const canvas = document.createElement("canvas");
     canvas.width = (width + pad * 2) * scale;
     canvas.height = (height + pad * 2) * scale;
@@ -418,7 +745,213 @@
     }
   }
 
-  function buildVizCardShell({ kind, title, sourceText, onExportPng, onSaveToDrive }) {
+  // =========================================================================
+  // v2.1.5 Fullscreen Interactive Visualization Lightbox
+  // =========================================================================
+  let activeLightboxCleanup = null;
+  let activeLightboxRerender = null;
+
+  function closeVizLightbox() {
+    const overlay = document.getElementById("aiVizLightbox");
+    if (overlay) {
+      overlay.classList.remove("is-open");
+      overlay.setAttribute("aria-hidden", "true");
+    }
+    if (typeof activeLightboxCleanup === "function") {
+      try { activeLightboxCleanup(); } catch {}
+      activeLightboxCleanup = null;
+    }
+    activeLightboxRerender = null;
+  }
+
+  function ensureVizLightbox() {
+    let overlay = document.getElementById("aiVizLightbox");
+    if (overlay) return overlay;
+    overlay = document.createElement("div");
+    overlay.id = "aiVizLightbox";
+    overlay.className = "ai-viz-lightbox";
+    overlay.setAttribute("aria-hidden", "true");
+    overlay.innerHTML = `
+      <div class="ai-viz-lightbox-panel" role="dialog" aria-modal="true" aria-label="图表高清放大预览">
+        <div class="ai-viz-lightbox-head">
+          <div class="ai-viz-lightbox-title-wrap">
+            <span class="ai-viz-tag" id="aiVizLightboxTag"></span>
+            <strong class="ai-viz-lightbox-title" id="aiVizLightboxTitle"></strong>
+          </div>
+          <div class="ai-viz-lightbox-actions" id="aiVizLightboxActions"></div>
+        </div>
+        <div class="ai-viz-lightbox-stage" id="aiVizLightboxStage"></div>
+      </div>
+    `;
+    overlay.addEventListener("click", (ev) => {
+      if (ev.target === overlay) closeVizLightbox();
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && overlay.classList.contains("is-open")) {
+        closeVizLightbox();
+      }
+    });
+    document.body.appendChild(overlay);
+    return overlay;
+  }
+
+  async function openVizLightbox({ kind, title, parsedOption, svgMarkup, onExportPng, onExportSvg, onSaveToDrive }) {
+    closeVizLightbox();
+    const overlay = ensureVizLightbox();
+    const tagEl = overlay.querySelector("#aiVizLightboxTag");
+    const titleEl = overlay.querySelector("#aiVizLightboxTitle");
+    const actionsEl = overlay.querySelector("#aiVizLightboxActions");
+    const stageEl = overlay.querySelector("#aiVizLightboxStage");
+
+    tagEl.className = `ai-viz-tag ${kind}`;
+    tagEl.textContent = kind === "mermaid" ? "Mermaid 流程图" : "ECharts 统计图";
+    titleEl.textContent = title || (kind === "mermaid" ? "结构 / 流程示意" : "数据可视化统计图");
+
+    actionsEl.replaceChildren();
+    stageEl.replaceChildren();
+
+    let zoomScale = 1;
+    let zoomLabel = null;
+    let mermaidInner = null;
+
+    if (kind === "mermaid") {
+      const zoomOutBtn = document.createElement("button");
+      zoomOutBtn.type = "button";
+      zoomOutBtn.className = "ai-viz-btn";
+      zoomOutBtn.textContent = "−";
+      zoomOutBtn.title = "缩小";
+
+      zoomLabel = document.createElement("button");
+      zoomLabel.type = "button";
+      zoomLabel.className = "ai-viz-btn";
+      zoomLabel.textContent = "100%";
+      zoomLabel.title = "重置缩放";
+
+      const zoomInBtn = document.createElement("button");
+      zoomInBtn.type = "button";
+      zoomInBtn.className = "ai-viz-btn";
+      zoomInBtn.textContent = "+";
+      zoomInBtn.title = "放大";
+
+      const applyZoom = (next) => {
+        zoomScale = Math.max(0.5, Math.min(2.6, Number(next.toFixed(2))));
+        if (zoomLabel) zoomLabel.textContent = `${Math.round(zoomScale * 100)}%`;
+        if (mermaidInner) {
+          mermaidInner.style.transform = `scale(${zoomScale})`;
+        }
+      };
+      zoomOutBtn.addEventListener("click", () => applyZoom(zoomScale - 0.2));
+      zoomInBtn.addEventListener("click", () => applyZoom(zoomScale + 0.2));
+      zoomLabel.addEventListener("click", () => applyZoom(1));
+      actionsEl.append(zoomOutBtn, zoomLabel, zoomInBtn);
+
+      if (typeof onExportSvg === "function") {
+        const svgBtn = document.createElement("button");
+        svgBtn.type = "button";
+        svgBtn.className = "ai-viz-btn";
+        svgBtn.textContent = "导出 SVG";
+        svgBtn.title = "下载无损矢量 SVG 文件";
+        svgBtn.addEventListener("click", () => void onExportSvg());
+        actionsEl.append(svgBtn);
+      }
+    }
+
+    const pngBtn = document.createElement("button");
+    pngBtn.type = "button";
+    pngBtn.className = "ai-viz-btn primary";
+    pngBtn.textContent = "导出 3x 高清图";
+    pngBtn.addEventListener("click", async () => {
+      if (pngBtn.disabled) return;
+      pngBtn.disabled = true;
+      const orig = pngBtn.textContent;
+      pngBtn.textContent = "导出中...";
+      try {
+        await onExportPng();
+        pngBtn.textContent = "已导出 ✓";
+      } catch {
+        pngBtn.textContent = "导出失败";
+      }
+      window.setTimeout(() => {
+        pngBtn.textContent = orig;
+        pngBtn.disabled = false;
+      }, 1500);
+    });
+
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "ai-viz-btn primary";
+    saveBtn.textContent = "存入网盘";
+    saveBtn.addEventListener("click", async () => {
+      if (saveBtn.disabled) return;
+      saveBtn.disabled = true;
+      const orig = saveBtn.textContent;
+      saveBtn.textContent = "保存中...";
+      try {
+        await onSaveToDrive();
+        saveBtn.textContent = "已存入 ✓";
+      } catch {
+        saveBtn.textContent = "保存失败";
+      }
+      window.setTimeout(() => {
+        saveBtn.textContent = orig;
+        saveBtn.disabled = false;
+      }, 1800);
+    });
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "ai-viz-btn ai-viz-close-btn";
+    closeBtn.textContent = "关闭";
+    closeBtn.title = "关闭预览 (Esc)";
+    closeBtn.addEventListener("click", closeVizLightbox);
+
+    actionsEl.append(pngBtn, saveBtn, closeBtn);
+
+    overlay.classList.add("is-open");
+    overlay.setAttribute("aria-hidden", "false");
+
+    if (kind === "echarts" && parsedOption) {
+      const host = document.createElement("div");
+      host.className = "ai-viz-lightbox-echarts";
+      stageEl.appendChild(host);
+      try {
+        const echarts = await ensureEcharts();
+        if (!overlay.classList.contains("is-open")) return;
+        const chart = echarts.init(host, null, { renderer: "canvas" });
+        chart.setOption(applyThemeToEchartsOption(parsedOption, isDarkTheme(), { isLightbox: true }), true);
+        const onResize = () => {
+          try { chart.resize(); } catch {}
+        };
+        window.addEventListener("resize", onResize);
+        activeLightboxRerender = () => {
+          try {
+            chart.setOption(applyThemeToEchartsOption(parsedOption, isDarkTheme(), { isLightbox: true }), true);
+          } catch {}
+        };
+        activeLightboxCleanup = () => {
+          window.removeEventListener("resize", onResize);
+          try { chart.dispose(); } catch {}
+        };
+      } catch (err) {
+        host.textContent = `图表放大渲染失败：${err?.message || "请重试"}`;
+      }
+    } else if (kind === "mermaid" && svgMarkup) {
+      const wrap = document.createElement("div");
+      wrap.className = "ai-viz-lightbox-mermaid-wrap";
+      mermaidInner = document.createElement("div");
+      mermaidInner.className = "ai-viz-lightbox-mermaid-inner";
+      mermaidInner.innerHTML = svgMarkup;
+      const svgEl = mermaidInner.querySelector("svg");
+      if (svgEl) {
+        svgEl.style.maxWidth = "none";
+        svgEl.style.height = "auto";
+      }
+      wrap.appendChild(mermaidInner);
+      stageEl.appendChild(wrap);
+    }
+  }
+
+  function buildVizCardShell({ kind, title, sourceText, onZoom, onExportPng, onSaveToDrive }) {
     const card = document.createElement("div");
     card.className = `ai-viz-card ai-viz-${kind}`;
 
@@ -442,6 +975,12 @@
     const actions = document.createElement("div");
     actions.className = "ai-viz-actions";
 
+    const zoomBtn = document.createElement("button");
+    zoomBtn.type = "button";
+    zoomBtn.className = "ai-viz-btn";
+    zoomBtn.textContent = "放大";
+    zoomBtn.title = "全屏高清交互查看与导出";
+
     const sourceBtn = document.createElement("button");
     sourceBtn.type = "button";
     sourceBtn.className = "ai-viz-btn";
@@ -452,7 +991,7 @@
     exportBtn.type = "button";
     exportBtn.className = "ai-viz-btn primary";
     exportBtn.textContent = "导出 PNG";
-    exportBtn.title = "下载高清 PNG 图片到本地";
+    exportBtn.title = "下载 3x 超清 PNG 图片到本地";
 
     const saveBtn = document.createElement("button");
     saveBtn.type = "button";
@@ -460,7 +999,7 @@
     saveBtn.textContent = "存入网盘";
     saveBtn.title = "直接将高清图表保存到当前网盘文件夹";
 
-    actions.append(sourceBtn, exportBtn, saveBtn);
+    actions.append(zoomBtn, sourceBtn, exportBtn, saveBtn);
     head.append(titleGroup, actions);
 
     const body = document.createElement("div");
@@ -472,14 +1011,37 @@
 
     const sourceWrap = document.createElement("div");
     sourceWrap.className = "ai-viz-source hidden";
+
+    const sourceToolbar = document.createElement("div");
+    sourceToolbar.className = "ai-viz-source-bar";
+    const sourceLang = document.createElement("span");
+    sourceLang.className = "ai-viz-source-lang";
+    sourceLang.textContent = kind === "mermaid" ? "MERMAID" : "ECHARTS JSON";
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "ai-viz-btn";
+    copyBtn.textContent = "复制代码";
+    copyBtn.addEventListener("click", async () => {
+      const ok = await copySourceText(sourceText);
+      copyBtn.textContent = ok ? "已复制 ✓" : "复制失败";
+      window.setTimeout(() => {
+        copyBtn.textContent = "复制代码";
+      }, 1400);
+    });
+    sourceToolbar.append(sourceLang, copyBtn);
+
     const sourcePre = document.createElement("pre");
     const sourceCode = document.createElement("code");
     sourceCode.textContent = sourceText;
     sourcePre.appendChild(sourceCode);
-    sourceWrap.appendChild(sourcePre);
+    sourceWrap.append(sourceToolbar, sourcePre);
 
     body.append(canvasHost, sourceWrap);
     card.append(head, body);
+
+    zoomBtn.addEventListener("click", () => {
+      if (typeof onZoom === "function") void onZoom();
+    });
 
     sourceBtn.addEventListener("click", () => {
       const showingSource = !sourceWrap.classList.contains("hidden");
@@ -566,32 +1128,48 @@
       rerender: null,
     };
 
-    const getPngBlob = async () => {
+    const getPngBlob = async (pixelRatio = 3) => {
       if (!record.chart) throw new Error("图表尚未初始化");
       const dataUrl = record.chart.getDataURL({
         type: "png",
-        pixelRatio: 2,
+        pixelRatio,
         backgroundColor: isDarkTheme() ? "#171a21" : "#ffffff",
       });
       return { blob: dataUrlToBlob(dataUrl), ext: "png" };
+    };
+
+    const exportPngHandler = async () => {
+      const { blob, ext } = await getPngBlob(3);
+      triggerBlobDownload(blob, buildExportFilename(title, "echarts", ext));
+    };
+
+    const saveToDriveHandler = async () => {
+      if (typeof window.__dpsirSaveAiChartToDrive !== "function") {
+        throw new Error("保存接口不可用");
+      }
+      const { blob, ext } = await getPngBlob(3);
+      await window.__dpsirSaveAiChartToDrive(blob, buildExportFilename(title, "echarts", ext));
     };
 
     const { card, canvasHost } = buildVizCardShell({
       kind: "echarts",
       title,
       sourceText: rawText,
-      onExportPng: async () => {
-        const { blob, ext } = await getPngBlob();
-        triggerBlobDownload(blob, buildExportFilename(title, "echarts", ext));
-      },
-      onSaveToDrive: async () => {
-        if (typeof window.__dpsirSaveAiChartToDrive !== "function") {
-          throw new Error("保存接口不可用");
-        }
-        const { blob, ext } = await getPngBlob();
-        await window.__dpsirSaveAiChartToDrive(blob, buildExportFilename(title, "echarts", ext));
-      },
+      onZoom: () => openVizLightbox({
+        kind: "echarts",
+        title,
+        parsedOption,
+        onExportPng: exportPngHandler,
+        onSaveToDrive: saveToDriveHandler,
+      }),
+      onExportPng: exportPngHandler,
+      onSaveToDrive: saveToDriveHandler,
     });
+
+    const idealHeight = estimateEchartsHeight(parsedOption, false);
+    if (idealHeight) {
+      canvasHost.style.height = `${idealHeight}px`;
+    }
 
     record.card = card;
     record.host = canvasHost;
@@ -600,14 +1178,14 @@
     const renderInstance = async () => {
       const echarts = await ensureEcharts();
       const connected = await waitUntilConnected(card);
-      if (!connected) return;
+      if (!connected || !card.isConnected) return;
       canvasHost.innerHTML = "";
       if (record.chart) {
         try { record.chart.dispose(); } catch {}
         record.chart = null;
       }
       const chart = echarts.init(canvasHost, null, { renderer: "canvas" });
-      chart.setOption(applyThemeToEchartsOption(parsedOption, isDarkTheme()), true);
+      chart.setOption(applyThemeToEchartsOption(parsedOption, isDarkTheme(), { isLightbox: false }), true);
       record.chart = chart;
 
       if (!record.resizeObserver && typeof ResizeObserver === "function") {
@@ -630,7 +1208,7 @@
     record.rerender = () => {
       if (record.chart && card.isConnected) {
         try {
-          record.chart.setOption(applyThemeToEchartsOption(parsedOption, isDarkTheme()), true);
+          record.chart.setOption(applyThemeToEchartsOption(parsedOption, isDarkTheme(), { isLightbox: false }), true);
         } catch {}
       }
     };
@@ -659,6 +1237,20 @@
     return "流程与结构示意图";
   }
 
+  function repairCommonMermaidQuirks(src) {
+    // Auto-repair common LLM Mermaid typos only when initial strict render fails
+    let fixed = String(src || "")
+      .replace(/[“”]/g, '"')
+      .replace(/[‘’]/g, "'")
+      .replace(/<br\s*\/?>/gi, " ")
+      .replace(/：/g, ":");
+    // Quote unquoted flowchart node labels containing parentheses: A[文本 (说明)] -> A["文本 (说明)"]
+    fixed = fixed.replace(/(\b[A-Za-z0-9_]+)\[([^"\[\]\n]*[()（）][^"\[\]\n]*)\]/g, (_, id, label) => {
+      return `${id}["${label.replace(/"/g, "'")}"]`;
+    });
+    return fixed;
+  }
+
   function configureMermaidTheme(mermaid, dark) {
     mermaid.initialize({
       startOnLoad: false,
@@ -669,32 +1261,45 @@
         ? {
             background: "#171a21",
             primaryColor: "#1e3a5f",
-            primaryTextColor: "#e2e8f0",
+            primaryTextColor: "#f1f5f9",
             primaryBorderColor: "#60a5fa",
-            lineColor: "#64748b",
-            secondaryColor: "#164e63",
+            lineColor: "#94a3b8",
+            secondaryColor: "#134e4a",
+            secondaryBorderColor: "#2dd4bf",
             tertiaryColor: "#2e1065",
+            clusterBkg: "#1e2433",
+            clusterBorder: "#475569",
+            edgeLabelBackground: "#1f2430",
             fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
-            fontSize: "13px",
+            fontSize: "13.5px",
           }
         : {
             background: "#ffffff",
             primaryColor: "#eff6ff",
-            primaryTextColor: "#1e293b",
-            primaryBorderColor: "#3b82f6",
+            primaryTextColor: "#0f172a",
+            primaryBorderColor: "#2563eb",
             lineColor: "#64748b",
-            secondaryColor: "#ecfeff",
+            secondaryColor: "#f0fdfa",
+            secondaryBorderColor: "#0d9488",
             tertiaryColor: "#f5f3ff",
+            clusterBkg: "#f8fafc",
+            clusterBorder: "#cbd5e1",
+            edgeLabelBackground: "#ffffff",
             fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
-            fontSize: "13px",
+            fontSize: "13.5px",
           },
       flowchart: {
         htmlLabels: false,
         useMaxWidth: true,
         curve: "basis",
+        nodeSpacing: 44,
+        rankSpacing: 48,
+        padding: 14,
       },
       sequence: {
         useMaxWidth: true,
+        actorMargin: 44,
+        messageMargin: 34,
       },
     });
   }
@@ -708,6 +1313,7 @@
       card: null,
       host: null,
       source,
+      lastSafeSvg: "",
       rerender: null,
     };
 
@@ -717,40 +1323,68 @@
       try {
         return await renderSvgElementToPngBlob(svgEl, isDarkTheme());
       } catch {
-        // Fallback to clean vector SVG if a diagram type uses foreignObject
         const svgStr = new XMLSerializer().serializeToString(svgEl);
         return { blob: new Blob([svgStr], { type: "image/svg+xml;charset=utf-8" }), ext: "svg" };
       }
+    };
+
+    const exportPngHandler = async () => {
+      const { blob, ext } = await getExportBlob();
+      triggerBlobDownload(blob, buildExportFilename(title, "mermaid", ext));
+    };
+
+    const exportSvgHandler = async () => {
+      const svgEl = record.host?.querySelector("svg");
+      if (!svgEl) throw new Error("流程图尚未渲染完成");
+      const clone = svgEl.cloneNode(true);
+      clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+      const svgStr = new XMLSerializer().serializeToString(clone);
+      triggerBlobDownload(new Blob([svgStr], { type: "image/svg+xml;charset=utf-8" }), buildExportFilename(title, "mermaid", "svg"));
+    };
+
+    const saveToDriveHandler = async () => {
+      if (typeof window.__dpsirSaveAiChartToDrive !== "function") {
+        throw new Error("保存接口不可用");
+      }
+      const { blob, ext } = await getExportBlob();
+      await window.__dpsirSaveAiChartToDrive(blob, buildExportFilename(title, "mermaid", ext));
     };
 
     const { card, canvasHost } = buildVizCardShell({
       kind: "mermaid",
       title,
       sourceText: source,
-      onExportPng: async () => {
-        const { blob, ext } = await getExportBlob();
-        triggerBlobDownload(blob, buildExportFilename(title, "mermaid", ext));
-      },
-      onSaveToDrive: async () => {
-        if (typeof window.__dpsirSaveAiChartToDrive !== "function") {
-          throw new Error("保存接口不可用");
-        }
-        const { blob, ext } = await getExportBlob();
-        await window.__dpsirSaveAiChartToDrive(blob, buildExportFilename(title, "mermaid", ext));
-      },
+      onZoom: () => openVizLightbox({
+        kind: "mermaid",
+        title,
+        svgMarkup: record.lastSafeSvg || record.host?.innerHTML || "",
+        onExportPng: exportPngHandler,
+        onExportSvg: exportSvgHandler,
+        onSaveToDrive: saveToDriveHandler,
+      }),
+      onExportPng: exportPngHandler,
+      onSaveToDrive: saveToDriveHandler,
     });
 
     record.card = card;
     record.host = canvasHost;
     preEl.parentNode.replaceChild(card, preEl);
 
-    const renderInstance = async (isThemeRerender = false) => {
+    const renderInstance = async () => {
       const mermaid = await ensureMermaid();
       const connected = await waitUntilConnected(card);
-      if (!connected) return;
+      if (!connected || !card.isConnected) return;
       configureMermaidTheme(mermaid, isDarkTheme());
-      const renderId = `dpsir_mmd_${Date.now()}_${++mermaidRenderSeq}`;
-      const result = await mermaid.render(renderId, source);
+      let result;
+      try {
+        const renderId = `dpsir_mmd_${Date.now()}_${++mermaidRenderSeq}`;
+        result = await mermaid.render(renderId, source);
+      } catch (firstErr) {
+        const repaired = repairCommonMermaidQuirks(source);
+        if (repaired === source) throw firstErr;
+        const retryId = `dpsir_mmd_retry_${Date.now()}_${++mermaidRenderSeq}`;
+        result = await mermaid.render(retryId, repaired);
+      }
       if (!card.isConnected) return;
       const svgMarkup = typeof result === "string" ? result : (result?.svg || "");
       if (!svgMarkup.trim()) throw new Error("Mermaid 输出为空");
@@ -761,6 +1395,7 @@
             ADD_ATTR: ["dominant-baseline", "text-anchor", "marker-end", "marker-start", "viewBox", "preserveAspectRatio", "xmlns", "xmlns:xlink"],
           })
         : svgMarkup;
+      record.lastSafeSvg = safeSvg;
       canvasHost.innerHTML = safeSvg;
       const svgEl = canvasHost.querySelector("svg");
       if (svgEl) {
@@ -772,11 +1407,11 @@
 
     record.rerender = () => {
       if (card.isConnected) {
-        renderInstance(true).catch(() => {});
+        renderInstance().catch(() => {});
       }
     };
 
-    renderInstance(false).catch((err) => {
+    renderInstance().catch((err) => {
       console.warn("Mermaid 渲染回退为源码块:", err?.message || err);
       activeRecords.delete(record);
       restoreFallbackCodeBlock(card, preEl);
@@ -809,7 +1444,7 @@
     }
   }
 
-  // Watch Light <-> Dark theme toggle and live-update all mounted charts
+  // Watch Light <-> Dark theme toggle and live-update all mounted charts + open lightbox
   let lastTheme = document.documentElement.getAttribute("data-theme") || "";
   if (typeof MutationObserver === "function") {
     const themeObserver = new MutationObserver(() => {
@@ -819,6 +1454,9 @@
       pruneDisconnectedRecords();
       for (const rec of activeRecords) {
         try { rec.rerender?.(); } catch {}
+      }
+      if (typeof activeLightboxRerender === "function") {
+        try { activeLightboxRerender(); } catch {}
       }
     });
     themeObserver.observe(document.documentElement, {
@@ -831,5 +1469,6 @@
     enhance: enhanceAiVisualBlocksInContainer,
     prune: pruneDisconnectedRecords,
     parseEchartsOption,
+    closeLightbox: closeVizLightbox,
   };
 })();

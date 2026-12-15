@@ -1765,10 +1765,14 @@ function steerAgentRun(userId, runId, { prompt = "", images = [] } = {}) {
   }
   const validImages = Array.isArray(images)
     ? images
-      .filter((img) => img && typeof img.dataUrl === "string" && img.dataUrl.startsWith("data:image/"))
+      .filter((img) => img && typeof img.dataUrl === "string" && img.dataUrl.startsWith("data:image/") && img.dataUrl.length <= 4 * 1024 * 1024)
       .slice(0, MAX_AGENT_VISION_IMAGES)
+      .map((img) => ({
+        name: String(img.name || "补充图片").slice(0, 80),
+        dataUrl: img.dataUrl,
+      }))
     : [];
-  const cleanPrompt = String(prompt || "").trim();
+  const cleanPrompt = String(prompt || "").trim().slice(0, 4000);
   if (!cleanPrompt && !validImages.length) {
     return { ok: false, accepted: false, error: "补充内容不能为空" };
   }

@@ -2706,6 +2706,29 @@ html[data-theme="dark"] .ai-viz-source pre {
   color: #e2e8f0 !important;
 }
 
+html[data-theme="dark"] .ai-viz-source-lang {
+  color: #94a3b8 !important;
+}
+
+html[data-theme="dark"] .ai-viz-lightbox-panel {
+  background: #171a21 !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+  box-shadow: 0 28px 72px rgba(0, 0, 0, 0.65) !important;
+}
+
+html[data-theme="dark"] .ai-viz-lightbox-head {
+  background: #1f2430 !important;
+  border-bottom-color: rgba(255, 255, 255, 0.1) !important;
+}
+
+html[data-theme="dark"] .ai-viz-lightbox-title {
+  color: #f8fafc !important;
+}
+
+html[data-theme="dark"] .ai-viz-lightbox-stage {
+  background: #171a21 !important;
+}
+
 html[data-theme="dark"] .ai-vision-badge {
   background: rgba(56, 189, 248, 0.18) !important;
   border-color: rgba(56, 189, 248, 0.34) !important;
