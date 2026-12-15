@@ -1137,11 +1137,15 @@ function createAgentRuntime(deps) {
     changedPaths,
     stepsLog,
     startRound = 0,
+    visionCandidates = [],
   }) {
     const tools = getAgentToolDefinitions();
     const taskStartedAt = Date.now();
     let finalText = "";
     let finalReasoning = "";
+    let activeModelId = modelId;
+    let activeVisionIdx = 0;
+    const visionFailoverTrail = [];
     let lastModelLabel = "";
     let lastEffort = aiProvider.normalizeReasoningEffort(reasoningEffort, thinkingEnabled);
 
@@ -1162,22 +1166,51 @@ function createAgentRuntime(deps) {
         message: round === 0 ? "智能体正在分析任务并规划操作步骤..." : `智能体正在执行第 ${round + 1} 轮分析与规划...`,
       });
 
-      const stepRes = await aiProvider.callAiWithTools({
-        config: aiConfig,
-        modelId,
-        messages,
-        tools,
-        thinkingEnabled,
-        reasoningEffort: lastEffort,
-        timeoutMs: AGENT_STEP_TIMEOUT_MS,
-        signal,
-        onReasoningDelta: (delta) => {
-          emit({ type: "reasoning_delta", round: round + 1, delta });
-        },
-        onTextDelta: (delta) => {
-          emit({ type: "text_delta", round: round + 1, delta });
-        },
-      });
+      let stepRes = null;
+      while (true) {
+        try {
+          stepRes = await aiProvider.callAiWithTools({
+            config: aiConfig,
+            modelId: activeModelId,
+            messages,
+            tools,
+            thinkingEnabled,
+            reasoningEffort: lastEffort,
+            timeoutMs: AGENT_STEP_TIMEOUT_MS,
+            signal,
+            onReasoningDelta: (delta) => {
+              emit({ type: "reasoning_delta", round: round + 1, delta });
+            },
+            onTextDelta: (delta) => {
+              emit({ type: "text_delta", round: round + 1, delta });
+            },
+          });
+          break;
+        } catch (stepErr) {
+          const canFailover =
+            Array.isArray(visionCandidates) &&
+            activeVisionIdx + 1 < visionCandidates.length &&
+            aiProvider.isVisionFailoverError(stepErr);
+          if (!canFailover) {
+            throw stepErr;
+          }
+          const failedEntry = visionCandidates[activeVisionIdx] || { id: activeModelId, label: activeModelId };
+          const nextEntry = visionCandidates[activeVisionIdx + 1];
+          const reason = aiProvider.formatVisionFailoverReason(stepErr);
+          visionFailoverTrail.push({
+            fromId: failedEntry.id,
+            fromLabel: failedEntry.label || failedEntry.id,
+            reason,
+          });
+          activeVisionIdx += 1;
+          activeModelId = nextEntry.id;
+          emit({
+            type: "thinking",
+            round: round + 1,
+            message: `视觉模型 ${failedEntry.label || failedEntry.id} 不可用（${reason}），已自动切换至 ${nextEntry.label || nextEntry.id} 继续执行...`,
+          });
+        }
+      }
 
       lastModelLabel = stepRes.modelLabel || stepRes.model || lastModelLabel;
       lastEffort = stepRes.reasoningEffort || lastEffort;
@@ -1269,7 +1302,7 @@ function createAgentRuntime(deps) {
           planId,
           userId,
           createdAt: Date.now(),
-          modelId,
+          modelId: activeModelId,
           permissionMode,
           thinkingEnabled,
           reasoningEffort: lastEffort,
@@ -1284,6 +1317,9 @@ function createAgentRuntime(deps) {
           reasoning: finalReasoning,
         });
 
+        const failoverPreface = visionFailoverTrail.length
+          ? `${aiProvider.buildVisionFailoverNotice(visionFailoverTrail, lastModelLabel)}\n\n`
+          : "";
         emit({
           type: "approval_required",
           planId,
@@ -1291,7 +1327,7 @@ function createAgentRuntime(deps) {
           modelLabel: lastModelLabel,
           reasoningEffort: lastEffort,
           reasoning: finalReasoning,
-          preface: stepRes.text || "",
+          preface: `${failoverPreface}${stepRes.text || ""}`.trim(),
           actions: actions.map(({ args: _a, ...pub }) => pub),
         });
         return { pausedForApproval: true, planId };
@@ -1358,6 +1394,12 @@ function createAgentRuntime(deps) {
     if (!finalText) {
       finalText = "已达到单次任务步骤上限，以上为已完成的操作摘要。如需继续，请发下一条指令。";
     }
+    if (visionFailoverTrail.length > 0) {
+      const failoverBanner = aiProvider.buildVisionFailoverNotice(visionFailoverTrail, lastModelLabel);
+      if (failoverBanner && !finalText.includes(failoverBanner)) {
+        finalText = `${failoverBanner}\n\n${finalText}`;
+      }
+    }
 
     let txId = "";
     if (txOps.length > 0) {
@@ -1418,17 +1460,19 @@ function createAgentRuntime(deps) {
     let effectiveModelId = modelId;
     let userMessageContent = cleanPrompt;
     let attachedImageCount = 0;
+    let visionCandidates = [];
 
     if (validImages.length > 0) {
-      const visionChoice = aiProvider.resolveVisionModelChoice(aiConfig, modelId);
-      if (visionChoice.supported && visionChoice.entry?.id) {
-        if (visionChoice.autoSwitched) {
-          effectiveModelId = visionChoice.entry.id;
-          const switchedLabel = visionChoice.entry.label || visionChoice.entry.id;
+      const visionChain = aiProvider.resolveVisionCandidateChain(aiConfig, modelId, 3);
+      if (visionChain.supported && visionChain.candidates.length) {
+        visionCandidates = visionChain.candidates;
+        effectiveModelId = visionCandidates[0].id;
+        if (visionChain.autoSwitched) {
+          const switchedLabel = visionCandidates[0].label || visionCandidates[0].id;
           emit({
             type: "thinking",
             round: 1,
-            message: `检测到 ${validImages.length} 张附图（当前模型 ${visionChoice.originalLabel || "纯文本"} 不支持视觉），已自动协同视觉模型（${switchedLabel}）精准读图与执行...`,
+            message: `检测到 ${validImages.length} 张附图（当前模型 ${visionChain.originalLabel || "纯文本"} 不支持视觉），已自动协同视觉模型（${switchedLabel}）精准读图与执行...`,
           });
         }
         attachedImageCount = validImages.length;
@@ -1476,6 +1520,7 @@ function createAgentRuntime(deps) {
         changedPaths: new Set(),
         stepsLog: [],
         startRound: 0,
+        visionCandidates,
       });
     } finally {
       activeRuns.delete(runId);

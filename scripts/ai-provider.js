@@ -648,7 +648,7 @@ function getPublicAiConfig(config) {
       desc: m.desc,
       thinkingLevels: getModelThinkingLevels(config.provider, m.id),
       agentRecommended: isAgentRecommendedModel(config.provider, m.id),
-      supportsVision: isVisionCapableModel(config.provider, m.id),
+      supportsVision: isVisionCapableModel(config, m.id),
     })),
   };
 }
@@ -1021,35 +1021,137 @@ function isVisionCapableModel(config, modelId = "") {
   return /vision|vl|llava|minicpm-v|doubao-seed-2|kimi-k3|glm-5|glm-4v|gpt-4o|gpt-5|claude|gemini/i.test(id);
 }
 
-function resolveVisionModelChoice(config, requestedModelId = "") {
+function resolveVisionCandidateChain(config, requestedModelId = "", maxCandidates = 3) {
   const chosen = resolveModelEntry(config, requestedModelId);
-  if (isVisionCapableModel(config, chosen.id)) {
+  const originalLabel = chosen.label || chosen.id;
+  const models = Array.isArray(config?.models) && config.models.length
+    ? config.models
+    : (String(config?.provider || "").toLowerCase() === "ark" ? DEFAULT_ARK_MODELS : [chosen]);
+
+  const allVision = models.filter((m) => m && m.id && isVisionCapableModel(config, m.id));
+  if (!allVision.length) {
     return {
-      supported: true,
+      supported: false,
       autoSwitched: false,
-      entry: chosen,
-      originalLabel: chosen.label || chosen.id,
+      originalLabel,
+      candidates: [],
     };
   }
-  // Plan A: On Volcengine Ark, seamlessly route image turns to Doubao-2.1-pro (or first vision model)
-  if (String(config?.provider || "").toLowerCase() === "ark") {
-    const models = Array.isArray(config.models) && config.models.length ? config.models : DEFAULT_ARK_MODELS;
-    const preferred =
-      models.find((m) => /doubao-seed-2-1-pro/i.test(m.id)) ||
-      models.find((m) => isVisionCapableModel(config, m.id));
-    if (preferred) {
-      return {
-        supported: true,
-        autoSwitched: true,
-        entry: preferred,
-        originalLabel: chosen.label || chosen.id,
-      };
-    }
+
+  const priorityPatterns = [
+    /doubao-seed-2-1-pro/i,
+    /kimi-k3/i,
+    /glm-5-4|glm-5(?!-3)/i,
+    /doubao-seed-2-1-turbo/i,
+    /glm-5-3|glm-4v/i,
+    /doubao-seed-2-1-lite/i,
+  ];
+  const scoreModel = (m) => {
+    const idx = priorityPatterns.findIndex((re) => re.test(String(m.id || "")));
+    return idx === -1 ? priorityPatterns.length : idx;
+  };
+
+  const ordered = [];
+  const seen = new Set();
+  const pushUnique = (entry) => {
+    if (!entry || !entry.id || seen.has(entry.id)) return;
+    seen.add(entry.id);
+    ordered.push(entry);
+  };
+
+  const chosenIsVision = isVisionCapableModel(config, chosen.id);
+  if (chosenIsVision) {
+    pushUnique(chosen);
   }
+  const sortedRest = [...allVision].sort((a, b) => scoreModel(a) - scoreModel(b));
+  for (const m of sortedRest) {
+    pushUnique(m);
+  }
+
+  const cap = Math.max(1, Math.min(Number(maxCandidates) || 3, ordered.length));
+  return {
+    supported: true,
+    autoSwitched: !chosenIsVision,
+    originalLabel,
+    candidates: ordered.slice(0, cap),
+  };
+}
+
+function isVisionFailoverError(error) {
+  if (!error) return false;
+  const code = String(error.code || "").toUpperCase();
+  const status = Number(error.status || error.statusCode || 0);
+  if (code === "AGENT_ABORTED" || code === "AI_KEY_MISSING" || code === "AI_KEY_INVALID" || status === 401) {
+    return false;
+  }
+  if ([
+    "AI_QUOTA_EXCEEDED",
+    "AI_RATE_LIMITED",
+    "AI_MODEL_NOT_FOUND",
+    "AI_PROVIDER_UNAVAILABLE",
+    "AI_PROVIDER_NETWORK",
+    "AI_TIMEOUT",
+    "AI_BAD_REQUEST",
+    "AI_EMPTY_RESPONSE",
+  ].includes(code)) {
+    return true;
+  }
+  if ([400, 402, 403, 404, 429, 500, 502, 503, 504].includes(status)) {
+    return true;
+  }
+  return false;
+}
+
+function formatVisionFailoverReason(error) {
+  const code = String(error?.code || "").toUpperCase();
+  const status = Number(error?.status || error?.statusCode || 0);
+  const msg = String(error?.message || "");
+  if (code === "AI_QUOTA_EXCEEDED" || status === 402 || status === 403 || /余额|欠费|额度|quota|balance|insufficient|credit/i.test(msg)) {
+    return "余额不足或模型额度受限";
+  }
+  if (code === "AI_RATE_LIMITED" || status === 429 || /限流|频繁|rate.?limit|too many/i.test(msg)) {
+    return "触发限流或并发繁忙";
+  }
+  if (code === "AI_MODEL_NOT_FOUND" || status === 404 || /未开通|不存在|not found/i.test(msg)) {
+    return "模型未开通或接入点不可用";
+  }
+  if (code === "AI_TIMEOUT" || status === 504 || /超时|timeout/i.test(msg)) {
+    return "模型响应超时";
+  }
+  if (code === "AI_BAD_REQUEST" || status === 400) {
+    return "暂不兼容当前图片请求格式";
+  }
+  if (code === "AI_PROVIDER_UNAVAILABLE" || code === "AI_PROVIDER_NETWORK" || status >= 500) {
+    return "模型服务暂时不可用";
+  }
+  return msg ? msg.slice(0, 48) : "调用异常";
+}
+
+function buildVisionFailoverNotice(failoverTrail = [], activeModelLabel = "") {
+  if (!Array.isArray(failoverTrail) || !failoverTrail.length) return "";
+  const desc = failoverTrail
+    .map((item) => `**${item.fromLabel || item.fromId}**（${item.reason || "暂不可用"}）`)
+    .join("、");
+  return `> ℹ️ **视觉模型已自动切换**：因 ${desc} 不可用，系统已自动切换至 **${activeModelLabel || "备选视觉模型"}** 完成本次识图分析。`;
+}
+
+function resolveVisionModelChoice(config, requestedModelId = "") {
+  const chain = resolveVisionCandidateChain(config, requestedModelId, 3);
+  if (chain.supported && chain.candidates.length) {
+    return {
+      supported: true,
+      autoSwitched: chain.autoSwitched,
+      entry: chain.candidates[0],
+      candidates: chain.candidates,
+      originalLabel: chain.originalLabel,
+    };
+  }
+  const chosen = resolveModelEntry(config, requestedModelId);
   return {
     supported: false,
     autoSwitched: false,
     entry: chosen,
+    candidates: [],
     originalLabel: chosen.label || chosen.id,
   };
 }
@@ -2042,54 +2144,71 @@ async function callAiChat({
   let chosen = resolveModelEntry(config, modelId);
   let activeImages = [];
   let visionMeta = null;
+  let candidateList = [chosen];
+  let visionOriginalLabel = chosen.label || chosen.id;
+  let visionInitialAutoSwitched = false;
 
   if (incomingImages.length > 0) {
-    const visionChoice = resolveVisionModelChoice(config, modelId);
-    if (visionChoice.supported) {
-      chosen = visionChoice.entry;
+    const visionChain = resolveVisionCandidateChain(config, modelId, 3);
+    if (visionChain.supported && visionChain.candidates.length) {
+      candidateList = visionChain.candidates;
+      chosen = candidateList[0];
       activeImages = incomingImages;
-      visionMeta = {
-        enabled: true,
-        imageCount: incomingImages.length,
-        autoSwitched: Boolean(visionChoice.autoSwitched),
-        fromModelLabel: visionChoice.autoSwitched ? visionChoice.originalLabel : "",
-        modelLabel: chosen.label || chosen.id,
-      };
+      visionOriginalLabel = visionChain.originalLabel;
+      visionInitialAutoSwitched = Boolean(visionChain.autoSwitched);
     }
   }
 
-  const useDeepSeekAnthropicWeb = Boolean(webSearchEnabled && config.provider === "deepseek");
-  const useArkResponsesWeb = Boolean(webSearchEnabled && config.provider === "ark");
-  const useOpenAiResponsesWeb = Boolean(webSearchEnabled && config.provider === "openai" && !activeImages.length);
-  const useMoonshotWeb = Boolean(webSearchEnabled && config.provider === "moonshot" && !activeImages.length);
-  const activeProtocol = useDeepSeekAnthropicWeb ? "anthropic" : config.protocol;
-  const activeModelId = useDeepSeekAnthropicWeb ? config.webModel || chosen.id : chosen.id;
-
-  const systemPrompt = buildSystemPrompt({
-    modelLabel: chosen.label || activeModelId,
-    providerLabel: config.providerLabel,
-    mode,
-    webSearchEnabled,
-    webSearchSupported: config.supportsWebSearch,
-    context,
-    imageCount: activeImages.length,
-    isAnthropicOrGemini:
-      activeProtocol === "anthropic" ||
-      activeProtocol === "gemini" ||
-      useArkResponsesWeb ||
-      useOpenAiResponsesWeb,
-  });
-
-  const latestContext = `以下是服务端刚刚重新读取的最新网盘上下文；如果它和历史对话冲突，必须以这里为准：\n${context}`;
-  const baseTextApiMessages = [
-    { role: "system", content: systemPrompt },
-    { role: "system", content: latestContext },
-    ...messages,
-  ];
-  const apiMessages = attachImagesToOpenAiMessages(baseTextApiMessages, activeImages);
-
+  const failoverTrail = [];
   let lastError = null;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+
+  for (let candIdx = 0; candIdx < candidateList.length; candIdx += 1) {
+    chosen = candidateList[candIdx];
+    const hasMoreVisionCandidates = activeImages.length > 0 && candIdx + 1 < candidateList.length;
+    visionMeta = activeImages.length > 0
+      ? {
+          enabled: true,
+          imageCount: activeImages.length,
+          autoSwitched: visionInitialAutoSwitched || failoverTrail.length > 0,
+          fromModelLabel: (visionInitialAutoSwitched || failoverTrail.length > 0) ? visionOriginalLabel : "",
+          modelLabel: chosen.label || chosen.id,
+          ...(failoverTrail.length ? { failoverTrail } : {}),
+        }
+      : null;
+
+    const useDeepSeekAnthropicWeb = Boolean(webSearchEnabled && config.provider === "deepseek");
+    const useArkResponsesWeb = Boolean(webSearchEnabled && config.provider === "ark");
+    const useOpenAiResponsesWeb = Boolean(webSearchEnabled && config.provider === "openai" && !activeImages.length);
+    const useMoonshotWeb = Boolean(webSearchEnabled && config.provider === "moonshot" && !activeImages.length);
+    const activeProtocol = useDeepSeekAnthropicWeb ? "anthropic" : config.protocol;
+    const activeModelId = useDeepSeekAnthropicWeb ? config.webModel || chosen.id : chosen.id;
+
+    const systemPrompt = buildSystemPrompt({
+      modelLabel: chosen.label || activeModelId,
+      providerLabel: config.providerLabel,
+      mode,
+      webSearchEnabled,
+      webSearchSupported: config.supportsWebSearch,
+      context,
+      imageCount: activeImages.length,
+      isAnthropicOrGemini:
+        activeProtocol === "anthropic" ||
+        activeProtocol === "gemini" ||
+        useArkResponsesWeb ||
+        useOpenAiResponsesWeb,
+    });
+
+    const latestContext = `以下是服务端刚刚重新读取的最新网盘上下文；如果它和历史对话冲突，必须以这里为准：\n${context}`;
+    const baseTextApiMessages = [
+      { role: "system", content: systemPrompt },
+      { role: "system", content: latestContext },
+      ...messages,
+    ];
+    const apiMessages = attachImagesToOpenAiMessages(baseTextApiMessages, activeImages);
+
+    const maxAttempts = hasMoreVisionCandidates ? 1 : 2;
+    let candErr = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
       let result;
       if (useArkResponsesWeb) {
@@ -2276,8 +2395,8 @@ async function callAiChat({
             onIssue,
           });
         } catch (visionErr) {
-          // Graceful safety fallback: if an OpenAI-compatible proxy rejects image_url with 400, retry once as text
-          if (activeImages.length > 0 && (visionErr?.status === 400 || visionErr?.code === "AI_BAD_REQUEST")) {
+          // Only strip images as text fallback if NO backup vision candidate remains
+          if (activeImages.length > 0 && !hasMoreVisionCandidates && (visionErr?.status === 400 || visionErr?.code === "AI_BAD_REQUEST")) {
             visionMeta = null;
             result = await fetchOpenAiChat({
               config,
@@ -2295,8 +2414,18 @@ async function callAiChat({
         }
       }
       const effectiveEffort = normalizeReasoningEffort(reasoningEffort, thinkingEnabled);
+      const failoverNotice = failoverTrail.length
+        ? buildVisionFailoverNotice(failoverTrail, chosen.label || chosen.id)
+        : "";
+      const finalText = failoverNotice
+        ? `${failoverNotice}\n\n${result.text || ""}`
+        : (result.text || "");
+      if (visionMeta && failoverNotice) {
+        visionMeta.failoverNotice = failoverNotice;
+      }
       return {
         ...result,
+        text: finalText,
         thinking: effectiveEffort !== "off",
         reasoningEffort: effectiveEffort,
         model: chosen.id,
@@ -2307,12 +2436,33 @@ async function callAiChat({
       };
     } catch (error) {
       lastError = error;
-      if (attempt === 0 && isRetryableAiError(error)) {
+      candErr = error;
+      if (attempt + 1 < maxAttempts && isRetryableAiError(error)) {
         await new Promise((resolve) => setTimeout(resolve, 600));
         continue;
       }
-      throw error;
+      break;
     }
+    }
+
+    if (candErr && hasMoreVisionCandidates && isVisionFailoverError(candErr)) {
+      const reason = formatVisionFailoverReason(candErr);
+      const nextCand = candidateList[candIdx + 1];
+      failoverTrail.push({
+        fromId: chosen.id,
+        fromLabel: chosen.label || chosen.id,
+        reason,
+      });
+      onIssue?.("vision-failover", {
+        fromModel: chosen.id,
+        toModel: nextCand.id,
+        reason,
+        code: candErr.code || "",
+        status: candErr.status || 0,
+      });
+      continue;
+    }
+    throw candErr || lastError;
   }
   throw lastError;
 }
@@ -3364,6 +3514,10 @@ module.exports = {
   isAgentRecommendedModel,
   isVisionCapableModel,
   resolveVisionModelChoice,
+  resolveVisionCandidateChain,
+  isVisionFailoverError,
+  formatVisionFailoverReason,
+  buildVisionFailoverNotice,
   stripAiToolCallMarkup,
   extractTextAndReasoning,
   createThinkTagStreamSplitter,

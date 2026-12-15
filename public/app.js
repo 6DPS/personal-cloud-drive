@@ -1005,10 +1005,12 @@ function renderAiModelPopover() {
     </div>
   `;
   const isAgentMode = state.aiDrawer.mode === "agent";
+  const hasAnyVisionModel = list.some((item) => Boolean(item.supportsVision));
   const itemsHtml = list
     .map((item) => {
       const isActive = item.id === active.id;
       const vendorChip = item.vendor ? `<span class="ai-model-option-vendor">${escapeHtml(item.vendor)}</span>` : "";
+      const visionChip = item.supportsVision ? `<span class="ai-model-option-vision" title="该模型原生支持直接识别图片">识图</span>` : "";
       const recChip = isAgentMode && item.agentRecommended ? `<span class="ai-model-option-rec">智能体推荐</span>` : "";
       const tagChip = item.tag ? `<span class="ai-model-option-tag">${escapeHtml(item.tag)}</span>` : "";
       const descText = item.desc || item.id;
@@ -1019,6 +1021,7 @@ function renderAiModelPopover() {
               <span class="ai-model-option-dot" aria-hidden="true"></span>
               <span class="ai-model-option-name">${escapeHtml(item.label || item.id)}</span>
               ${vendorChip}
+              ${visionChip}
               ${recChip}
               ${tagChip}
             </span>
@@ -1033,7 +1036,10 @@ function renderAiModelPopover() {
       `;
     })
     .join("");
-  aiModelPopover.innerHTML = `${headerHtml}<div class="ai-model-popover-list">${itemsHtml}</div>`;
+  const footerHtml = hasAnyVisionModel
+    ? `<div class="ai-model-popover-foot">标有「识图」的模型原生支持看图；纯文本模型贴图时自动协同视觉模型，异常自动顺延切换</div>`
+    : "";
+  aiModelPopover.innerHTML = `${headerHtml}<div class="ai-model-popover-list">${itemsHtml}</div>${footerHtml}`;
 }
 
 function closeAiModelPopover() {
