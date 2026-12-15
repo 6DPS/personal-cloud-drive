@@ -342,7 +342,8 @@ app.use((req, res, next) => {
     normalizedPath === "/api/user/avatar" ||
     normalizedPath === "/api/ai/sessions" ||
     normalizedPath === "/api/ai/chat" ||
-    normalizedPath === "/api/agent/run"
+    normalizedPath === "/api/agent/run" ||
+    normalizedPath === "/api/agent/steer"
   ) {
     return next();
   }
@@ -7147,6 +7148,17 @@ app.post("/api/agent/approve", requireAuth, async (req, res) => {
 app.post("/api/agent/stop", requireAuth, (req, res) => {
   const out = agentEngine.stopAgentRun(req.user.id, req.body?.runId || "");
   res.json(out);
+});
+
+app.post("/api/agent/steer", requireAuth, aiMediaJsonParser, (req, res) => {
+  const out = agentEngine.steerAgentRun(req.user.id, req.body?.runId || "", {
+    prompt: req.body?.prompt || "",
+    images: Array.isArray(req.body?.images) ? req.body.images : [],
+  });
+  if (out && out.ok === false) {
+    return res.status(400).json(out);
+  }
+  return res.json(out);
 });
 
 app.post("/api/agent/undo", requireAuth, async (req, res, next) => {

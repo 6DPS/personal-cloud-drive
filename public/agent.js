@@ -540,6 +540,28 @@
     isRunning = false;
   }
 
+  async function steerActiveRun({ prompt = "", images = [] } = {}) {
+    const rid = activeRunId;
+    if (!isRunning || !rid) {
+      return { ok: true, accepted: false, fallbackQueue: true };
+    }
+    try {
+      const headers = hostApi?.authHeaders?.({ "Content-Type": "application/json" }) || { "Content-Type": "application/json" };
+      const resp = await fetch("/api/agent/steer", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ runId: rid, prompt, images }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        return { ok: false, accepted: false, error: data.error || "中途补充发送失败", code: data.code || "" };
+      }
+      return data;
+    } catch {
+      return { ok: true, accepted: false, fallbackQueue: true };
+    }
+  }
+
   function renderLiveStatusElement(liveMsg) {
     if (!liveMsg || !liveMsg.pending || liveMsg.pendingApproval) return null;
     const bar = document.createElement("div");
@@ -618,6 +640,14 @@
             liveMsg.livePhase = "thinking";
             liveMsg.liveStatusText = ev.message || "智能体正在规划步骤...";
             onLiveUpdate?.("status");
+          } else if (ev.type === "steer_applied") {
+            liveMsg.livePhase = "thinking";
+            liveMsg.liveStatusText = ev.message || "💬 已接收中途补充指令，正在调整后续步骤...";
+            if (ev.step) {
+              liveMsg.liveSteps = liveMsg.liveSteps || [];
+              liveMsg.liveSteps.push(ev.step);
+            }
+            onLiveUpdate?.("step");
           } else if (ev.type === "reasoning_delta") {
             liveMsg.liveReasoning = (liveMsg.liveReasoning || "") + String(ev.delta || "");
             if (liveMsg.livePhase !== "reasoning") {
@@ -826,7 +856,9 @@
     renderAgentReceiptCard,
     executeAgentStream,
     stopActiveRun,
+    steerActiveRun,
     undoTransaction,
+    getActiveRunId: () => activeRunId,
     isRunning: () => isRunning,
   };
 })();

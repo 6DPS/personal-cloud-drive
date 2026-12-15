@@ -337,6 +337,8 @@ const aiPromptForm = $("#aiPromptForm");
 const aiPromptInput = $("#aiPromptInput");
 const aiPromptHint = $("#aiPromptHint");
 const aiPromptSendBtn = $("#aiPromptSendBtn");
+const aiStopRunBtn = $("#aiStopRunBtn");
+const aiQueuedBar = $("#aiQueuedBar");
 const aiHistoryPanel = $("#aiHistoryPanel");
 const aiHistoryTitleText = $("#aiHistoryTitleText");
 const aiHistoryCount = $("#aiHistoryCount");
@@ -1421,8 +1423,12 @@ function resetAllAiStateForAccountSwitch({ skipArchive = false, clearLocalOwner 
   if (aiMessages) aiMessages.replaceChildren();
   if (aiHistoryList) aiHistoryList.replaceChildren();
   if (aiPromptInput) aiPromptInput.value = "";
+  if (typeof clearAiPromptQueue === "function") clearAiPromptQueue();
   if (aiPromptSendBtn) {
     aiPromptSendBtn.classList.remove("is-generating");
+  }
+  if (aiStopRunBtn) {
+    aiStopRunBtn.classList.add("hidden");
   }
 
   closeAiHistoryPanel();
@@ -2002,6 +2008,11 @@ async function clearAllAiSessions() {
 }
 
 function startNewAiChat() {
+  aiStopSuppressedDrain = true;
+  clearAiPromptQueue();
+  if (state.aiDrawer.mode === "agent" && window.DriveAgentUi?.isRunning?.()) {
+    void window.DriveAgentUi.stopActiveRun();
+  }
   if (isAiGenerating && aiChatAbortController) {
     aiChatAbortController.abort();
   }
@@ -2192,20 +2203,262 @@ async function addAiComposerImageFiles(fileList) {
   }
 }
 
-function syncAiPromptSendState() {
-  if (isAiGenerating) {
-    aiPromptForm?.classList.add("has-text");
-    aiPromptSendBtn?.setAttribute("aria-disabled", "false");
-    aiPromptSendBtn?.removeAttribute("disabled");
+const AI_MAX_QUEUED_PROMPTS = 5;
+let pendingAiPromptQueue = [];
+let aiStopSuppressedDrain = false;
+let aiInterruptSendEntry = null;
+
+function isAiOrAgentRunning() {
+  return Boolean(isAiGenerating || (state.aiDrawer.mode === "agent" && window.DriveAgentUi?.isRunning?.()));
+}
+
+function clearAiPromptQueue() {
+  pendingAiPromptQueue = [];
+  aiInterruptSendEntry = null;
+  renderAiQueuedBar();
+}
+
+function enqueueAiFollowup({ prompt, images = [], mode = "" }) {
+  if (pendingAiPromptQueue.length >= AI_MAX_QUEUED_PROMPTS) {
+    setStatus(`待发送补充队列已满（最多 ${AI_MAX_QUEUED_PROMPTS} 条），请先处理或精简队列`);
+    return false;
+  }
+  const id = `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  pendingAiPromptQueue.push({
+    id,
+    prompt: String(prompt || "").trim(),
+    images: Array.isArray(images) ? images.slice(0, AI_COMPOSER_MAX_IMAGES) : [],
+    mode: mode || state.aiDrawer.mode || "global",
+    owner: getAiSessionOwnerId(),
+    epoch: aiAccountEpoch,
+  });
+  renderAiQueuedBar();
+  return true;
+}
+
+function recallQueuedPromptToComposer(id) {
+  const idx = pendingAiPromptQueue.findIndex((item) => item.id === id);
+  if (idx === -1) return;
+  const [entry] = pendingAiPromptQueue.splice(idx, 1);
+  renderAiQueuedBar();
+  if (aiPromptInput) {
+    const existing = aiPromptInput.value.trim();
+    aiPromptInput.value = existing ? `${entry.prompt}\n${existing}` : entry.prompt;
+    autoResizeAiPromptInput();
+    aiPromptInput.focus();
+  }
+  if (Array.isArray(entry.images) && entry.images.length) {
+    for (const im of entry.images) {
+      if (pendingAiComposerImages.length < AI_COMPOSER_MAX_IMAGES) {
+        pendingAiComposerImages.push(im);
+      }
+    }
+    renderAiComposerImages();
+  }
+  syncAiPromptSendState();
+}
+
+function removeQueuedPromptById(id) {
+  pendingAiPromptQueue = pendingAiPromptQueue.filter((item) => item.id !== id);
+  renderAiQueuedBar();
+}
+
+async function interruptAndSendQueuedPrompt(id) {
+  const idx = pendingAiPromptQueue.findIndex((item) => item.id === id);
+  if (idx === -1) return;
+  const [entry] = pendingAiPromptQueue.splice(idx, 1);
+  renderAiQueuedBar();
+  if (isAiOrAgentRunning()) {
+    aiInterruptSendEntry = entry;
+    aiStopSuppressedDrain = false;
+    await stopCurrentAiOrAgentRun({ keepQueue: true, silent: true });
     return;
   }
+  await dispatchAiPromptPayload(entry.prompt, entry.images);
+}
+
+function renderAiQueuedBar() {
+  if (!aiQueuedBar) return;
+  if (!pendingAiPromptQueue.length) {
+    aiQueuedBar.classList.add("hidden");
+    aiQueuedBar.replaceChildren();
+    return;
+  }
+  aiQueuedBar.classList.remove("hidden");
+  const isAgent = state.aiDrawer.mode === "agent";
+  const running = isAiOrAgentRunning();
+  const headText = running
+    ? (isAgent ? `待续发补充 (${pendingAiPromptQueue.length}) · 当前步骤收尾后自动接续` : `待发送追问 (${pendingAiPromptQueue.length}) · 当前回答完成后自动发送`)
+    : `待发送补充 (${pendingAiPromptQueue.length}) · 已暂停自动发送`;
+
+  const wrap = document.createElement("div");
+  wrap.className = "ai-queued-inner";
+
+  const header = document.createElement("div");
+  header.className = "ai-queued-head";
+  const titleSpan = document.createElement("span");
+  titleSpan.className = "ai-queued-title";
+  titleSpan.textContent = headText;
+  header.appendChild(titleSpan);
+
+  if (!running && pendingAiPromptQueue.length > 0) {
+    const resumeBtn = document.createElement("button");
+    resumeBtn.type = "button";
+    resumeBtn.className = "ai-queued-chip-btn primary";
+    resumeBtn.textContent = "立即发送下一条";
+    resumeBtn.addEventListener("click", () => {
+      aiStopSuppressedDrain = false;
+      scheduleDrainNextQueuedAiPrompt();
+    });
+    header.appendChild(resumeBtn);
+  }
+  wrap.appendChild(header);
+
+  const list = document.createElement("div");
+  list.className = "ai-queued-list";
+  for (const item of pendingAiPromptQueue) {
+    const row = document.createElement("div");
+    row.className = "ai-queued-item";
+
+    const textEl = document.createElement("span");
+    textEl.className = "ai-queued-item-text";
+    const imgBadge = item.images.length ? `[附图×${item.images.length}] ` : "";
+    textEl.textContent = `${imgBadge}${item.prompt || "分析附图内容"}`;
+    textEl.title = textEl.textContent;
+    row.appendChild(textEl);
+
+    const actions = document.createElement("div");
+    actions.className = "ai-queued-item-actions";
+
+    if (running && !isAgent) {
+      const nowBtn = document.createElement("button");
+      nowBtn.type = "button";
+      nowBtn.className = "ai-queued-chip-btn primary";
+      nowBtn.textContent = "立即改问";
+      nowBtn.title = "立即停止当前回答并马上发送这条新提问";
+      nowBtn.addEventListener("click", () => {
+        void interruptAndSendQueuedPrompt(item.id);
+      });
+      actions.appendChild(nowBtn);
+    }
+
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "ai-queued-chip-btn";
+    editBtn.textContent = "编辑";
+    editBtn.title = "退回输入框修改";
+    editBtn.addEventListener("click", () => recallQueuedPromptToComposer(item.id));
+    actions.appendChild(editBtn);
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "ai-queued-chip-btn danger";
+    delBtn.textContent = "✕";
+    delBtn.setAttribute("aria-label", "移除此条排队提问");
+    delBtn.title = "移除";
+    delBtn.addEventListener("click", () => removeQueuedPromptById(item.id));
+    actions.appendChild(delBtn);
+
+    row.appendChild(actions);
+    list.appendChild(row);
+  }
+  wrap.appendChild(list);
+  aiQueuedBar.replaceChildren(wrap);
+}
+
+async function stopCurrentAiOrAgentRun({ keepQueue = false, silent = false } = {}) {
+  aiStopSuppressedDrain = !keepQueue;
+  if (state.aiDrawer.mode === "agent" && window.DriveAgentUi?.isRunning?.()) {
+    await window.DriveAgentUi.stopActiveRun();
+    if (!silent) setStatus("已手动中止当前智能体任务");
+    renderAiQueuedBar();
+    syncAiPromptSendState();
+    return;
+  }
+  if (isAiGenerating && aiChatAbortController) {
+    aiChatAbortController.abort();
+    if (!silent) setStatus("已停止生成");
+    renderAiQueuedBar();
+    syncAiPromptSendState();
+  }
+}
+
+function scheduleDrainNextQueuedAiPrompt() {
+  window.setTimeout(() => {
+    if (isAiOrAgentRunning()) return;
+    if (aiInterruptSendEntry) {
+      const entry = aiInterruptSendEntry;
+      aiInterruptSendEntry = null;
+      if (entry.epoch === aiAccountEpoch && entry.owner === getAiSessionOwnerId()) {
+        void dispatchAiPromptPayload(entry.prompt, entry.images);
+      }
+      return;
+    }
+    if (aiStopSuppressedDrain) {
+      renderAiQueuedBar();
+      return;
+    }
+    if (!pendingAiPromptQueue.length) return;
+    const next = pendingAiPromptQueue[0];
+    if (!next || next.epoch !== aiAccountEpoch || next.owner !== getAiSessionOwnerId()) {
+      clearAiPromptQueue();
+      return;
+    }
+    if (next.mode !== state.aiDrawer.mode) {
+      renderAiQueuedBar();
+      return;
+    }
+    // Pause auto-drain if the latest Agent message is waiting for explicit user approval
+    const lastMsg = state.aiDrawer.messages[state.aiDrawer.messages.length - 1];
+    if (state.aiDrawer.mode === "agent" && lastMsg && lastMsg.pendingApproval) {
+      renderAiQueuedBar();
+      return;
+    }
+    pendingAiPromptQueue.shift();
+    renderAiQueuedBar();
+    void dispatchAiPromptPayload(next.prompt, next.images);
+  }, 90);
+}
+
+function syncAiPromptSendState() {
   const hasContent = Boolean(aiPromptInput?.value.trim()) || pendingAiComposerImages.length > 0;
+  const running = isAiOrAgentRunning();
+  const isAgent = state.aiDrawer.mode === "agent";
+
   aiPromptForm?.classList.toggle("has-text", hasContent);
-  aiPromptSendBtn?.setAttribute("aria-disabled", hasContent ? "false" : "true");
+  aiPromptForm?.classList.toggle("is-running", running);
+
+  if (aiStopRunBtn) {
+    aiStopRunBtn.classList.toggle("hidden", !running);
+    aiStopRunBtn.title = isAgent ? "点击立即中止当前智能体任务" : "点击停止生成当前回答";
+    aiStopRunBtn.setAttribute("aria-label", isAgent ? "停止执行" : "停止生成");
+  }
+
+  if (aiPromptSendBtn) {
+    aiPromptSendBtn.classList.remove("is-generating");
+    aiPromptSendBtn.removeAttribute("disabled");
+    aiPromptSendBtn.innerHTML = AI_SEND_ARROW_SVG;
+    // Codex / Antigravity UX: when running and input is empty, show only red Stop;
+    // as soon as user types or pastes images mid-run, light up Send right beside Stop!
+    aiPromptSendBtn.classList.toggle("hidden", running && !hasContent);
+    aiPromptSendBtn.classList.toggle("is-midrun-send", running && hasContent);
+    aiPromptSendBtn.setAttribute("aria-disabled", hasContent ? "false" : "true");
+    if (running && hasContent) {
+      aiPromptSendBtn.setAttribute("aria-label", isAgent ? "发送中途补充指令" : "加入待发送追问队列");
+      aiPromptSendBtn.title = isAgent
+        ? "发送中途补充（不中断任务，智能体下一步自动采纳）"
+        : "加入待发送追问队列（当前回答完成后自动提问）";
+    } else {
+      aiPromptSendBtn.setAttribute("aria-label", isAgent ? "发送指令" : "发送提问");
+      aiPromptSendBtn.title = isAgent
+        ? "发送指令 (Enter 发送，Shift+Enter 换行)"
+        : "发送提问 (Enter 发送，Shift+Enter 换行)";
+    }
+  }
 }
 
 function pulseAiSendButton() {
-  if (!aiPromptSendBtn || (!isAiGenerating && !aiPromptInput?.value.trim() && !pendingAiComposerImages.length)) return;
+  if (!aiPromptSendBtn || (!aiPromptInput?.value.trim() && !pendingAiComposerImages.length)) return;
   window.clearTimeout(aiPromptPressTimer);
   aiPromptSendBtn.classList.remove("is-pressing");
   void aiPromptSendBtn.offsetWidth;
@@ -4528,15 +4781,10 @@ async function executeAiChatTurn(prompt, pastedImages = []) {
   scheduleAiPendingStages(pendingMessage, prompt, state.aiDrawer.mode, state.aiWebSearchEnabled);
 
   isAiGenerating = true;
+  aiStopSuppressedDrain = false;
   aiChatAbortController = new AbortController();
-  aiPromptSendBtn?.removeAttribute("disabled");
-  aiPromptSendBtn?.classList.add("is-generating");
-  if (aiPromptSendBtn) {
-    aiPromptSendBtn.setAttribute("aria-label", "停止生成");
-    aiPromptSendBtn.title = "点击停止生成当前回答";
-    aiPromptSendBtn.innerHTML = AI_STOP_SQUARE_SVG;
-  }
   syncAiPromptSendState();
+  renderAiQueuedBar();
 
   try {
     const response = await requestAiAssistant({
@@ -4612,16 +4860,11 @@ async function executeAiChatTurn(prompt, pastedImages = []) {
     clearAiPendingTimers(pendingMessage);
     isAiGenerating = false;
     aiChatAbortController = null;
-    aiPromptSendBtn?.classList.remove("is-generating");
-    if (aiPromptSendBtn) {
-      aiPromptSendBtn.removeAttribute("disabled");
-      aiPromptSendBtn.setAttribute("aria-label", "发送提问");
-      aiPromptSendBtn.title = "发送提问 (Enter 发送，Shift+Enter 换行)";
-      aiPromptSendBtn.innerHTML = AI_SEND_ARROW_SVG;
-    }
     syncAiPromptSendState();
+    renderAiQueuedBar();
     autoResizeAiPromptInput();
     void flushPendingRealtimeRefresh();
+    scheduleDrainNextQueuedAiPrompt();
   }
 }
 
@@ -4646,14 +4889,14 @@ function regenerateLastAiAnswer() {
 
 function setAgentGeneratingVisual(active) {
   isAiGenerating = Boolean(active);
-  if (aiPromptSendBtn) {
-    aiPromptSendBtn.removeAttribute("disabled");
-    aiPromptSendBtn.classList.toggle("is-generating", isAiGenerating);
-    aiPromptSendBtn.setAttribute("aria-label", isAiGenerating ? "停止执行" : "发送指令");
-    aiPromptSendBtn.title = isAiGenerating ? "点击立即中止当前智能体任务" : "发送指令 (Enter 发送，Shift+Enter 换行)";
-    aiPromptSendBtn.innerHTML = isAiGenerating ? AI_STOP_SQUARE_SVG : AI_SEND_ARROW_SVG;
+  if (isAiGenerating) {
+    aiStopSuppressedDrain = false;
   }
   syncAiPromptSendState();
+  renderAiQueuedBar();
+  if (!isAiGenerating) {
+    scheduleDrainNextQueuedAiPrompt();
+  }
 }
 
 function updateLiveAgentBubbleInPlace(liveMsg, kind = "all") {
@@ -4927,29 +5170,7 @@ async function approveAgentPlanTurn(liveMsg, planId, selectedActionIds, reject =
   });
 }
 
-async function submitAiPrompt() {
-  if (state.aiDrawer.mode === "agent" && window.DriveAgentUi?.isRunning?.()) {
-    await window.DriveAgentUi.stopActiveRun();
-    return;
-  }
-  if (isAiGenerating) {
-    if (aiChatAbortController) {
-      aiChatAbortController.abort();
-    }
-    return;
-  }
-  const attachedImages = pendingAiComposerImages.slice(0, AI_COMPOSER_MAX_IMAGES);
-  const rawPrompt = aiPromptInput?.value.trim() || "";
-  const prompt = rawPrompt || (attachedImages.length
-    ? (state.aiDrawer.mode === "agent"
-      ? "请识别并分析我附带的图片内容，并给出清晰结果或网盘整理建议。"
-      : "请仔细分析我附带的图片内容。")
-    : "");
-  if (!prompt) {
-    aiPromptInput?.focus();
-    syncAiPromptSendState();
-    return;
-  }
+async function dispatchAiPromptPayload(prompt, attachedImages = []) {
   closeAiHistoryPanel();
   window.DriveAgentUi?.closeAllPopovers?.();
   const lightAttachments = attachedImages.map((im) => ({
@@ -4962,19 +5183,100 @@ async function submitAiPrompt() {
     text: prompt,
     ...(lightAttachments.length ? { attachments: lightAttachments } : {}),
   });
-  clearAiComposerImages();
   saveAiConversation();
   archiveCurrentAiSession();
-  if (aiPromptInput) {
-    aiPromptInput.value = "";
-    autoResizeAiPromptInput();
-  }
   syncAiPromptSendState();
   if (state.aiDrawer.mode === "agent") {
     await executeAgentModeTurn(prompt, attachedImages);
     return;
   }
   await executeAiChatTurn(prompt, attachedImages);
+}
+
+async function submitAiPrompt() {
+  const attachedImages = pendingAiComposerImages.slice(0, AI_COMPOSER_MAX_IMAGES);
+  const rawPrompt = aiPromptInput?.value.trim() || "";
+  const prompt = rawPrompt || (attachedImages.length
+    ? (state.aiDrawer.mode === "agent"
+      ? "请识别并分析我附带的图片内容，并给出清晰结果或网盘整理建议。"
+      : "请仔细分析我附带的图片内容。")
+    : "");
+
+  const running = isAiOrAgentRunning();
+  if (running) {
+    // Codex / Antigravity UX: pressing Enter with empty input while running NEVER accidentally aborts!
+    if (!prompt) {
+      aiPromptInput?.focus();
+      syncAiPromptSendState();
+      return;
+    }
+    // Clear composer immediately for instant responsiveness
+    clearAiComposerImages();
+    if (aiPromptInput) {
+      aiPromptInput.value = "";
+      autoResizeAiPromptInput();
+    }
+    syncAiPromptSendState();
+
+    // Agent mode: try live mid-run steering first, fallback cleanly to local queue if wrapping up
+    if (state.aiDrawer.mode === "agent" && window.DriveAgentUi?.isRunning?.()) {
+      const cleanAgentImages = attachedImages.length
+        ? attachedImages.map((im) => ({ name: im.name || "粘贴图片", dataUrl: im.dataUrl }))
+        : [];
+      const steerRes = await window.DriveAgentUi.steerActiveRun({ prompt, images: cleanAgentImages });
+      if (steerRes?.accepted) {
+        const lightAttachments = attachedImages.map((im) => ({
+          name: im.name,
+          thumbDataUrl: im.thumbDataUrl,
+          fullDataUrl: im.dataUrl,
+        }));
+        // Insert user's mid-run note right before the live assistant bubble so history stays chronological
+        const liveIdx = state.aiDrawer.messages.findIndex((m) => m && m.pending && m.agentLive);
+        const noteMsg = {
+          role: "user",
+          text: `【中途补充】${prompt}`,
+          ...(lightAttachments.length ? { attachments: lightAttachments } : {}),
+        };
+        if (liveIdx !== -1) {
+          state.aiDrawer.messages.splice(liveIdx, 0, noteMsg);
+        } else {
+          state.aiDrawer.messages.push(noteMsg);
+        }
+        saveAiConversation();
+        renderAiMessages();
+        setStatus("已发送中途补充，智能体将在下一步自动采纳");
+        return;
+      }
+      if (steerRes?.ok === false && steerRes?.error) {
+        setStatus(steerRes.error);
+      }
+      // Graceful fallback to queued auto-run right after current step wraps up
+      if (enqueueAiFollowup({ prompt, images: attachedImages, mode: "agent" })) {
+        aiStopSuppressedDrain = false;
+        setStatus("当前步骤即将收尾，已将补充指令排入队列自动接续");
+      }
+      return;
+    }
+
+    // Normal AI Chat mode: enqueue cleanly into Codex/Antigravity queue bar (auto-drains when reply finishes)
+    if (enqueueAiFollowup({ prompt, images: attachedImages, mode: state.aiDrawer.mode })) {
+      aiStopSuppressedDrain = false;
+      setStatus("已加入待发送追问队列，当前回答完成后自动提问");
+    }
+    return;
+  }
+
+  if (!prompt) {
+    aiPromptInput?.focus();
+    syncAiPromptSendState();
+    return;
+  }
+  clearAiComposerImages();
+  if (aiPromptInput) {
+    aiPromptInput.value = "";
+    autoResizeAiPromptInput();
+  }
+  await dispatchAiPromptPayload(prompt, attachedImages);
 }
 
 function renderAccessInfo(data) {
@@ -12961,6 +13263,9 @@ document.getElementById("aiImageFileInput")?.addEventListener("change", (event) 
   });
 })();
 aiPromptSendBtn?.addEventListener("pointerdown", pulseAiSendButton);
+aiStopRunBtn?.addEventListener("click", () => {
+  void stopCurrentAiOrAgentRun({ keepQueue: false });
+});
 selectModeBtn.addEventListener("click", () => toggleSelectionMode());
 selectAllBtn.addEventListener("click", toggleAllSelection);
 bulkDownloadBtn.addEventListener("click", bulkDownloadSelected);

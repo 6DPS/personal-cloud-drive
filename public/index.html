@@ -43,8 +43,8 @@
         } catch (e) {}
       })();
     </script>
-    <link rel="stylesheet" href="/styles.css?v=20261215_v212" />
-    <link rel="stylesheet" href="/theme-dark.css?v=20261214_v1423" />
+    <link rel="stylesheet" href="/styles.css?v=20261215_v213" />
+    <link rel="stylesheet" href="/theme-dark.css?v=20261215_v213" />
   </head>
   <body>
     <!-- 全局自动更新提醒浮动卡片 (后台静默检测到新版本时自动浮现) -->
@@ -1281,6 +1281,7 @@
             <div id="aiModelPopover" class="ai-model-popover hidden" role="listbox" aria-label="选择 AI 模型"></div>
             <div id="aiThinkingPopover" class="ai-model-popover ai-thinking-popover hidden" role="listbox" aria-label="选择模型思考强度"></div>
             <div id="aiAgentPermPopover" class="ai-model-popover ai-agent-perm-popover hidden" role="listbox" aria-label="选择智能体操作权限"></div>
+            <div id="aiQueuedBar" class="ai-queued-bar hidden" aria-live="polite" aria-label="待发送补充队列"></div>
             <div class="ai-prompt-wrap">
               <div id="aiComposerImages" class="ai-composer-images hidden" aria-label="已附带的图片"></div>
               <label class="ai-prompt-box">
@@ -1319,6 +1320,11 @@
                       <rect x="3" y="4" width="18" height="16" rx="3"></rect>
                       <circle cx="8.5" cy="9.5" r="1.5"></circle>
                       <path d="M21 15l-5-5L5 20"></path>
+                    </svg>
+                  </button>
+                  <button id="aiStopRunBtn" class="ai-stop-run-btn hidden" type="button" aria-label="停止当前生成" title="点击立即停止当前生成或执行">
+                    <svg class="stop-icon" viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true">
+                      <rect x="3" y="3" width="10" height="10" rx="2.2"></rect>
                     </svg>
                   </button>
                   <button id="aiPromptSendBtn" class="ai-send-btn" type="submit" aria-label="发送提问" title="发送提问 (Enter 发送，Shift+Enter 换行)">
@@ -1751,9 +1757,9 @@
     <script src="/vendor/dompurify/purify.min.js"></script>
     <script src="/vendor/katex/katex.min.js"></script>
     <script src="/vendor/katex/contrib/auto-render.min.js"></script>
-    <script src="/ai-charts.js?v=20261215_v212"></script>
-    <script src="/agent.js?v=20261215_v212"></script>
-    <script src="/app.js?v=20261215_v212"></script>
+    <script src="/ai-charts.js?v=20261215_v213"></script>
+    <script src="/agent.js?v=20261215_v213"></script>
+    <script src="/app.js?v=20261215_v213"></script>
     <script src="/login-fx.js"></script>
   </body>
 </html>

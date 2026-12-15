@@ -1149,6 +1149,75 @@ function createAgentRuntime(deps) {
     let lastModelLabel = "";
     let lastEffort = aiProvider.normalizeReasoningEffort(reasoningEffort, thinkingEnabled);
 
+    const consumePendingSteer = (roundIdx) => {
+      const runEntry = activeRuns.get(String(runId || ""));
+      if (!runEntry || !Array.isArray(runEntry.steerQueue) || runEntry.steerQueue.length === 0) {
+        return false;
+      }
+      const batch = runEntry.steerQueue.splice(0, runEntry.steerQueue.length);
+      const steerTexts = [];
+      const steerImages = [];
+      for (const item of batch) {
+        if (item.prompt) steerTexts.push(item.prompt);
+        if (Array.isArray(item.images)) {
+          for (const im of item.images) {
+            if (steerImages.length < MAX_AGENT_VISION_IMAGES) steerImages.push(im);
+          }
+        }
+      }
+      const mergedPrompt = steerTexts.join("\n").trim() || (steerImages.length ? "请结合我中途补充的附图内容调整接下来的操作。" : "");
+      if (!mergedPrompt && !steerImages.length) return false;
+
+      let steerContent = `[用户中途补充指令，请结合此前已完成步骤立即采纳并调整后续操作]\n${mergedPrompt}`;
+      if (steerImages.length > 0) {
+        const visionChain = aiProvider.resolveVisionCandidateChain(aiConfig, activeModelId, 3);
+        if (visionChain.supported && visionChain.candidates.length) {
+          visionCandidates = visionChain.candidates;
+          activeVisionIdx = 0;
+          activeModelId = visionCandidates[0].id;
+          if (visionChain.autoSwitched) {
+            const switchedLabel = visionCandidates[0].label || visionCandidates[0].id;
+            emit({
+              type: "thinking",
+              round: roundIdx + 1,
+              message: `中途补充含 ${steerImages.length} 张附图，已自动协同视觉模型（${switchedLabel}）继续执行...`,
+            });
+          }
+          steerContent = [
+            { type: "text", text: steerContent },
+            ...steerImages.map((img) => ({
+              type: "image_url",
+              image_url: { url: img.dataUrl },
+            })),
+          ];
+        } else {
+          steerContent += `\n\n[系统提示：用户中途补充了 ${steerImages.length} 张图片，但当前模型通道不支持多模态视觉输入。]`;
+        }
+      }
+      messages.push({ role: "user", content: steerContent });
+      const preview = mergedPrompt.length > 48 ? `${mergedPrompt.slice(0, 48)}…` : mergedPrompt;
+      const steerStep = {
+        id: `st_steer_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        tool: "user_steer",
+        tag: "中途补充",
+        label: preview || `补充了 ${steerImages.length} 张图片`,
+        category: "read",
+        status: "done",
+        durationMs: 0,
+        detail: batch.length > 1 ? `合并 ${batch.length} 条中途指令` : "已实时注入上下文",
+      };
+      stepsLog.push(steerStep);
+      emit({
+        type: "steer_applied",
+        round: roundIdx + 1,
+        count: batch.length,
+        preview,
+        step: steerStep,
+        message: `💬 已接收中途补充指令，正在调整后续步骤...`,
+      });
+      return true;
+    };
+
     for (let round = startRound; round < MAX_AGENT_ROUNDS; round += 1) {
       if (signal.aborted) {
         throw Object.assign(new Error("任务已由用户手动中止"), { status: 499, code: "AGENT_ABORTED" });
@@ -1158,6 +1227,10 @@ function createAgentRuntime(deps) {
           status: 504,
           code: "AI_TIMEOUT",
         });
+      }
+
+      if (round > startRound) {
+        consumePendingSteer(round);
       }
 
       emit({
@@ -1220,8 +1293,13 @@ function createAgentRuntime(deps) {
 
       messages.push(stepRes.rawAssistantMessage);
 
-      // No tool calls -> final answer reached!
+      // No tool calls -> check if user injected a mid-run steer right before completion!
       if (!Array.isArray(stepRes.toolCalls) || stepRes.toolCalls.length === 0) {
+        if (round + 1 < MAX_AGENT_ROUNDS && consumePendingSteer(round + 1)) {
+          continue;
+        }
+        const runEntry = activeRuns.get(String(runId || ""));
+        if (runEntry) runEntry.acceptingSteer = false;
         finalText = stepRes.text || "已完成全部操作。";
         break;
       }
@@ -1297,6 +1375,9 @@ function createAgentRuntime(deps) {
             args: tc.arguments,
           };
         });
+
+        const runEntry = activeRuns.get(String(runId || ""));
+        if (runEntry) runEntry.acceptingSteer = false;
 
         pendingPlans.set(planId, {
           planId,
@@ -1453,7 +1534,7 @@ function createAgentRuntime(deps) {
     const normPerm = normalizePermissionMode(permissionMode);
     const runId = `run_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
     const controller = new AbortController();
-    activeRuns.set(runId, { userId, controller, startedAt: Date.now() });
+    activeRuns.set(runId, { userId, controller, startedAt: Date.now(), steerQueue: [], acceptingSteer: true });
 
     emit({ type: "start", runId, permissionMode: normPerm });
 
@@ -1547,7 +1628,7 @@ function createAgentRuntime(deps) {
     const selectedSet = Array.isArray(selectedActionIds) ? new Set(selectedActionIds.map(String)) : null;
     const runId = `run_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
     const controller = new AbortController();
-    activeRuns.set(runId, { userId, controller, startedAt: Date.now() });
+    activeRuns.set(runId, { userId, controller, startedAt: Date.now(), steerQueue: [], acceptingSteer: true });
 
     emit({ type: "start", runId, planId: plan.planId, approved: true });
 
@@ -1667,9 +1748,41 @@ function stopAgentRun(userId, runId) {
   if (!entry || entry.userId !== userId) {
     return { ok: false, stopped: false };
   }
+  entry.acceptingSteer = false;
   entry.controller.abort();
   activeRuns.delete(String(runId));
   return { ok: true, stopped: true };
+}
+
+function steerAgentRun(userId, runId, { prompt = "", images = [] } = {}) {
+  const entry = activeRuns.get(String(runId || ""));
+  if (!entry || entry.userId !== userId || entry.controller?.signal?.aborted || !entry.acceptingSteer) {
+    return { ok: true, accepted: false, fallbackQueue: true };
+  }
+  if (!Array.isArray(entry.steerQueue)) entry.steerQueue = [];
+  if (entry.steerQueue.length >= 5) {
+    return { ok: false, accepted: false, code: "STEER_QUEUE_FULL", error: "中途补充指令队列已满（最多 5 条），请稍候再试。" };
+  }
+  const validImages = Array.isArray(images)
+    ? images
+      .filter((img) => img && typeof img.dataUrl === "string" && img.dataUrl.startsWith("data:image/"))
+      .slice(0, MAX_AGENT_VISION_IMAGES)
+    : [];
+  const cleanPrompt = String(prompt || "").trim();
+  if (!cleanPrompt && !validImages.length) {
+    return { ok: false, accepted: false, error: "补充内容不能为空" };
+  }
+  entry.steerQueue.push({
+    id: `steer_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
+    prompt: cleanPrompt,
+    images: validImages,
+    queuedAt: Date.now(),
+  });
+  return {
+    ok: true,
+    accepted: true,
+    queuedCount: entry.steerQueue.length,
+  };
 }
 
 module.exports = {
@@ -1678,4 +1791,5 @@ module.exports = {
   normalizeDriveRelPath,
   createAgentRuntime,
   stopAgentRun,
+  steerAgentRun,
 };
