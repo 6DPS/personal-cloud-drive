@@ -6675,9 +6675,24 @@ function buildAgentRuntimeForRequest(req) {
         await writeShares(shares);
         return rec;
       });
+      const relativeUrl = `/s/${record.id}`;
+      const lanAddresses = lanAccessAddresses();
+      const firstLanBase = lanAddresses?.[0]?.url ? String(lanAddresses[0].url).replace(/\/+$/, "") : "";
+      const lanUrl = firstLanBase ? `${firstLanBase}${relativeUrl}` : "";
+      const publicBase = PUBLIC_ACCESS_URL ? String(PUBLIC_ACCESS_URL).replace(/\/+$/, "") : "";
+      const publicUrl = publicBase ? `${publicBase}${relativeUrl}` : "";
+      const rawHost = String(agentReq?.headers?.["x-forwarded-host"] || agentReq?.headers?.host || "").split(",")[0].trim();
+      const rawProto = String(agentReq?.headers?.["x-forwarded-proto"] || (agentReq?.socket?.encrypted ? "https" : "http")).split(",")[0].trim();
+      const requestOriginUrl = rawHost && !/^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(rawHost)
+        ? `${rawProto === "https" ? "https" : "http"}://${rawHost}${relativeUrl}`
+        : "";
+      const fullUrl = publicUrl || requestOriginUrl || lanUrl || (rawHost ? `${rawProto === "https" ? "https" : "http"}://${rawHost}${relativeUrl}` : relativeUrl);
       return {
         id: record.id,
-        url: `/s/${record.id}`,
+        url: fullUrl,
+        lanUrl: lanUrl || requestOriginUrl || "",
+        publicUrl: publicUrl || "",
+        relativeUrl,
         code,
         expiresAt: record.expiresAt,
       };

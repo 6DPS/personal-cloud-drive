@@ -307,7 +307,7 @@ function getAgentToolDefinitions() {
       type: "function",
       function: {
         name: "create_share_link",
-        description: "为指定的网盘文件或文件夹创建对外分享链接（带提取码与有效期）。",
+        description: "为指定的网盘文件或文件夹创建对外分享链接（带提取码、有效期及可直接复制访问的完整局域网/公网 URL）。回复用户时请直接展示返回的完整 url（若有 lanUrl/publicUrl 也可一并列出），不要只给 /s/... 相对路径。",
         parameters: {
           type: "object",
           properties: {
@@ -991,6 +991,9 @@ function createAgentRuntime(deps) {
         shareId: share.id,
         path: rel,
         url: share.url || `/s/${share.id}`,
+        lanUrl: share.lanUrl || "",
+        publicUrl: share.publicUrl || "",
+        relativeUrl: share.relativeUrl || `/s/${share.id}`,
         code: share.code || "",
         expiresAt: share.expiresAt || "",
         changedPaths: [rel],

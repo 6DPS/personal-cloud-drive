@@ -528,6 +528,14 @@ function syncAiGlobalBtnUi() {
   syncAiEntryCapsuleActiveState({ instant: true });
 }
 
+function syncAiDrawerModeTheme() {
+  if (!aiDrawer) return;
+  const isAgent = state.aiDrawer.mode === "agent";
+  aiDrawer.dataset.drawerMode = isAgent ? "agent" : "chat";
+  aiDrawer.classList.toggle("is-agent-mode", isAgent);
+  aiDrawer.classList.toggle("is-chat-mode", !isAgent);
+}
+
 function syncAiEntryCapsuleActiveState({ instant = false } = {}) {
   ensureAiDualSliderObserver();
   const isOpen = Boolean(aiDrawer && !aiDrawer.classList.contains("hidden") && !aiDrawer.classList.contains("closing"));
@@ -535,8 +543,11 @@ function syncAiEntryCapsuleActiveState({ instant = false } = {}) {
   const isNormalChat = isOpen && state.aiDrawer.mode !== "agent";
   aiAgentEntryBtn?.classList.toggle("is-active", isAgent);
   aiGlobalSearchBtn?.classList.toggle("is-active", isNormalChat);
-  aiEntryDualCapsule?.classList.toggle("is-agent-active", isAgent);
-  aiEntryDualCapsule?.classList.toggle("is-chat-active", isNormalChat);
+  if (aiEntryDualCapsule) {
+    aiEntryDualCapsule.dataset.activeMode = isAgent ? "agent" : (isNormalChat ? "chat" : "idle");
+    aiEntryDualCapsule.classList.toggle("is-agent-active", isAgent);
+    aiEntryDualCapsule.classList.toggle("is-chat-active", isNormalChat);
+  }
   if (aiDualSlider && aiEntryDualCapsule) {
     const activeTarget = isAgent ? aiAgentEntryBtn : (isNormalChat ? aiGlobalSearchBtn : null);
     if (!activeTarget || aiEntryDualCapsule.classList.contains("hidden")) {
@@ -2319,13 +2330,17 @@ function openAiDrawer(mode = "global", item = null, options = {}) {
   // Synchronize state.currentAiSessionId AFTER loading messages so a blank fresh chat never overwrites an older session
   syncCurrentAiSessionScope();
   state.aiDrawer.returnTo = previous?.mode === "global" ? previous : null;
+  // Always enforce atomic drawer mode theme even when DOM signature matches cached render
+  syncAiDrawerModeTheme();
   const nextSig = getAiDrawerRenderSignature();
   if (nextSig !== lastRenderedAiDrawerSig || !aiMessages?.childElementCount) {
     renderAiDrawer();
   } else {
     syncAiThinkingUi();
     syncAiModelSwitcherUi();
+    window.DriveAgentUi?.syncPermissionButtonUi?.();
   }
+  syncAiDrawerModeTheme();
   syncAiPromptSendState();
 
   const launchDockedSlide = () => {
@@ -2495,8 +2510,9 @@ function closeAiDrawer({ skipArchive = false, immediate = false } = {}) {
   closeRowActionMenus();
   if (immediate || !aiDrawer || aiDrawer.classList.contains("hidden") || aiDrawer.classList.contains("ai-drawer-preopen")) {
     aiDrawer?.classList.add("hidden");
-    aiDrawer?.classList.remove("closing", "ai-drawer-preopen", "ai-drawer-narrow", "is-agent-mode");
+    aiDrawer?.classList.remove("closing", "ai-drawer-preopen", "ai-drawer-narrow");
     aiDrawer?.setAttribute("aria-hidden", "true");
+    lastRenderedAiDrawerSig = "";
     document.body.classList.remove("ai-drawer-open", "ai-drawer-animating");
     driveView?.classList.remove("ai-drawer-docked", "ai-content-compact", "ai-content-tight");
     unlockFileGridAfterDrawerTransition();
@@ -2505,7 +2521,10 @@ function closeAiDrawer({ skipArchive = false, immediate = false } = {}) {
   }
   aiAgentEntryBtn?.classList.remove("is-active");
   aiGlobalSearchBtn?.classList.remove("is-active");
-  aiEntryDualCapsule?.classList.remove("is-agent-active", "is-chat-active");
+  if (aiEntryDualCapsule) {
+    aiEntryDualCapsule.dataset.activeMode = "idle";
+    aiEntryDualCapsule.classList.remove("is-agent-active", "is-chat-active");
+  }
   aiDualSlider?.classList.remove("is-visible", "is-agent", "is-chat");
   const closingEpoch = aiAccountEpoch;
   const closingOwner = getAiSessionOwnerId();
@@ -4107,7 +4126,7 @@ function renderAiDrawer() {
   const isItemMode = state.aiDrawer.mode === "item";
   const item = state.aiDrawer.item;
   const currentScope = getCurrentAiScope();
-  aiDrawer?.classList.toggle("is-agent-mode", isAgentMode);
+  syncAiDrawerModeTheme();
   syncAiEntryCapsuleActiveState();
   if (aiDrawerTitle) {
     let titleText = "";
