@@ -18210,6 +18210,8 @@ html[data-theme="dark"] .ai-drawer-shell.is-agent-mode .ai-queued-chip-btn.prima
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 14px;
+  padding: 0 !important;
+  border-bottom: none !important;
 }
 
 .ai-save-drive-head h3 {
@@ -18219,25 +18221,9 @@ html[data-theme="dark"] .ai-drawer-shell.is-agent-mode .ai-queued-chip-btn.prima
   color: #0f172a;
 }
 
-.ai-save-drive-close {
-  width: 32px !important;
-  height: 32px !important;
-  min-width: 32px !important;
-  min-height: 32px !important;
-  padding: 0 !important;
-  border-radius: 999px !important;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: #f1f5f9;
-  border: 1px solid #e2e8f0;
-  color: #475569;
-  cursor: pointer;
-}
-
-.ai-save-drive-close:hover {
-  background: #e2e8f0;
-  color: #0f172a;
+.ai-save-drive-modal .modal-close-btn:active {
+  transform: scale(0.94) !important;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08) !important;
 }
 
 .ai-save-drive-body {
@@ -18281,35 +18267,60 @@ html[data-theme="dark"] .ai-drawer-shell.is-agent-mode .ai-queued-chip-btn.prima
 
 .ai-save-drive-pills {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
 }
 
 .ai-save-fmt-pill {
-  height: 36px !important;
-  min-height: 36px !important;
-  padding: 0 8px !important;
-  border-radius: 11px !important;
+  height: 38px !important;
+  min-height: 38px !important;
+  padding: 0 10px !important;
+  border-radius: 12px !important;
   border: 1px solid #cbd5e1 !important;
   background: #f8fafc !important;
   color: #334155 !important;
-  font-size: 12.5px !important;
+  font-size: 13px !important;
   font-weight: 600 !important;
   cursor: pointer;
   white-space: nowrap;
+  transition:
+    background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 160ms ease,
+    box-shadow 160ms ease,
+    transform 120ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+}
+
+.ai-save-fmt-pill:hover:not(.is-active):not(:disabled) {
+  background: #eff6ff !important;
+  border-color: rgba(29, 78, 216, 0.38) !important;
+  color: #1d4ed8 !important;
+  box-shadow: 0 2px 8px rgba(29, 78, 216, 0.1);
+  transform: none !important;
 }
 
 .ai-save-fmt-pill.is-active {
   background: linear-gradient(135deg, #1d4ed8, #0284c7) !important;
   border-color: #1d4ed8 !important;
   color: #ffffff !important;
-  box-shadow: 0 4px 12px rgba(29, 78, 216, 0.24);
+  box-shadow: 0 4px 12px rgba(29, 78, 216, 0.26);
+}
+
+.ai-save-fmt-pill.is-active:hover:not(:disabled) {
+  filter: brightness(1.04);
+  box-shadow: 0 5px 15px rgba(29, 78, 216, 0.32);
+  transform: none !important;
+}
+
+.ai-save-fmt-pill:active:not(:disabled) {
+  transform: scale(0.96) !important;
 }
 
 .ai-save-drive-hint {
   margin: 2px 0 0;
   font-size: 11.5px;
   color: #64748b;
+  line-height: 1.5;
 }
 
 .ai-save-drive-foot {
@@ -18325,6 +18336,20 @@ html[data-theme="dark"] .ai-drawer-shell.is-agent-mode .ai-queued-chip-btn.prima
   border-radius: 999px;
   font-size: 13.5px;
   font-weight: 600;
+  transition:
+    background-color 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease,
+    box-shadow 160ms ease,
+    transform 120ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+}
+
+.ai-save-drive-foot button:hover:not(:active):not(:disabled) {
+  transform: none !important;
+}
+
+.ai-save-drive-foot button:active:not(:disabled) {
+  transform: scale(0.96) !important;
 }
 
 [data-theme="dark"] .ai-save-drive-card {
@@ -18337,10 +18362,16 @@ html[data-theme="dark"] .ai-drawer-shell.is-agent-mode .ai-queued-chip-btn.prima
   color: #f8fafc;
 }
 
-[data-theme="dark"] .ai-save-drive-close {
-  background: rgba(51, 65, 85, 0.6);
-  border-color: rgba(148, 163, 184, 0.22);
-  color: #cbd5e1;
+[data-theme="dark"] .ai-save-drive-modal .modal-close-btn {
+  background: rgba(30, 41, 59, 0.92) !important;
+  border-color: rgba(148, 163, 184, 0.26) !important;
+  color: #cbd5e1 !important;
+}
+
+[data-theme="dark"] .ai-save-drive-modal .modal-close-btn:hover {
+  background: rgba(127, 29, 29, 0.42) !important;
+  border-color: rgba(248, 113, 113, 0.45) !important;
+  color: #fca5a5 !important;
 }
 
 [data-theme="dark"] .ai-save-drive-field > span {
@@ -18358,6 +18389,12 @@ html[data-theme="dark"] .ai-drawer-shell.is-agent-mode .ai-queued-chip-btn.prima
   background: #0f172a !important;
   border-color: rgba(148, 163, 184, 0.24) !important;
   color: #cbd5e1 !important;
+}
+
+[data-theme="dark"] .ai-save-fmt-pill:hover:not(.is-active):not(:disabled) {
+  background: rgba(30, 58, 138, 0.3) !important;
+  border-color: rgba(96, 165, 250, 0.45) !important;
+  color: #bfdbfe !important;
 }
 
 [data-theme="dark"] .ai-save-drive-hint {

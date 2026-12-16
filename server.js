@@ -7037,10 +7037,10 @@ app.post("/api/ai/save-to-drive", requireAuth, express.json({ limit: "6mb" }), a
       return res.status(400).json({ error: "保存内容不能为空" });
     }
     const rawFormat = String(req.body?.format || "docx").trim().toLowerCase().replace(/^\./, "");
-    const formatMap = { docx: ".docx", pdf: ".pdf", md: ".md" };
+    const formatMap = { docx: ".docx", pdf: ".pdf", md: ".md", txt: ".txt" };
     const ext = formatMap[rawFormat];
     if (!ext) {
-      return res.status(400).json({ error: "仅支持保存为 .docx（Word）、.pdf 或 .md 格式" });
+      return res.status(400).json({ error: "仅支持保存为 .docx（Word）、.pdf、.md 或 .txt 格式" });
     }
 
     const targetDir = normalizeRelative(req.body?.targetDir || "");
@@ -7074,7 +7074,7 @@ app.post("/api/ai/save-to-drive", requireAuth, express.json({ limit: "6mb" }), a
     }
 
     const style = String(req.body?.style || "modern").trim().toLowerCase();
-    const theme = String(req.body?.theme || (style === "academic" ? "academic" : "tech")).trim().toLowerCase();
+    const theme = String(req.body?.theme || (style === "plain" ? "plain" : (style === "academic" ? "academic" : "tech"))).trim().toLowerCase();
 
     const resolveDriveImage = async (rawImgPath) => {
       try {

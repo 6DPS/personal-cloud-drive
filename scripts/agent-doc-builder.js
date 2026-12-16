@@ -24,8 +24,49 @@ function runSerializedPdfRender(fn) {
   return next;
 }
 
+/**
+ * Strip illegal XML 1.0 control chars and unpaired UTF-16 surrogates so Word/PPT/Excel/PDF
+ * NEVER suffer mojibake or "corrupted file" errors on arbitrary AI responses.
+ */
+function sanitizeDocumentText(text = "") {
+  const s = String(text == null ? "" : text);
+  let out = "";
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    // Strip NUL and illegal XML 1.0 control chars (keep \t=9, \n=10, \r=13)
+    if (
+      (code <= 0x08) ||
+      code === 0x0b ||
+      code === 0x0c ||
+      (code >= 0x0e && code <= 0x1f) ||
+      code === 0xfffe ||
+      code === 0xffff
+    ) {
+      continue;
+    }
+    // Validate UTF-16 surrogate pairs (emojis / rare CJK Extension B)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += s[i] + s[i + 1];
+        i += 1;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      continue;
+    }
+    out += s[i];
+  }
+  return out.replace(/&nbsp;/gi, " ").replace(/&ensp;|&emsp;/gi, " ");
+}
+
+function normalizeAiHtmlBreaks(text = "", replacement = " ") {
+  return sanitizeDocumentText(text).replace(/<br\s*\/?>/gi, replacement);
+}
+
 function escapeXml(text = "") {
-  return String(text == null ? "" : text)
+  return sanitizeDocumentText(text)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -34,7 +75,7 @@ function escapeXml(text = "") {
 }
 
 function escapeHtml(text = "") {
-  return String(text == null ? "" : text)
+  return sanitizeDocumentText(text)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -467,19 +508,20 @@ function buildDocxRunXml(text, {
   bold = false,
   italic = false,
   code = false,
+  plain = false,
 } = {}) {
   const latin = code ? "Consolas" : (asciiFont || font);
   const ea = code ? "Microsoft YaHei" : font;
   const rPr = [
-    `<w:rFonts w:ascii="${escapeXml(latin)}" w:hAnsi="${escapeXml(latin)}" w:eastAsia="${escapeXml(ea)}"/>`,
-    `<w:sz w:val="${code ? Math.max(18, sizeHalfPt - 2) : sizeHalfPt}"/>`,
-    `<w:szCs w:val="${code ? Math.max(18, sizeHalfPt - 2) : sizeHalfPt}"/>`,
-    `<w:color w:val="${code ? "0F172A" : color}"/>`,
+    `<w:rFonts w:ascii="${escapeXml(latin)}" w:hAnsi="${escapeXml(latin)}" w:eastAsia="${escapeXml(ea)}" w:cs="${escapeXml(ea)}" w:hint="eastAsia"/>`,
+    `<w:sz w:val="${code && !plain ? Math.max(18, sizeHalfPt - 2) : sizeHalfPt}"/>`,
+    `<w:szCs w:val="${code && !plain ? Math.max(18, sizeHalfPt - 2) : sizeHalfPt}"/>`,
+    `<w:color w:val="${plain ? "000000" : (code ? "0F172A" : color)}"/>`,
   ];
   if (bold) rPr.push("<w:b/>");
   if (italic) rPr.push("<w:i/>");
-  if (code) rPr.push(`<w:shd w:val="clear" w:color="auto" w:fill="F1F5F9"/>`);
-  return `<w:r><w:rPr>${rPr.join("")}</w:rPr><w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r>`;
+  if (code && !plain) rPr.push(`<w:shd w:val="clear" w:color="auto" w:fill="F1F5F9"/>`);
+  return `<w:r><w:rPr>${rPr.join("")}</w:rPr><w:t xml:space="preserve">${escapeXml(normalizeAiHtmlBreaks(text, " "))}</w:t></w:r>`;
 }
 
 function buildDocxParagraphXml(text, opts = {}) {
@@ -502,13 +544,14 @@ function buildDocxParagraphXml(text, opts = {}) {
     shdFill = "",
     borderXml = "",
     parseInline = true,
+    plain = false,
   } = opts;
 
   const pPr = [];
   if (styleId) pPr.push(`<w:pStyle w:val="${escapeXml(styleId)}"/>`);
   if (keepNext) pPr.push("<w:keepNext/>");
-  if (borderXml) pPr.push(`<w:pBdr>${borderXml}</w:pBdr>`);
-  if (shdFill) pPr.push(`<w:shd w:val="clear" w:color="auto" w:fill="${shdFill}"/>`);
+  if (borderXml && !plain) pPr.push(`<w:pBdr>${borderXml}</w:pBdr>`);
+  if (shdFill && !plain) pPr.push(`<w:shd w:val="clear" w:color="auto" w:fill="${shdFill}"/>`);
   pPr.push(`<w:spacing w:before="${spacingBefore}" w:after="${spacingAfter}" w:line="${line}" w:lineRule="auto"/>`);
   if (indentLeft > 0 || firstLineChars > 0) {
     const indAttrs = [];
@@ -525,49 +568,53 @@ function buildDocxParagraphXml(text, opts = {}) {
           font,
           asciiFont,
           sizeHalfPt,
-          color,
+          color: plain ? "000000" : color,
           bold: bold || Boolean(seg.bold),
           italic: italic || Boolean(seg.italic),
           code: Boolean(seg.code),
+          plain,
         })
       )
-    : [buildDocxRunXml(text, { font, asciiFont, sizeHalfPt, color, bold, italic })];
+    : [buildDocxRunXml(text, { font, asciiFont, sizeHalfPt, color: plain ? "000000" : color, bold, italic, plain })];
 
   return `<w:p><w:pPr>${pPr.join("")}</w:pPr>${runs.join("")}</w:p>`;
 }
 
-function buildDocxTableXml(tableRows = [], { academic = false } = {}) {
+function buildDocxTableXml(tableRows = [], { academic = false, plain = false } = {}) {
   if (!tableRows.length) return "";
   const colCount = Math.max(...tableRows.map((r) => r.length), 1);
   const colWidthTwips = Math.max(1100, Math.floor(9020 / colCount));
-  const tblBorders = academic
-    ? `<w:tblBorders><w:top w:val="single" w:sz="12" w:color="111827"/><w:bottom w:val="single" w:sz="12" w:color="111827"/><w:left w:val="none"/><w:right w:val="none"/><w:insideH w:val="single" w:sz="4" w:color="D1D5DB"/><w:insideV w:val="none"/></w:tblBorders>`
-    : `<w:tblBorders><w:top w:val="single" w:sz="8" w:color="93C5FD"/><w:bottom w:val="single" w:sz="8" w:color="93C5FD"/><w:left w:val="single" w:sz="4" w:color="CBD5E1"/><w:right w:val="single" w:sz="4" w:color="CBD5E1"/><w:insideH w:val="single" w:sz="4" w:color="E2E8F0"/><w:insideV w:val="single" w:sz="4" w:color="E2E8F0"/></w:tblBorders>`;
+  const tblBorders = plain
+    ? `<w:tblBorders><w:top w:val="single" w:sz="4" w:color="333333"/><w:bottom w:val="single" w:sz="4" w:color="333333"/><w:left w:val="single" w:sz="4" w:color="333333"/><w:right w:val="single" w:sz="4" w:color="333333"/><w:insideH w:val="single" w:sz="4" w:color="666666"/><w:insideV w:val="single" w:sz="4" w:color="666666"/></w:tblBorders>`
+    : academic
+      ? `<w:tblBorders><w:top w:val="single" w:sz="12" w:color="111827"/><w:bottom w:val="single" w:sz="12" w:color="111827"/><w:left w:val="none"/><w:right w:val="none"/><w:insideH w:val="single" w:sz="4" w:color="D1D5DB"/><w:insideV w:val="none"/></w:tblBorders>`
+      : `<w:tblBorders><w:top w:val="single" w:sz="8" w:color="93C5FD"/><w:bottom w:val="single" w:sz="8" w:color="93C5FD"/><w:left w:val="single" w:sz="4" w:color="CBD5E1"/><w:right w:val="single" w:sz="4" w:color="CBD5E1"/><w:insideH w:val="single" w:sz="4" w:color="E2E8F0"/><w:insideV w:val="single" w:sz="4" w:color="E2E8F0"/></w:tblBorders>`;
   const tblPr = `<w:tblPr><w:tblW w:w="9020" w:type="dxa"/><w:jc w:val="center"/>${tblBorders}</w:tblPr>`;
   const font = academic ? "SimSun" : "Microsoft YaHei";
   const rowsXml = tableRows
     .map((row, rowIdx) => {
       const isHeader = rowIdx === 0;
-      const isZebra = !isHeader && !academic && rowIdx % 2 === 0;
+      const isZebra = !isHeader && !academic && !plain && rowIdx % 2 === 0;
       const trPr = `<w:trPr><w:cantSplit/>${isHeader ? "<w:tblHeader/>" : ""}</w:trPr>`;
       const cellsXml = Array.from({ length: colCount }, (_, cIdx) => {
         const val = row[cIdx] == null ? "" : String(row[cIdx]);
-        const fill = isHeader ? (academic ? "F3F4F6" : "1E3A8A") : isZebra ? "F8FAFC" : "";
+        const fill = plain ? "" : (isHeader ? (academic ? "F3F4F6" : "1E3A8A") : isZebra ? "F8FAFC" : "");
         const shd = fill ? `<w:shd w:val="clear" w:color="auto" w:fill="${fill}"/>` : "";
-        const bdr = isHeader && academic
+        const bdr = isHeader && academic && !plain
           ? `<w:tcBorders><w:bottom w:val="single" w:sz="8" w:color="111827"/></w:tcBorders>`
           : "";
-        const tcPr = `<w:tcPr><w:tcW w:w="${colWidthTwips}" w:type="dxa"/>${shd}${bdr}<w:vAlign w:val="center"/><w:tcMar><w:top w:w="90" w:type="dxa"/><w:bottom w:w="90" w:type="dxa"/><w:left w:w="130" w:type="dxa"/><w:right w:w="130" w:type="dxa"/></w:tcMar></w:tcPr>`;
+        const tcPr = `<w:tcPr><w:tcW w:w="${colWidthTwips}" w:type="dxa"/>${shd}${bdr}<w:vAlign w:val="center"/><w:tcMar><w:top w:w="80" w:type="dxa"/><w:bottom w:w="80" w:type="dxa"/><w:left w:w="120" w:type="dxa"/><w:right w:w="120" w:type="dxa"/></w:tcMar></w:tcPr>`;
         return `<w:tc>${tcPr}${buildDocxParagraphXml(val, {
           bold: isHeader,
-          sizeHalfPt: 19,
-          color: isHeader ? (academic ? "111827" : "FFFFFF") : "1F2937",
-          font: isHeader && academic ? "SimHei" : font,
-          asciiFont: academic ? "Times New Roman" : "Microsoft YaHei",
+          sizeHalfPt: 20,
+          color: plain ? "000000" : (isHeader ? (academic ? "111827" : "FFFFFF") : "1F2937"),
+          font: isHeader && academic && !plain ? "SimHei" : font,
+          asciiFont: academic && !plain ? "Times New Roman" : "Microsoft YaHei",
           spacingBefore: 25,
           spacingAfter: 25,
           line: 270,
-          align: isHeader ? "center" : "left",
+          align: isHeader && !plain ? "center" : "left",
+          plain,
         })}</w:tc>`;
       }).join("");
       return `<w:tr>${trPr}${cellsXml}</w:tr>`;
@@ -596,42 +643,42 @@ function buildDocxImageParagraphXml(rId, docPrId, img, academic = false) {
   return `${drawing}\n    ${captionXml}`;
 }
 
-function buildDocxStylesXml(academic = false) {
-  const bodyFont = academic ? "SimSun" : "Microsoft YaHei";
-  const headFont = academic ? "SimHei" : "Microsoft YaHei";
-  const latinFont = academic ? "Times New Roman" : "Microsoft YaHei";
-  const h1Color = academic ? "111827" : "1E3A8A";
-  const h2Color = academic ? "1F2937" : "1D4ED8";
-  const h3Color = academic ? "374151" : "334155";
+function buildDocxStylesXml(academic = false, plain = false) {
+  const bodyFont = academic && !plain ? "SimSun" : "Microsoft YaHei";
+  const headFont = academic && !plain ? "SimHei" : "Microsoft YaHei";
+  const latinFont = academic && !plain ? "Times New Roman" : "Microsoft YaHei";
+  const h1Color = plain ? "000000" : (academic ? "111827" : "1E3A8A");
+  const h2Color = plain ? "000000" : (academic ? "1F2937" : "1D4ED8");
+  const h3Color = plain ? "000000" : (academic ? "374151" : "334155");
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:docDefaults>
-    <w:rPrDefault><w:rPr><w:rFonts w:ascii="${latinFont}" w:hAnsi="${latinFont}" w:eastAsia="${bodyFont}"/><w:sz w:val="${academic ? 24 : 21}"/><w:szCs w:val="${academic ? 24 : 21}"/></w:rPr></w:rPrDefault>
+    <w:rPrDefault><w:rPr><w:rFonts w:ascii="${latinFont}" w:hAnsi="${latinFont}" w:eastAsia="${bodyFont}" w:cs="${bodyFont}" w:hint="eastAsia"/><w:sz w:val="${academic && !plain ? 24 : 21}"/><w:szCs w:val="${academic && !plain ? 24 : 21}"/></w:rPr></w:rPrDefault>
   </w:docDefaults>
   <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
     <w:name w:val="Normal"/>
-    <w:pPr><w:spacing w:line="${academic ? 360 : 340}" w:lineRule="auto"/></w:pPr>
+    <w:pPr><w:spacing w:line="${academic && !plain ? 360 : 320}" w:lineRule="auto"/></w:pPr>
   </w:style>
   <w:style w:type="paragraph" w:styleId="Heading1">
     <w:name w:val="heading 1"/>
     <w:basedOn w:val="Normal"/>
     <w:next w:val="Normal"/>
-    <w:pPr><w:keepNext/><w:spacing w:before="240" w:after="120"/><w:outlineLvl w:val="0"/></w:pPr>
-    <w:rPr><w:rFonts w:ascii="${latinFont}" w:hAnsi="${latinFont}" w:eastAsia="${headFont}"/><w:b/><w:color w:val="${h1Color}"/><w:sz w:val="32"/></w:rPr>
+    <w:pPr><w:keepNext/><w:spacing w:before="220" w:after="100"/><w:outlineLvl w:val="0"/></w:pPr>
+    <w:rPr><w:rFonts w:ascii="${latinFont}" w:hAnsi="${latinFont}" w:eastAsia="${headFont}" w:cs="${headFont}" w:hint="eastAsia"/><w:b/><w:color w:val="${h1Color}"/><w:sz w:val="${plain ? 28 : 32}"/></w:rPr>
   </w:style>
   <w:style w:type="paragraph" w:styleId="Heading2">
     <w:name w:val="heading 2"/>
     <w:basedOn w:val="Normal"/>
     <w:next w:val="Normal"/>
-    <w:pPr><w:keepNext/><w:spacing w:before="180" w:after="90"/><w:outlineLvl w:val="1"/></w:pPr>
-    <w:rPr><w:rFonts w:ascii="${latinFont}" w:hAnsi="${latinFont}" w:eastAsia="${headFont}"/><w:b/><w:color w:val="${h2Color}"/><w:sz w:val="28"/></w:rPr>
+    <w:pPr><w:keepNext/><w:spacing w:before="160" w:after="80"/><w:outlineLvl w:val="1"/></w:pPr>
+    <w:rPr><w:rFonts w:ascii="${latinFont}" w:hAnsi="${latinFont}" w:eastAsia="${headFont}" w:cs="${headFont}" w:hint="eastAsia"/><w:b/><w:color w:val="${h2Color}"/><w:sz w:val="${plain ? 24 : 28}"/></w:rPr>
   </w:style>
   <w:style w:type="paragraph" w:styleId="Heading3">
     <w:name w:val="heading 3"/>
     <w:basedOn w:val="Normal"/>
     <w:next w:val="Normal"/>
-    <w:pPr><w:keepNext/><w:spacing w:before="140" w:after="70"/><w:outlineLvl w:val="2"/></w:pPr>
-    <w:rPr><w:rFonts w:ascii="${latinFont}" w:hAnsi="${latinFont}" w:eastAsia="${headFont}"/><w:b/><w:color w:val="${h3Color}"/><w:sz w:val="24"/></w:rPr>
+    <w:pPr><w:keepNext/><w:spacing w:before="120" w:after="60"/><w:outlineLvl w:val="2"/></w:pPr>
+    <w:rPr><w:rFonts w:ascii="${latinFont}" w:hAnsi="${latinFont}" w:eastAsia="${headFont}" w:cs="${headFont}" w:hint="eastAsia"/><w:b/><w:color w:val="${h3Color}"/><w:sz w:val="${plain ? 22 : 24}"/></w:rPr>
   </w:style>
 </w:styles>`;
 }
@@ -672,17 +719,19 @@ async function buildDocxBuffer({
   images = null,
   resolveDriveImage = null,
 } = {}) {
-  const academic = String(style || "").toLowerCase() === "academic";
+  const normStyle = String(style || "modern").trim().toLowerCase();
+  const plain = normStyle === "plain" || normStyle === "none" || normStyle === "simple";
+  const academic = !plain && normStyle === "academic";
   const bodyFont = academic ? "SimSun" : "Microsoft YaHei";
   const headFont = academic ? "SimHei" : "Microsoft YaHei";
   const latinFont = academic ? "Times New Roman" : "Microsoft YaHei";
   const bodySize = academic ? 24 : 21; // 小四 12pt vs 10.5pt
-  const bodyLine = academic ? 360 : 340;
+  const bodyLine = plain ? 320 : (academic ? 360 : 340);
   const dateStr = new Date().toISOString().slice(0, 10);
 
   const blocksXml = [];
   const mediaFiles = []; // { fileName, ext, buffer, rId }
-  let nextMediaRid = 4; // rId1=styles, rId2=header, rId3=footer
+  let nextMediaRid = plain ? 2 : 4; // plain: rId1=styles only; decorated: rId1=styles, rId2=header, rId3=footer
   let nextDocPrId = 10;
 
   const pushImageByPath = async (imgPath, caption = "") => {
@@ -697,8 +746,27 @@ async function buildDocxBuffer({
   };
 
   const cleanTitle = stripMdInline(title);
-  if (cleanTitle) {
-    if (academic) {
+  const trimmedRawContent = sanitizeDocumentText(content || "").trim();
+  const firstHeadingLine = trimmedRawContent.match(/^#\s+([^\r\n]+)/);
+  const contentAlreadyStartsWithTitle = Boolean(
+    cleanTitle && firstHeadingLine && stripMdInline(firstHeadingLine[1]) === cleanTitle
+  );
+  if (cleanTitle && !(plain && contentAlreadyStartsWithTitle)) {
+    if (plain) {
+      blocksXml.push(
+        buildDocxParagraphXml(cleanTitle, {
+          bold: true,
+          sizeHalfPt: 30,
+          color: "000000",
+          font: headFont,
+          asciiFont: latinFont,
+          spacingBefore: 60,
+          spacingAfter: 140,
+          parseInline: false,
+          plain: true,
+        })
+      );
+    } else if (academic) {
       blocksXml.push(
         buildDocxParagraphXml(cleanTitle, {
           bold: true,
@@ -754,7 +822,7 @@ async function buildDocxBuffer({
     }
   }
 
-  const lines = String(content || "").split(/\r?\n/);
+  const lines = sanitizeDocumentText(content || "").split(/\r?\n/);
   let i = 0;
   while (i < lines.length) {
     const trimmed = lines[i].trim();
@@ -776,17 +844,18 @@ async function buildDocxBuffer({
       for (let ci = 0; ci < codeLines.length; ci += 1) {
         blocksXml.push(
           buildDocxParagraphXml(codeLines[ci] || " ", {
-            font: "Consolas",
+            font: plain ? bodyFont : "Consolas",
             asciiFont: "Consolas",
             sizeHalfPt: 18,
-            color: "1E293B",
-            spacingBefore: ci === 0 ? 100 : 10,
-            spacingAfter: ci === codeLines.length - 1 ? 140 : 10,
+            color: plain ? "000000" : "1E293B",
+            spacingBefore: ci === 0 ? 80 : 10,
+            spacingAfter: ci === codeLines.length - 1 ? 120 : 10,
             line: 260,
-            indentLeft: 180,
-            shdFill: "F8FAFC",
-            borderXml: `<w:left w:val="single" w:sz="12" w:space="8" w:color="CBD5E1"/>`,
+            indentLeft: plain ? 120 : 180,
+            shdFill: plain ? "" : "F8FAFC",
+            borderXml: plain ? "" : `<w:left w:val="single" w:sz="12" w:space="8" w:color="CBD5E1"/>`,
             parseInline: false,
+            plain,
           })
         );
       }
@@ -830,8 +899,8 @@ async function buildDocxBuffer({
         i += 1;
       }
       if (tableRows.length) {
-        blocksXml.push(buildDocxTableXml(tableRows, { academic }));
-        blocksXml.push(buildDocxParagraphXml("", { spacingBefore: 40, spacingAfter: 80, parseInline: false }));
+        blocksXml.push(buildDocxTableXml(tableRows, { academic, plain }));
+        blocksXml.push(buildDocxParagraphXml("", { spacingBefore: 40, spacingAfter: 80, parseInline: false, plain }));
       }
       continue;
     }
@@ -845,16 +914,17 @@ async function buildDocxBuffer({
       }
       blocksXml.push(
         buildDocxParagraphXml(qLines.join(" "), {
-          sizeHalfPt: 20,
-          color: academic ? "374151" : "334155",
+          sizeHalfPt: plain ? bodySize : 20,
+          color: plain ? "000000" : (academic ? "374151" : "334155"),
           font: bodyFont,
           asciiFont: latinFont,
-          spacingBefore: 100,
-          spacingAfter: 120,
+          spacingBefore: 80,
+          spacingAfter: 100,
           line: 320,
-          indentLeft: 200,
-          shdFill: academic ? "F9FAFB" : "F8FAFC",
-          borderXml: `<w:left w:val="single" w:sz="18" w:space="10" w:color="${academic ? "4B5563" : "2563EB"}"/>`,
+          indentLeft: plain ? 240 : 200,
+          shdFill: plain ? "" : (academic ? "F9FAFB" : "F8FAFC"),
+          borderXml: plain ? "" : `<w:left w:val="single" w:sz="18" w:space="10" w:color="${academic ? "4B5563" : "2563EB"}"/>`,
+          plain,
         })
       );
       continue;
@@ -862,14 +932,16 @@ async function buildDocxBuffer({
 
     // Horizontal rule
     if (/^-{3,}$/.test(trimmed)) {
-      blocksXml.push(
-        buildDocxParagraphXml("", {
-          spacingBefore: 80,
-          spacingAfter: 120,
-          borderXml: `<w:bottom w:val="single" w:sz="6" w:space="4" w:color="CBD5E1"/>`,
-          parseInline: false,
-        })
-      );
+      if (!plain) {
+        blocksXml.push(
+          buildDocxParagraphXml("", {
+            spacingBefore: 80,
+            spacingAfter: 120,
+            borderXml: `<w:bottom w:val="single" w:sz="6" w:space="4" w:color="CBD5E1"/>`,
+            parseInline: false,
+          })
+        );
+      }
       i += 1;
       continue;
     }
@@ -886,14 +958,15 @@ async function buildDocxBuffer({
           styleId: "Heading1",
           outlineLvl: 0,
           bold: true,
-          sizeHalfPt: 30,
-          color: academic ? "111827" : "1E3A8A",
+          sizeHalfPt: plain ? 28 : 30,
+          color: plain ? "000000" : (academic ? "111827" : "1E3A8A"),
           font: headFont,
           asciiFont: latinFont,
-          spacingBefore: 240,
-          spacingAfter: 120,
+          spacingBefore: 200,
+          spacingAfter: 100,
           keepNext: true,
-          borderXml: academic ? "" : `<w:bottom w:val="single" w:sz="6" w:space="4" w:color="DBEAFE"/>`,
+          borderXml: (academic || plain) ? "" : `<w:bottom w:val="single" w:sz="6" w:space="4" w:color="DBEAFE"/>`,
+          plain,
         })
       );
     } else if (h2) {
@@ -902,13 +975,14 @@ async function buildDocxBuffer({
           styleId: "Heading2",
           outlineLvl: 1,
           bold: true,
-          sizeHalfPt: 26,
-          color: academic ? "1F2937" : "1D4ED8",
+          sizeHalfPt: plain ? 24 : 26,
+          color: plain ? "000000" : (academic ? "1F2937" : "1D4ED8"),
           font: headFont,
           asciiFont: latinFont,
-          spacingBefore: 180,
-          spacingAfter: 90,
+          spacingBefore: 160,
+          spacingAfter: 80,
           keepNext: true,
+          plain,
         })
       );
     } else if (h3) {
@@ -917,53 +991,57 @@ async function buildDocxBuffer({
           styleId: "Heading3",
           outlineLvl: 2,
           bold: true,
-          sizeHalfPt: 23,
-          color: academic ? "374151" : "334155",
+          sizeHalfPt: plain ? 22 : 23,
+          color: plain ? "000000" : (academic ? "374151" : "334155"),
           font: headFont,
           asciiFont: latinFont,
-          spacingBefore: 140,
-          spacingAfter: 70,
+          spacingBefore: 120,
+          spacingAfter: 60,
           keepNext: true,
+          plain,
         })
       );
     } else if (bullet) {
       blocksXml.push(
-        buildDocxParagraphXml(`▪  ${bullet[1]}`, {
+        buildDocxParagraphXml(`${plain ? "- " : "•  "}${bullet[1]}`, {
           sizeHalfPt: bodySize,
-          color: "1F2937",
+          color: plain ? "000000" : "1F2937",
           font: bodyFont,
           asciiFont: latinFont,
-          spacingBefore: 40,
-          spacingAfter: 70,
+          spacingBefore: 35,
+          spacingAfter: 65,
           line: bodyLine,
-          indentLeft: 360,
+          indentLeft: 320,
+          plain,
         })
       );
     } else if (ordered) {
       blocksXml.push(
         buildDocxParagraphXml(`${ordered[1]} ${ordered[2]}`, {
           sizeHalfPt: bodySize,
-          color: "1F2937",
+          color: plain ? "000000" : "1F2937",
           font: bodyFont,
           asciiFont: latinFont,
-          spacingBefore: 40,
-          spacingAfter: 70,
+          spacingBefore: 35,
+          spacingAfter: 65,
           line: bodyLine,
-          indentLeft: 360,
+          indentLeft: 320,
+          plain,
         })
       );
     } else {
       blocksXml.push(
         buildDocxParagraphXml(trimmed, {
           sizeHalfPt: bodySize,
-          color: "1F2937",
+          color: plain ? "000000" : "1F2937",
           font: bodyFont,
           asciiFont: latinFont,
           spacingBefore: 40,
-          spacingAfter: 100,
+          spacingAfter: 90,
           line: bodyLine,
           firstLineChars: academic ? 200 : 0,
-          align: "both",
+          align: plain ? "left" : "both",
+          plain,
         })
       );
     }
@@ -978,7 +1056,7 @@ async function buildDocxBuffer({
       if (Array.isArray(r)) tRows.push(r.map((c) => String(c ?? "")));
     }
     if (tRows.length) {
-      blocksXml.push(buildDocxTableXml(tRows, { academic }));
+      blocksXml.push(buildDocxTableXml(tRows, { academic, plain }));
     }
   }
 
@@ -992,8 +1070,12 @@ async function buildDocxBuffer({
   }
 
   if (!blocksXml.length) {
-    blocksXml.push(buildDocxParagraphXml("（空文档）", { parseInline: false }));
+    blocksXml.push(buildDocxParagraphXml("（空文档）", { parseInline: false, plain }));
   }
+
+  const sectHdrFtrXml = plain
+    ? ""
+    : `      <w:headerReference w:type="default" r:id="rId2"/>\n      <w:footerReference w:type="default" r:id="rId3"/>\n`;
 
   const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -1002,9 +1084,7 @@ async function buildDocxBuffer({
   <w:body>
     ${blocksXml.join("\n    ")}
     <w:sectPr>
-      <w:headerReference w:type="default" r:id="rId2"/>
-      <w:footerReference w:type="default" r:id="rId3"/>
-      <w:pgSz w:w="11906" w:h="16838"/>
+${sectHdrFtrXml}      <w:pgSz w:w="11906" w:h="16838"/>
       <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720"/>
     </w:sectPr>
   </w:body>
@@ -1015,15 +1095,17 @@ async function buildDocxBuffer({
     .map((ext) => `  <Default Extension="${ext}" ContentType="${extToContentType(ext)}"/>`)
     .join("\n");
 
+  const hdrFtrOverrides = plain
+    ? ""
+    : `\n  <Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>\n  <Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>`;
+
   const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
   <Default Extension="xml" ContentType="application/xml"/>
 ${imageDefaultsXml}
   <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
-  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
-  <Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>
-  <Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>
+  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>${hdrFtrOverrides}
 </Types>`;
 
   const rootRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -1033,8 +1115,12 @@ ${imageDefaultsXml}
 
   const docRelsItems = [
     `  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>`,
-    `  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>`,
-    `  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>`,
+    ...(plain
+      ? []
+      : [
+          `  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>`,
+          `  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>`,
+        ]),
     ...mediaFiles.map(
       (m) => `  <Relationship Id="${m.rId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/${m.fileName}"/>`
     ),
@@ -1049,9 +1135,11 @@ ${docRelsItems.join("\n")}
   zip.folder("_rels").file(".rels", rootRelsXml);
   const wordDir = zip.folder("word");
   wordDir.file("document.xml", documentXml);
-  wordDir.file("styles.xml", buildDocxStylesXml(academic));
-  wordDir.file("header1.xml", buildDocxHeaderXml(cleanTitle));
-  wordDir.file("footer1.xml", buildDocxFooterXml());
+  wordDir.file("styles.xml", buildDocxStylesXml(academic, plain));
+  if (!plain) {
+    wordDir.file("header1.xml", buildDocxHeaderXml(cleanTitle));
+    wordDir.file("footer1.xml", buildDocxFooterXml());
+  }
   wordDir.folder("_rels").file("document.xml.rels", docRelsXml);
   if (mediaFiles.length) {
     const mediaDir = wordDir.folder("media");
@@ -2103,8 +2191,25 @@ ${presRels}
       KaTeX Math, Pure Inline SVG Charts, Safe Local Drive Images)
    ============================================================================ */
 
+const PDF_FONT_EMOJI = '"Segoe UI Emoji", "Segoe UI Symbol", "Apple Color Emoji", "Noto Color Emoji"';
+
 const PDF_THEMES = {
+  plain: {
+    plain: true,
+    primary: "#111111",
+    accent: "#111111",
+    warm: "#111111",
+    bannerBg: "#ffffff",
+    bannerBorder: "#d4d4d8",
+    thBg: "#ffffff",
+    thColor: "#111111",
+    zebra: "#ffffff",
+    quoteBg: "#ffffff",
+    font: `"Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "Segoe UI", ${PDF_FONT_EMOJI}, sans-serif`,
+    serif: false,
+  },
   tech: {
+    plain: false,
     primary: "#1e3a8a",
     accent: "#1d4ed8",
     warm: "#f59e0b",
@@ -2114,10 +2219,11 @@ const PDF_THEMES = {
     thColor: "#ffffff",
     zebra: "#f8fafc",
     quoteBg: "#eff6ff",
-    font: '"Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "Segoe UI", sans-serif',
+    font: `"Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "Segoe UI", ${PDF_FONT_EMOJI}, sans-serif`,
     serif: false,
   },
   academic: {
+    plain: false,
     primary: "#7f1d1d",
     accent: "#991b1b",
     warm: "#b45309",
@@ -2127,10 +2233,11 @@ const PDF_THEMES = {
     thColor: "#111827",
     zebra: "#fafaf9",
     quoteBg: "#fafaf9",
-    font: '"SimSun", "Songti SC", "Noto Serif CJK SC", "Times New Roman", serif',
+    font: `"SimSun", "Songti SC", "Noto Serif CJK SC", "Times New Roman", ${PDF_FONT_EMOJI}, serif`,
     serif: true,
   },
   executive: {
+    plain: false,
     primary: "#18181b",
     accent: "#3f3f46",
     warm: "#ca8a04",
@@ -2140,7 +2247,7 @@ const PDF_THEMES = {
     thColor: "#ffffff",
     zebra: "#fafafa",
     quoteBg: "#f4f4f5",
-    font: '"Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "Segoe UI", sans-serif',
+    font: `"Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "Segoe UI", ${PDF_FONT_EMOJI}, sans-serif`,
     serif: false,
   },
 };
@@ -2163,8 +2270,14 @@ function renderLatexOffline(expr, displayMode = false) {
 }
 
 function renderInlineMdHtml(text = "") {
-  let out = String(text == null ? "" : text);
+  let out = sanitizeDocumentText(text);
   const tokens = [];
+  // Convert HTML <br> inside Markdown cells into safe line-break tokens
+  out = out.replace(/<br\s*\/?>/gi, () => {
+    const idx = tokens.length;
+    tokens.push("<br/>");
+    return `@@TOKEN${idx}@@`;
+  });
   // Protect inline math $...$
   out = out.replace(/(?<!\$)\$(?!\$)([^\n$]+?)(?<!\$)\$(?!\$)/g, (_, expr) => {
     const idx = tokens.length;
@@ -2461,9 +2574,21 @@ async function buildPrintablePdfHtml({
   const safeTitle = escapeHtml(stripMdInline(title) || "整理文档");
   const safeSub = escapeHtml(stripMdInline(subtitle) || "");
   const dateStr = new Date().toISOString().slice(0, 10);
-  const tocHtml = tocEntries.length >= 3
+  const isPlainPdf = Boolean(theme.plain);
+  const tocHtml = !isPlainPdf && tocEntries.length >= 3
     ? `<div class="doc-toc"><div class="doc-toc-title">内容目录</div><ol>${tocEntries.map((t) => `<li>${escapeHtml(t)}</li>`).join("")}</ol></div>`
     : "";
+  const firstHeadingMatch = sanitizeDocumentText(content || "").trim().match(/^#\s+([^\r\n]+)/);
+  const plainStartsWithTitle = Boolean(
+    isPlainPdf && safeTitle && firstHeadingMatch && escapeHtml(stripMdInline(firstHeadingMatch[1])) === safeTitle
+  );
+  const bannerHtml = isPlainPdf
+    ? (safeTitle && !plainStartsWithTitle ? `<h1 class="plain-doc-title">${safeTitle}</h1>` : "")
+    : `<div class="doc-banner">
+    <div class="doc-title">${safeTitle}</div>
+    ${safeSub ? `<div class="doc-subtitle">${safeSub}</div>` : ""}
+    <div class="doc-meta">DPSir 智云盘 · 网盘智能体整理生成 · ${dateStr}</div>
+  </div>`;
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -2474,7 +2599,7 @@ async function buildPrintablePdfHtml({
 <style>
   @page {
     size: A4;
-    margin: 20mm 16mm 20mm 16mm;
+    margin: ${isPlainPdf ? "18mm 16mm 18mm 16mm" : "20mm 16mm 20mm 16mm"};${isPlainPdf ? "" : `
     @top-right {
       content: "${safeTitle.replace(/"/g, "'")}";
       font-family: "Microsoft YaHei", sans-serif;
@@ -2486,7 +2611,7 @@ async function buildPrintablePdfHtml({
       font-family: "Microsoft YaHei", sans-serif;
       font-size: 8.5pt;
       color: #64748b;
-    }
+    }`}
   }
   @page :first {
     @top-right { content: none; }
@@ -2496,9 +2621,17 @@ async function buildPrintablePdfHtml({
     margin: 0;
     font-family: ${theme.font};
     font-size: ${theme.serif ? "11pt" : "10.5pt"};
-    line-height: 1.76;
-    color: #1e293b;
+    line-height: ${isPlainPdf ? "1.68" : "1.76"};
+    color: ${isPlainPdf ? "#111111" : "#1e293b"};
     background: #ffffff;
+  }
+  .plain-doc-title {
+    margin: 0 0 14px;
+    font-size: 16pt;
+    font-weight: 700;
+    color: #111111;
+    border: none;
+    padding: 0;
   }
   .doc-banner {
     padding: 16px 20px;
@@ -2514,7 +2647,7 @@ async function buildPrintablePdfHtml({
     font-weight: 800;
     color: #0f172a;
     line-height: 1.3;
-    font-family: "Microsoft YaHei", "SimHei", sans-serif;
+    font-family: "Microsoft YaHei", "SimHei", ${PDF_FONT_EMOJI}, sans-serif;
   }
   .doc-subtitle {
     margin-top: 6px;
@@ -2551,74 +2684,73 @@ async function buildPrintablePdfHtml({
   }
   .doc-toc li { margin-bottom: 3px; }
   h1 {
-    font-size: 14.5pt;
+    font-size: ${isPlainPdf ? "14pt" : "14.5pt"};
     color: ${theme.primary};
-    border-bottom: 1.5px solid ${theme.bannerBorder};
-    padding-bottom: 5px;
-    margin: 22px 0 10px;
+    ${isPlainPdf ? "" : `border-bottom: 1.5px solid ${theme.bannerBorder}; padding-bottom: 5px;`}
+    margin: ${isPlainPdf ? "18px 0 8px" : "22px 0 10px"};
     break-after: avoid;
-    font-family: "Microsoft YaHei", "SimHei", sans-serif;
+    font-family: "Microsoft YaHei", "SimHei", ${PDF_FONT_EMOJI}, sans-serif;
   }
   h2 {
-    font-size: 12.2pt;
+    font-size: ${isPlainPdf ? "12pt" : "12.2pt"};
     color: ${theme.accent};
-    margin: 16px 0 8px;
+    margin: 15px 0 7px;
     break-after: avoid;
-    font-family: "Microsoft YaHei", "SimHei", sans-serif;
+    font-family: "Microsoft YaHei", "SimHei", ${PDF_FONT_EMOJI}, sans-serif;
   }
   h3 {
     font-size: 11pt;
-    color: #334155;
-    margin: 13px 0 6px;
+    color: ${isPlainPdf ? "#111111" : "#334155"};
+    margin: 12px 0 6px;
     break-after: avoid;
-    font-family: "Microsoft YaHei", "SimHei", sans-serif;
+    font-family: "Microsoft YaHei", "SimHei", ${PDF_FONT_EMOJI}, sans-serif;
   }
-  p { margin: 0 0 9px; text-align: justify; word-break: break-word; ${theme.serif ? "text-indent: 2em;" : ""} }
+  p { margin: 0 0 9px; text-align: ${isPlainPdf ? "left" : "justify"}; word-break: break-word; ${theme.serif ? "text-indent: 2em;" : ""} }
   ul, ol { margin: 0 0 10px; padding-left: 22px; }
   li { margin-bottom: 4px; }
   blockquote {
-    margin: 12px 0;
-    padding: 9px 14px;
+    margin: 10px 0;
+    padding: ${isPlainPdf ? "4px 12px" : "9px 14px"};
     background: ${theme.quoteBg};
-    border-left: 3.5px solid ${theme.accent};
-    color: #334155;
-    border-radius: 0 6px 6px 0;
+    border-left: ${isPlainPdf ? "2px solid #999999" : `3.5px solid ${theme.accent}`};
+    color: ${isPlainPdf ? "#222222" : "#334155"};
+    border-radius: ${isPlainPdf ? "0" : "0 6px 6px 0"};
     break-inside: avoid;
   }
   code {
-    font-family: Consolas, "Courier New", monospace;
+    font-family: Consolas, "Courier New", "Microsoft YaHei", monospace;
     font-size: 9.2pt;
-    background: #f1f5f9;
-    color: #0f172a;
-    padding: 1px 5px;
+    background: ${isPlainPdf ? "transparent" : "#f1f5f9"};
+    color: ${isPlainPdf ? "#111111" : "#0f172a"};
+    padding: ${isPlainPdf ? "0" : "1px 5px"};
     border-radius: 4px;
   }
   pre {
-    background: #f8fafc;
-    border: 1px solid #e2e8f0;
-    border-radius: 8px;
-    padding: 10px 12px;
+    background: ${isPlainPdf ? "#ffffff" : "#f8fafc"};
+    border: 1px solid ${isPlainPdf ? "#cccccc" : "#e2e8f0"};
+    border-radius: ${isPlainPdf ? "2px" : "8px"};
+    padding: 9px 11px;
     overflow: hidden;
     white-space: pre-wrap;
     word-break: break-word;
     font-size: 8.8pt;
     line-height: 1.5;
-    margin: 11px 0;
+    margin: 10px 0;
     break-inside: avoid;
   }
   pre code { background: transparent; padding: 0; }
   table {
     width: 100%;
     border-collapse: collapse;
-    margin: 13px 0;
+    margin: 12px 0;
     font-size: 9.4pt;
     break-inside: auto;
   }
   thead { display: table-header-group; }
   tr { break-inside: avoid; }
   th, td {
-    border: 1px solid #cbd5e1;
-    padding: 6.5px 9px;
+    border: 1px solid ${isPlainPdf ? "#333333" : "#cbd5e1"};
+    padding: 6px 8px;
     text-align: left;
     vertical-align: top;
     word-break: break-word;
@@ -2627,7 +2759,7 @@ async function buildPrintablePdfHtml({
     background: ${theme.thBg};
     color: ${theme.thColor};
     font-weight: 700;
-    font-family: "Microsoft YaHei", sans-serif;
+    font-family: "Microsoft YaHei", ${PDF_FONT_EMOJI}, sans-serif;
   }
   tbody tr:nth-child(even) { background: ${theme.zebra}; }
   .doc-figure {
@@ -2638,14 +2770,14 @@ async function buildPrintablePdfHtml({
   .doc-figure img {
     max-width: 92%;
     max-height: 115mm;
-    border-radius: 6px;
-    border: 1px solid #e2e8f0;
+    border-radius: ${isPlainPdf ? "0" : "6px"};
+    border: ${isPlainPdf ? "none" : "1px solid #e2e8f0"};
     object-fit: contain;
   }
   .doc-figure figcaption {
     margin-top: 6px;
     font-size: 9pt;
-    color: #64748b;
+    color: ${isPlainPdf ? "#444444" : "#64748b"};
   }
   .chart-box {
     margin: 14px 0;
@@ -2667,20 +2799,16 @@ async function buildPrintablePdfHtml({
     margin: 10px 0;
     padding: 8px 12px;
     text-align: center;
-    background: #f8fafc;
+    background: ${isPlainPdf ? "transparent" : "#f8fafc"};
     border-radius: 6px;
     break-inside: avoid;
     font-size: 11.5pt;
   }
-  hr { border: none; border-top: 1px solid #e2e8f0; margin: 14px 0; }
+  hr { border: none; border-top: 1px solid ${isPlainPdf ? "#cccccc" : "#e2e8f0"}; margin: 14px 0; }
 </style>
 </head>
 <body>
-  <div class="doc-banner">
-    <div class="doc-title">${safeTitle}</div>
-    ${safeSub ? `<div class="doc-subtitle">${safeSub}</div>` : ""}
-    <div class="doc-meta">DPSir 智云盘 · 网盘智能体整理生成 · ${dateStr}</div>
-  </div>
+  ${bannerHtml}
   ${tocHtml}
   ${parts.join("\n  ")}
 </body>
@@ -2736,7 +2864,7 @@ async function buildPdfBuffer(payload = {}) {
     const htmlFile = path.join(tmpDir, "doc.html");
     const pdfFile = path.join(tmpDir, "doc.pdf");
     try {
-      await fsp.writeFile(htmlFile, htmlContent, "utf8");
+      await fsp.writeFile(htmlFile, "\uFEFF" + htmlContent, "utf8");
       const fileUri = "file:///" + htmlFile.replace(/\\/g, "/");
       await new Promise((resolve, reject) => {
         const child = spawn(
@@ -2813,6 +2941,68 @@ function buildCsvBuffer({ headers = null, rows = null, content = "" } = {}) {
   return Buffer.from("\uFEFF" + lines.join("\r\n"), "utf8");
 }
 
+function markdownToCleanPlainText(raw = "") {
+  const cleaned = normalizeAiHtmlBreaks(raw, "\n");
+  const lines = cleaned.split(/\r?\n/);
+  const out = [];
+  let inFence = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("```")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) {
+      out.push(line);
+      continue;
+    }
+    // Skip Markdown table separator rows (| --- | :--- |)
+    if (trimmed.includes("|") && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(trimmed)) {
+      continue;
+    }
+    if (/^-{3,}$/.test(trimmed)) {
+      out.push("----------------------------------------");
+      continue;
+    }
+    let text = line;
+    // Strip heading hashes
+    text = text.replace(/^\s*#{1,6}\s+/, "");
+    // Strip blockquote >
+    text = text.replace(/^\s*>\s?/, "");
+    // Pipe tables -> tab-aligned readable text
+    if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
+      text = trimmed
+        .replace(/^\|/, "")
+        .replace(/\|$/, "")
+        .split("|")
+        .map((c) => c.trim())
+        .join("  |  ");
+    }
+    // Images & links
+    text = text.replace(/!\[([^\]]*)\]\([^)]+\)/g, (_, cap) => (cap ? `[图片：${cap}]` : "[图片]"));
+    text = text.replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1 ($2)");
+    // Inline bold/italic/code
+    text = text
+      .replace(/\*\*(.+?)\*\*/g, "$1")
+      .replace(/__(.+?)__/g, "$1")
+      .replace(/(?<!\*)\*([^*\n]+?)\*(?!\*)/g, "$1")
+      .replace(/`([^`]+)`/g, "$1");
+    out.push(text);
+  }
+  return out.join("\r\n").replace(/(\r\n){3,}/g, "\r\n\r\n").trim();
+}
+
+function buildPlainTextBuffer({ title = "", content = "" } = {}) {
+  const cleanTitle = stripMdInline(sanitizeDocumentText(title || ""));
+  const body = markdownToCleanPlainText(content || "");
+  const firstLine = body.split(/\r?\n/)[0]?.trim() || "";
+  const full = cleanTitle && firstLine !== cleanTitle
+    ? `${cleanTitle}\r\n\r\n${body}`
+    : body;
+  // UTF-8 BOM guarantees Windows Notepad / WPS / Office never misdetect GBK mojibake
+  return Buffer.from("\uFEFF" + full + "\r\n", "utf8");
+}
+
 /**
  * Generate a file buffer according to extension (.xlsx / .docx / .pptx / .pdf / .md / .txt / .csv / .json).
  */
@@ -2836,13 +3026,18 @@ async function buildAgentDocumentBuffer(filePath, payload = {}) {
   if (ext === ".json") {
     const raw = payload.data !== undefined
       ? JSON.stringify(payload.data, null, 2)
-      : (typeof payload.content === "string" ? payload.content : JSON.stringify(payload, null, 2));
+      : (typeof payload.content === "string" ? sanitizeDocumentText(payload.content) : JSON.stringify(payload, null, 2));
     return Buffer.from(raw, "utf8");
   }
-  const header = payload.title && ext === ".md" && !String(payload.content || "").trim().startsWith("#")
-    ? `# ${String(payload.title).trim()}\n\n`
+  if (ext === ".txt") {
+    return buildPlainTextBuffer(payload);
+  }
+  // .md (clean UTF-8 without broken control chars)
+  const cleanMd = sanitizeDocumentText(payload.content || "");
+  const header = payload.title && ext === ".md" && !cleanMd.trim().startsWith("#")
+    ? `# ${stripMdInline(sanitizeDocumentText(payload.title))}\n\n`
     : "";
-  return Buffer.from(`${header}${String(payload.content || "")}`, "utf8");
+  return Buffer.from(`${header}${cleanMd}`, "utf8");
 }
 
 module.exports = {
@@ -2851,7 +3046,9 @@ module.exports = {
   buildPptxBuffer,
   buildPdfBuffer,
   buildPrintablePdfHtml,
+  buildPlainTextBuffer,
   buildCsvBuffer,
   buildAgentDocumentBuffer,
   probeImageDimensions,
+  sanitizeDocumentText,
 };

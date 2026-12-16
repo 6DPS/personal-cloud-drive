@@ -4117,6 +4117,29 @@ function deriveDefaultSaveTitle(rawText = "") {
   return `AI分析整理_${stamp}`;
 }
 
+const AI_SAVE_DRIVE_PREFS_KEY = "pcd.aiSaveDrivePrefs";
+
+function loadAiSaveDrivePrefs() {
+  try {
+    const raw = window.localStorage.getItem(AI_SAVE_DRIVE_PREFS_KEY);
+    if (!raw) return { format: "docx", docxStyle: "plain", pdfTheme: "plain" };
+    const parsed = JSON.parse(raw);
+    return {
+      format: ["docx", "pdf", "md", "txt"].includes(parsed?.format) ? parsed.format : "docx",
+      docxStyle: ["plain", "modern", "academic"].includes(parsed?.docxStyle) ? parsed.docxStyle : "plain",
+      pdfTheme: ["plain", "tech", "academic", "executive"].includes(parsed?.pdfTheme) ? parsed.pdfTheme : "plain",
+    };
+  } catch {
+    return { format: "docx", docxStyle: "plain", pdfTheme: "plain" };
+  }
+}
+
+function saveAiSaveDrivePrefs(prefs) {
+  try {
+    window.localStorage.setItem(AI_SAVE_DRIVE_PREFS_KEY, JSON.stringify(prefs));
+  } catch {}
+}
+
 async function openSaveAiReplyToDriveModal(message) {
   const { mainText } = extractThinkingProcess(message?.text || "", message?.reasoning || "");
   const contentText = (mainText || message?.text || "").trim();
@@ -4132,10 +4155,10 @@ async function openSaveAiReplyToDriveModal(message) {
     modal.className = "modal ai-save-drive-modal hidden";
     modal.innerHTML = `
       <div class="modal-card small ai-save-drive-card" role="dialog" aria-modal="true" aria-labelledby="aiSaveDriveTitle">
-        <div class="ai-save-drive-head">
+        <div class="modal-header ai-save-drive-head">
           <h3 id="aiSaveDriveTitle">保存 AI 回答到网盘</h3>
-          <button type="button" class="ai-save-drive-close" id="aiSaveDriveCloseBtn" aria-label="关闭">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          <button type="button" class="modal-close-btn" id="aiSaveDriveCloseBtn" aria-label="关闭">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
           </button>
         </div>
         <div class="ai-save-drive-body">
@@ -4149,6 +4172,7 @@ async function openSaveAiReplyToDriveModal(message) {
               <button type="button" class="ai-save-fmt-pill is-active" data-fmt="docx">Word (.docx)</button>
               <button type="button" class="ai-save-fmt-pill" data-fmt="pdf">高清 PDF (.pdf)</button>
               <button type="button" class="ai-save-fmt-pill" data-fmt="md">Markdown (.md)</button>
+              <button type="button" class="ai-save-fmt-pill" data-fmt="txt">纯文本 (.txt)</button>
             </div>
           </div>
           <label class="ai-save-drive-field" id="aiSaveDriveStyleWrap">
@@ -4159,7 +4183,7 @@ async function openSaveAiReplyToDriveModal(message) {
             <span>保存到文件夹</span>
             <select id="aiSaveDriveFolderSelect"></select>
           </label>
-          <p class="ai-save-drive-hint">遇同名文件将自动追加序号另存，绝不覆盖原有文件。</p>
+          <p class="ai-save-drive-hint">遇同名文件将自动追加序号另存，绝不覆盖原有文件；所有格式均强制 UTF-8 净化防乱码。</p>
         </div>
         <div class="ai-save-drive-foot">
           <button type="button" class="ghost ai-save-drive-cancel" id="aiSaveDriveCancelBtn">取消</button>
@@ -4168,11 +4192,17 @@ async function openSaveAiReplyToDriveModal(message) {
       </div>
     `;
     document.body.appendChild(modal);
+    const closeModal = () => modal.classList.add("hidden");
     modal.addEventListener("click", (ev) => {
-      if (ev.target === modal) modal.classList.add("hidden");
+      if (ev.target === modal) closeModal();
     });
-    modal.querySelector("#aiSaveDriveCloseBtn").addEventListener("click", () => modal.classList.add("hidden"));
-    modal.querySelector("#aiSaveDriveCancelBtn").addEventListener("click", () => modal.classList.add("hidden"));
+    modal.querySelector("#aiSaveDriveCloseBtn").addEventListener("click", closeModal);
+    modal.querySelector("#aiSaveDriveCancelBtn").addEventListener("click", closeModal);
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && !modal.classList.contains("hidden")) {
+        closeModal();
+      }
+    });
   }
 
   const nameInput = modal.querySelector("#aiSaveDriveNameInput");
@@ -4183,32 +4213,46 @@ async function openSaveAiReplyToDriveModal(message) {
   const folderSelect = modal.querySelector("#aiSaveDriveFolderSelect");
   const submitBtn = modal.querySelector("#aiSaveDriveSubmitBtn");
 
-  let selectedFmt = "docx";
+  const prefs = loadAiSaveDrivePrefs();
+  let selectedFmt = prefs.format || "docx";
+
   const syncStyleOptions = () => {
     if (selectedFmt === "docx") {
       styleWrap.classList.remove("hidden");
       styleLabel.textContent = "Word 排版风格";
       styleSelect.innerHTML = `
+        <option value="plain">极简纯素（白底黑字 · 无额外修饰）</option>
         <option value="modern">现代商务风（微软雅黑 · 彩色层级）</option>
         <option value="academic">学术 / 公文风（黑体标题 · 宋体正文 · 首行缩进）</option>
       `;
+      styleSelect.value = prefs.docxStyle || "plain";
     } else if (selectedFmt === "pdf") {
       styleWrap.classList.remove("hidden");
       styleLabel.textContent = "PDF 报告主题";
       styleSelect.innerHTML = `
+        <option value="plain">极简素白（白底黑字 · 无横幅无目录）</option>
         <option value="tech">旗舰科技蓝（现代报告 · 目录与页码）</option>
         <option value="academic">学术典雅风（衬线正文 · 论文简报感）</option>
         <option value="executive">商务石墨金（沉稳总结风）</option>
       `;
+      styleSelect.value = prefs.pdfTheme || "plain";
     } else {
       styleWrap.classList.add("hidden");
     }
+  };
+
+  styleSelect.onchange = () => {
+    if (selectedFmt === "docx") prefs.docxStyle = styleSelect.value || "plain";
+    else if (selectedFmt === "pdf") prefs.pdfTheme = styleSelect.value || "plain";
+    saveAiSaveDrivePrefs(prefs);
   };
 
   fmtGroup.querySelectorAll(".ai-save-fmt-pill").forEach((btn) => {
     btn.classList.toggle("is-active", btn.dataset.fmt === selectedFmt);
     btn.onclick = () => {
       selectedFmt = btn.dataset.fmt || "docx";
+      prefs.format = selectedFmt;
+      saveAiSaveDrivePrefs(prefs);
       fmtGroup.querySelectorAll(".ai-save-fmt-pill").forEach((b) => b.classList.toggle("is-active", b === btn));
       syncStyleOptions();
     };
@@ -4240,7 +4284,12 @@ async function openSaveAiReplyToDriveModal(message) {
   submitBtn.onclick = async () => {
     const fileName = nameInput.value.trim() || deriveDefaultSaveTitle(contentText);
     const targetDir = folderSelect.value || "";
-    const styleVal = styleSelect.value || "modern";
+    const styleVal = styleSelect.value || "plain";
+    if (selectedFmt === "docx") prefs.docxStyle = styleVal;
+    else if (selectedFmt === "pdf") prefs.pdfTheme = styleVal;
+    prefs.format = selectedFmt;
+    saveAiSaveDrivePrefs(prefs);
+
     submitBtn.disabled = true;
     submitBtn.textContent = selectedFmt === "pdf" ? "正在高清排版生成..." : "正在保存...";
     try {
@@ -4252,8 +4301,8 @@ async function openSaveAiReplyToDriveModal(message) {
           fileName,
           content: contentText,
           format: selectedFmt,
-          style: selectedFmt === "docx" ? styleVal : "modern",
-          theme: selectedFmt === "pdf" ? styleVal : "tech",
+          style: selectedFmt === "docx" ? styleVal : "plain",
+          theme: selectedFmt === "pdf" ? styleVal : "plain",
           targetDir,
         }),
       });
